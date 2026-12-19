@@ -468,5 +468,17 @@ Flipped = frames whose binarized slots differ from the reference RTTM's.
 | 1 (52) | 42.8x | 82.7x |
 | 2 (25) | 43.7x | 97.8x |
 
-The machine ran a local llama-server (~8 cores) and other agents' work
-throughout; E3's quiet-machine reference figure was 78x.
+| round (load) | transcribe-cpp Vulkan | voxasr Vulkan (RX 7800 XT) |
+|---|---|---|
+| 1 (160) | 308.8x | 477.9x |
+| 2 (101) | 244.6x | 405.2x |
+
+The machine ran a local llama-server (~8 cores, and the GPU at times) and
+other agents' work throughout; E3's quiet-machine reference figures were 78x
+(CPU) and 417x (Vulkan). The Vulkan rounds ran on 18d1f26's kernels.
+
+- Vulkan relative attention for 64-wide heads now uses the flash kernel
+  (body shared with the 128-wide one, 16 query rows per workgroup): 260 ->
+  96 ms of GPU time on zoomhard; the diarizer 320-389x -> 454-493x
+  (interleaved A/B, same lock). GPU time is then GEMMs (Q8) 35%, Q8
+  activation quantization 15%, plain attention 20%.

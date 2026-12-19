@@ -224,11 +224,10 @@ pub fn load(g: &Gguf, ops: &mut dyn Ops) -> Result<Parakeet, String> {
     let mut lstm: Vec<Lstm> = Vec::new();
     let mut l = 0;
     while l < pred_layers {
-        lstm.push(Lstm {
-            wx: host(g, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?,
-            wh: host(g, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?,
-            bias: host(g, &format!("pred.lstm.{}.bias", l), &[4 * h64])?,
-        });
+        let wx = host(g, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?;
+        let wh = host(g, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?;
+        let bias = host(g, &format!("pred.lstm.{}.bias", l), &[4 * h64])?;
+        lstm.push(Lstm::new(&wx, &wh, bias, hidden, hidden));
         l += 1;
     }
     let n_out = (vocab_n + n_extra) as u64;

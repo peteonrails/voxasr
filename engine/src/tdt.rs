@@ -11,9 +11,32 @@ use crate::kernels;
 use crate::ops::Act;
 
 pub struct Lstm {
-    pub wx: Vec<f32>, // [4h][in]
-    pub wh: Vec<f32>, // [4h][h]
+    /// [4h][in + h]: each gate row is its input weights then its recurrent
+    /// weights, so one GEMV over [x; h] gives all gate pre-activations.
+    pub w: Vec<f32>,
     pub bias: Vec<f32>, // [4h], input and hidden biases summed
+}
+
+impl Lstm {
+    pub fn new(wx: &[f32], wh: &[f32], bias: Vec<f32>, input: usize, hidden: usize) -> Lstm {
+        let k = input + hidden;
+        let mut w = vec![0.0f32; 4 * hidden * k];
+        let mut r = 0;
+        while r < 4 * hidden {
+            let mut c = 0;
+            while c < input {
+                w[r * k + c] = wx[r * input + c];
+                c += 1;
+            }
+            let mut c = 0;
+            while c < hidden {
+                w[r * k + input + c] = wh[r * hidden + c];
+                c += 1;
+            }
+            r += 1;
+        }
+        Lstm { w, bias }
+    }
 }
 
 pub struct TdtHead {
@@ -38,7 +61,7 @@ pub struct DecodeState {
     h_new: Vec<Vec<f32>>,
     c_new: Vec<Vec<f32>>,
     gates: Vec<f32>,
-    gates2: Vec<f32>,
+    xh: Vec<f32>,
     g: Vec<f32>,
     g_new: Vec<f32>,
     pg: Vec<f32>,
@@ -68,7 +91,7 @@ impl TdtHead {
             h_new: h2,
             c_new: c2,
             gates: vec![0.0f32; 4 * self.hidden],
-            gates2: vec![0.0f32; 4 * self.hidden],
+            xh: vec![0.0f32; 2 * self.hidden],
             g: vec![0.0f32; self.hidden],
             g_new: vec![0.0f32; self.hidden],
             pg: vec![0.0f32; self.joint_hidden],
@@ -85,31 +108,27 @@ impl TdtHead {
         let mut layer = 0;
         while layer < self.lstm.len() {
             let l = &self.lstm[layer];
+            let mut j = 0;
+            while j < hd {
+                s.xh[j] = if layer == 0 { self.embed[token * hd + j] } else { s.h_new[layer - 1][j] };
+                s.xh[hd + j] = s.h[layer][j];
+                j += 1;
+            }
             {
-                let x: &[f32] = if layer == 0 {
-                    &self.embed[token * hd..(token + 1) * hd]
-                } else {
-                    &s.h_new[layer - 1]
-                };
+                let xh: &[f32] = &s.xh;
                 let f = |first: usize, chunk: &mut [f32]| {
                     let n = chunk.len();
-                    kernels::gemm(x, 1, hd, &l.wx[first * hd..(first + n) * hd], n, Some(&l.bias[first..first + n]), Act::None, 0.0, chunk);
+                    kernels::gemm(xh, 1, 2 * hd, &l.w[first * 2 * hd..(first + n) * 2 * hd], n, Some(&l.bias[first..first + n]), Act::None, 0.0, chunk);
                 };
                 kernels::par_chunks(&mut s.gates, 1, 4 * hd, threads, &f);
-                let hp: &[f32] = &s.h[layer];
-                let f2 = |first: usize, chunk: &mut [f32]| {
-                    let n = chunk.len();
-                    kernels::gemm(hp, 1, hd, &l.wh[first * hd..(first + n) * hd], n, None, Act::None, 0.0, chunk);
-                };
-                kernels::par_chunks(&mut s.gates2, 1, 4 * hd, threads, &f2);
             }
             // PyTorch gate order: input, forget, cell, output.
             let mut j = 0;
             while j < hd {
-                let gi = kernels::sigmoid(s.gates[j] + s.gates2[j]);
-                let gf = kernels::sigmoid(s.gates[hd + j] + s.gates2[hd + j]);
-                let gg = (s.gates[2 * hd + j] + s.gates2[2 * hd + j]).tanh();
-                let go = kernels::sigmoid(s.gates[3 * hd + j] + s.gates2[3 * hd + j]);
+                let gi = kernels::sigmoid(s.gates[j]);
+                let gf = kernels::sigmoid(s.gates[hd + j]);
+                let gg = s.gates[2 * hd + j].tanh();
+                let go = kernels::sigmoid(s.gates[3 * hd + j]);
                 let c = gf * s.c[layer][j] + gi * gg;
                 s.c_new[layer][j] = c;
                 s.h_new[layer][j] = go * c.tanh();

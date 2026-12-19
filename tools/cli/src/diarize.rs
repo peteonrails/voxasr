@@ -6,7 +6,7 @@
 //!   --mode A|B             A: commit on each feed (default); B: fixed chunk grid (= batch)
 //!   --feed-ms N            feed the audio in slices of N ms (default 30000; 0 = one feed)
 //!   --min-chunk-ms N       mode A: shortest chunk a feed commits (default 2000)
-//!   --preset P             default | very_high | high | low
+//!   --preset P             default | very_high | low
 //!   --threshold T          slot activity threshold (default 0.5)
 //!   --rttm FILE            write the turns as RTTM (default: stdout)
 //!   --uri NAME             RTTM file id (default: the wav's stem)
@@ -102,7 +102,6 @@ pub fn main(args: &[String]) {
                 p.preset = match next().as_str() {
                     "default" => Preset::Default,
                     "very_high" => Preset::VeryHigh,
-                    "high" => Preset::High,
                     "low" => Preset::Low,
                     _ => usage(),
                 }

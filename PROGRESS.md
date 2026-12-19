@@ -352,3 +352,73 @@ Q8_0 near-ties: activation quantization amplifies last-bit differences
 24 layers), so the margin between portable and AVX-512 differs by up to
 0.09 logits. `hello16k` at Q8_0 flipped "Rattle"/"rattle" between kernel
 sets until the quantizer matched ggml's (`127/amax`, ties to even).
+
+## 2026-12-19: phase 1, native Sortformer diarizer (branch p1/sortformer)
+
+Model: `diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf` (sha256 a5dacdc6...),
+the file E0-E4 used. Reference: transcribe-cpp 0.5.2's DIARIZE role as a
+black box, through `~/Work/voxasr-research/diar-eval` (CPU, 8 threads, whole
+file, default preset); its RTTMs for the parity corpus are in
+`diar-eval/out/p1ref/`. Machine load was 35-60 all afternoon (other agents).
+
+### Design
+
+- `conformer.rs`: `Encoder::run` = `subsample()` + `layers()`, because the
+  speaker cache holds subsampled (pre-encode) frames. Linear-layer and
+  depthwise biases are optional (Sortformer's NEST encoder has them, Parakeet
+  doesn't); the encoder loader moved to `load.rs`.
+- `sortformer.rs`: the model (17 conformer blocks with xscaling and full
+  attention, 512->192 projection, 18 post-LN Transformer blocks, ReLU, fc1,
+  ReLU, 4-way head, sigmoid) and `StreamState` (speaker cache, FIFO, silence
+  profile; NeMo's synchronous `streaming_update` and AOSC compression,
+  translated, see PROVENANCE.md). The AOSC constants and `xscaling: true`
+  come from the model's own `model_config.yaml`; the GGUF has only the
+  geometry (chunk 188, cache 188, FIFO 0, update 188).
+- `diarize.rs`: the stream. Pre-emphasized PCM tail plus mel frames computed
+  as their windows fill (the frontend is unnormalized, so frames equal the
+  batch ones); chunks cut on NeMo's `streaming_feat_loader` grid (mode B)
+  or, in mode A, the remainder of each feed (less the 80 ms right context) as
+  a short chunk when it is at least `min_chunk` frames. Each chunk: pre-encode
+  on the device, read back; `[cache | FIFO | chunk] * sqrt(512)` uploaded;
+  layers, Transformer, head; probabilities read back; host-side update.
+  Turns: a slot is active while p > 0.5; a turn still open at the end of an
+  update is cut at `committed_ms` and continues from there in the next.
+  Snapshot: magic `VXSF`, version 1, model id (FNV-1a of the GGUF header plus
+  64 samples of 4 KiB of tensor data), the config, PCM tail, pending mel,
+  cache, FIFO, silence profile, open turns. 1.14 MB in mode B mid-file,
+  0.4 MB in mode A.
+- Ops added (portable, AVX2, AVX-512, Vulkan, with selftest cases): plain
+  multi-head `attention` with NeMo's future-key mask (head width 24: values
+  padded to whole panels), `Act::Sigmoid` in every matmul epilogue, and
+  `activate` (element-wise act; the head's input ReLU).
+- Facade: `Model` is a family enum (Parakeet | Sortformer); `Model::diarizer`
+  gives a `DiarizeStream` (feed, flush, reset, snapshot, restore,
+  committed_ms, samples_fed). CLI: `voxasr diarize`.
+
+### First results
+
+- First run: segmentation identical to the reference on tts3, humans2 and
+  mix4 (every turn, start and duration), with xscaling on, full attention and
+  plain p > 0.5 binarization (the frontend's `n / hop` frame count, as for
+  Parakeet).
+- zoomhard: same three slots and turns; 15 frames of 4500 flip near the
+  threshold (DER 0.58 against the reference at no collar). Chunks 0 and 1
+  match exactly; the flips start in chunk 2, which has 29 frames within 0.02
+  of the threshold. Our own kernel sets disagree with each other by as much
+  (portable vs AVX-512: 26 flipped frames, up to 0.012 in chunk 0 before any
+  cache effect): Q8_0 activation quantization turns last-bit differences into
+  whole quantization steps. Against the ground truth the reference scores
+  10.70 and our sets 10.58-11.79 (Vulkan picks S2 instead of S4 for the
+  pitched voice at an ambiguous chunk start; same segmentation otherwise).
+  Tried and dropped: never updating the mean silence embedding (54 flips).
+- Slice invariance (mode B): 30 s, 7 s, 1 s and 333 ms feeds give
+  bit-identical probabilities and RTTMs to one whole-file feed (mix4,
+  zoomhard).
+- Snapshot invariance: zoomhard, 7 s feeds, stop at 180 s (B) or 182 s (A,
+  on a feed boundary), snapshot, restore in a new process, finish:
+  probabilities bit-identical to the continuous run in both modes; the RTTMs
+  are identical once the pieces of the turn that spans the process boundary
+  are merged.
+- Positions: each layer's projected relative positions depend only on the
+  sequence length, so a stream projects the table for its longest sequence
+  once and every chunk reads the middle rows (bit-identical).

@@ -70,8 +70,6 @@ pub enum Preset {
     Default,
     /// 30.4 s latency: chunk 340, right context 40, FIFO 40, update 300.
     VeryHigh,
-    /// 10 s latency: chunk 124, right context 1, FIFO 124, update 124.
-    High,
     /// 1.04 s latency: chunk 6, right context 7, FIFO 188, update 144.
     Low,
 }
@@ -128,13 +126,6 @@ impl Sortformer {
                 p.right_context = 40;
                 p.fifo_len = 40;
                 p.update_period = 300;
-                p.spkcache_len = 188;
-            }
-            Preset::High => {
-                p.chunk_len = 124;
-                p.right_context = 1;
-                p.fifo_len = 124;
-                p.update_period = 124;
                 p.spkcache_len = 188;
             }
             Preset::Low => {

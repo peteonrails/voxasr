@@ -1,0 +1,29 @@
+# reftool zmm: 17336; model parakeet-tdt-0.6b-v3-F16.gguf
+# load 7.59 9.53 13.54, gpu busy 0 31 
+ref	speech_hello.wav	median_ms	35.47	min_ms	32.59	Hello world.
+voxasr	speech_hello.wav	median_ms	54.10	min_ms	53.18	Hello world.
+seed	speech_hello.wav	median_ms	52.83	min_ms	52.50	Hello world.
+ref	speech_hello.wav	median_ms	47.43	min_ms	33.58	Hello world.
+voxasr	speech_hello.wav	median_ms	53.08	min_ms	52.48	Hello world.
+seed	speech_hello.wav	median_ms	53.04	min_ms	52.54	Hello world.
+# load 7.91 9.47 13.36, gpu busy 0 32 
+ref	speech_long.wav	median_ms	61.09	min_ms	52.19	This is a longer test of voice activity detection with multiple words and phrases.
+voxasr	speech_long.wav	median_ms	81.12	min_ms	79.51	This is a longer test of voice activity detection with multiple words and phrases.
+seed	speech_long.wav	median_ms	80.69	min_ms	80.15	This is a longer test of voice activity detection with multiple words and phrases.
+ref	speech_long.wav	median_ms	56.16	min_ms	51.18	This is a longer test of voice activity detection with multiple words and phrases.
+voxasr	speech_long.wav	median_ms	80.64	min_ms	79.44	This is a longer test of voice activity detection with multiple words and phrases.
+seed	speech_long.wav	median_ms	80.61	min_ms	79.60	This is a longer test of voice activity detection with multiple words and phrases.
+# load 7.52 9.36 13.30, gpu busy 0 11 
+ref	hello16k.wav	median_ms	67.05	min_ms	55.05	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+voxasr	hello16k.wav	median_ms	84.11	min_ms	82.93	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+seed	hello16k.wav	median_ms	84.57	min_ms	83.21	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+ref	hello16k.wav	median_ms	60.50	min_ms	56.22	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+voxasr	hello16k.wav	median_ms	85.03	min_ms	84.57	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+seed	hello16k.wav	median_ms	85.08	min_ms	82.78	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+# load 7.96 9.42 13.30, gpu busy 0 27 
+ref	long30.wav	median_ms	485.20	min_ms	449.42	Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.
+voxasr	long30.wav	median_ms	298.66	min_ms	282.34	Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.
+seed	long30.wav	median_ms	298.61	min_ms	281.29	Hello, comma this is vox type written in rattle period new line does it work question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.
+ref	long30.wav	median_ms	478.61	min_ms	459.95	Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.
+voxasr	long30.wav	median_ms	299.85	min_ms	282.76	Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.
+seed	long30.wav	median_ms	291.84	min_ms	282.65	Hello, comma this is vox type written in rattle period new line does it work question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.

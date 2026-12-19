@@ -230,7 +230,7 @@ impl Runtime {
     }
 
     pub fn load(&self, path: &str, choice: &Choice) -> Result<Arc<Model>, Error> {
-        self.load_with(path, choice, false)
+        self.load_with(path, choice, host_decode_env())
     }
 
     /// `host_decoder`: on a GPU, also keep the TDT head on the host so a
@@ -335,6 +335,12 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
     }
 }
 
+/// `VOXASR_HOST_DECODE=1`: on a GPU, run the TDT decoder on the CPU (one
+/// GPU submission per transcription instead of one per emitted token).
+fn host_decode_env() -> bool {
+    std::env::var("VOXASR_HOST_DECODE").map(|v| v == "1").unwrap_or(false)
+}
+
 enum Backend {
     Cpu(Arc<CpuWeights>),
     Vk { ctx: Arc<DeviceCtx>, weights: Arc<VkWeights>, dec: VkTdtWeights },
@@ -402,7 +408,7 @@ impl Model {
         Ok(Session {
             ops,
             model: self.clone(),
-            cpu_decode: false,
+            cpu_decode: self.host_decoder && self.on_gpu() && host_decode_env(),
             plan: None,
             enc_proj: None,
             mel_host: Vec::new(),

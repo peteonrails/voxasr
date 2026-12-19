@@ -4,7 +4,9 @@
 # Steady state: model loaded once, one warmup, median of N transcriptions.
 # End to end: a fresh process per clip (load + device init + one run), median of M.
 # Every timed part runs under an exclusive lock on bench.lock, after the
-# 1-minute load average drops below 8. Runs under nice.
+# 1-minute load average drops below 8 (and, with GPU_MAX=N, every GPU is
+# under N% busy; the desktop alone often keeps it at 50%). The GPU's busy
+# percentage is logged per clip. Runs under nice.
 set -e
 cd "$(dirname "$0")/.."
 N=${1:-7}
@@ -23,7 +25,8 @@ echo "# reftool zmm: $(objdump -d $REF | grep -c zmm); model $(basename $MODEL)"
 wait_quiet() {
   for i in $(seq 1 360); do
     l=$(cut -d' ' -f1 /proc/loadavg)
-    if awk -v l="$l" 'BEGIN{exit !(l < 8)}'; then return 0; fi
+    g=$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | tail -1)
+    if awk -v l="$l" -v g="${g:-0}" -v m="${GPU_MAX:-101}" 'BEGIN{exit !(l < 8 && g < m)}'; then return 0; fi
     sleep 10
   done
   echo "load never dropped below 8" >&2; exit 1
@@ -33,12 +36,15 @@ ns() { date +%s%N; }
 
 for clip in $CLIPS; do
   wait_quiet
-  echo "# load $(cut -d' ' -f1-3 /proc/loadavg)"
+  echo "# load $(cut -d' ' -f1-3 /proc/loadavg), gpu busy $(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | tr '\n' ' ')"
   flock -x -o $LOCK bash -c "
     nice $REF vulkan 8 $N $MODEL $clip 2>/dev/null
     nice $VOX --device vulkan:0 --threads 8 --runs $N $MODEL $clip 2>/dev/null
+    [ -n \"\${SEED:-}\" ] && nice \$SEED --device vulkan:0 --threads 8 --runs $N $MODEL $clip 2>/dev/null | sed 's/^voxasr/seed/'
     nice $REF vulkan 8 $N $MODEL $clip 2>/dev/null
     nice $VOX --device vulkan:0 --threads 8 --runs $N $MODEL $clip 2>/dev/null
+    [ -n \"\${SEED:-}\" ] && nice \$SEED --device vulkan:0 --threads 8 --runs $N $MODEL $clip 2>/dev/null | sed 's/^voxasr/seed/'
+    true
   "
 done
 

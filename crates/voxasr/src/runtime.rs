@@ -294,6 +294,7 @@ impl Runtime {
             f_min: def.mel.f_min,
             f_max: def.mel.f_max,
             preemph: def.mel.preemph,
+            normalize: def.mel.normalize,
         })
         .map_err(Error::Model)?;
         // The CPU path always keeps the host head: it decodes there.

@@ -2,8 +2,13 @@
 //! (FilterbankFeatures): pre-emphasis, a centered STFT with a symmetric Hann
 //! window zero-padded to n_fft, power spectrum, a Slaney-normalized mel
 //! filterbank (librosa's construction, htk = false), log with an additive
-//! guard of 2^-24, and per-feature normalization over the utterance.
-//! Dither is a training-time augmentation and is not applied.
+//! guard of 2^-24, and (when the model asks for it) per-feature
+//! normalization over the utterance. Dither is a training-time augmentation
+//! and is not applied.
+//!
+//! Without normalization a frame depends only on the samples under its
+//! window, so frames can be computed as audio arrives
+//! ([`Frontend::compute_range`]) and equal the whole-clip result.
 
 pub struct MelConfig {
     pub sample_rate: usize,
@@ -14,6 +19,9 @@ pub struct MelConfig {
     pub f_min: f64,
     pub f_max: f64,
     pub preemph: f32,
+    /// Per-feature normalization over the clip (NeMo `normalize =
+    /// per_feature`); off for `normalize = none`.
+    pub normalize: bool,
 }
 
 pub struct Frontend {
@@ -212,42 +220,47 @@ impl Frontend {
         }
     }
 
-    /// Features as [n_frames][n_mels], row-major. `out` must hold
-    /// n_frames(audio.len()) * n_mels values.
-    pub fn compute(&self, audio: &[f32], out: &mut [f32], par: &dyn crate::par::Parallel) {
+    /// Pre-emphasis of `audio`, `prev` being the sample before it (`None`
+    /// at the start of a clip, where the first sample is kept as is).
+    pub fn preemphasize(&self, audio: &[f32], prev: Option<f32>, out: &mut Vec<f64>) {
+        let a = self.cfg.preemph as f64;
+        let mut last = prev;
+        for &v in audio {
+            let y = match last {
+                Some(p) => (v as f64) - a * (p as f64),
+                None => v as f64,
+            };
+            out.push(y);
+            last = Some(v);
+        }
+    }
+
+    /// Frames `first .. first + frames` as [frames][n_mels], unnormalized.
+    /// `x` holds pre-emphasized samples `x_base .. x_base + x.len()` of a
+    /// clip; samples outside `0 .. n_total` are the STFT's zero padding, and
+    /// every other sample a frame reads must be in `x`. Frame t reads
+    /// samples `t * hop - n_fft / 2 .. t * hop + n_fft / 2`.
+    pub fn compute_range(&self, x: &[f64], x_base: usize, n_total: usize, first: usize, frames: usize, out: &mut [f32], par: &dyn crate::par::Parallel) {
         let n_fft = self.cfg.n_fft;
         let hop = self.cfg.hop;
         let n_mels = self.cfg.n_mels;
         let n_bins = self.n_bins;
-        let n = audio.len();
-        let frames = self.n_frames(n);
-        // Pre-emphasis.
-        let mut x = vec![0.0f64; n];
-        if n > 0 {
-            x[0] = audio[0] as f64;
-        }
-        let mut i = 1;
-        while i < n {
-            x[i] = (audio[i] as f64) - (self.cfg.preemph as f64) * (audio[i - 1] as f64);
-            i += 1;
-        }
         let pad = n_fft / 2;
         let guard = 1.0f64 / 16777216.0;
-        let xr = &x;
         // Frames are independent: split them across threads.
-        let frame = |first: usize, chunk: &mut [f32]| {
+        let frame = |at: usize, chunk: &mut [f32]| {
             let mut re = vec![0.0f64; n_fft];
             let mut im = vec![0.0f64; n_fft];
             let mut power = vec![0.0f64; n_bins];
             let rows = chunk.len() / n_mels;
             let mut r = 0;
             while r < rows {
-                let t = first + r;
+                let t = first + at + r;
                 // Frame t covers padded[t*hop .. t*hop + n_fft], padded = pad zeros + x + pad zeros.
                 let mut k = 0;
                 while k < n_fft {
                     let pos = t * hop + k;
-                    let v = if pos >= pad && pos - pad < n { xr[pos - pad] } else { 0.0 };
+                    let v = if pos >= pad && pos - pad < n_total { x[pos - pad - x_base] } else { 0.0 };
                     re[k] = v * self.window[k];
                     im[k] = 0.0;
                     k += 1;
@@ -275,6 +288,20 @@ impl Frontend {
         };
         let parts = par.threads().min(frames / 8 + 1);
         crate::par::rows_mut(par, &mut out[..frames * n_mels], n_mels, frames, parts, &frame);
+    }
+
+    /// Features as [n_frames][n_mels], row-major. `out` must hold
+    /// n_frames(audio.len()) * n_mels values.
+    pub fn compute(&self, audio: &[f32], out: &mut [f32], par: &dyn crate::par::Parallel) {
+        let n_mels = self.cfg.n_mels;
+        let n = audio.len();
+        let frames = self.n_frames(n);
+        let mut x: Vec<f64> = Vec::with_capacity(n);
+        self.preemphasize(audio, None, &mut x);
+        self.compute_range(&x, 0, n, 0, frames, out, par);
+        if !self.cfg.normalize {
+            return;
+        }
         // Per-feature normalization (unbiased std, +1e-5 on the std).
         let mut m = 0;
         while m < n_mels {

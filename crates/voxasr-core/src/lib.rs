@@ -33,6 +33,7 @@ pub mod cpu;
 pub mod extents;
 pub mod gguf;
 pub mod kernels;
+pub mod load;
 pub mod mel;
 pub mod ops;
 pub mod par;

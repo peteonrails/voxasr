@@ -1,1 +1,4 @@
 common --override_module=rattle=/home/pete/Work/rattle-src/rattle/rattle
+build --disk_cache=/home/pete/Work/rattle-src/bazel-cache
+build --jobs=8
+build --local_resources=memory=HOST_RAM*.25

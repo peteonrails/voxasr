@@ -1,0 +1,52 @@
+#version 460
+#include "common.glsl"
+// Small elementwise steps of the transducer decoder, picked by `op`:
+// 0: xh = [embed[token] (f16 row) ; h]                    (n = hidden)
+// 1: LSTM cell: gates [4n] -> c, h in place; also xh = [h ; h_next]
+//    when h_next is given (input of the next layer), and g = h if given.
+// 2: z[b] = relu(E[t + b] + pg) for b < B                  (n = joint hidden)
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 a; uvec2 b; uvec2 c; uvec2 d; uvec2 e;
+    uint op; uint n; uint token; uint count;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (p.op == 0u) {
+        // a = embed (f16 rows of n), b = h, c = xh
+        if (i >= p.n) return;
+        UBuf Em = UBuf(p.a);
+        uint at = p.token * p.n + i;
+        vec2 two = unpackHalf2x16(Em.v[at >> 1u]);
+        FBuf XH = FBuf(p.c);
+        XH.v[i] = (at & 1u) == 0u ? two.x : two.y;
+        XH.v[p.n + i] = FBuf(p.b).v[i];
+    } else if (p.op == 1u) {
+        // a = gates [4n] (i, f, g, o), b = h, c = c state, d = xh or 0, e = h of next layer or g
+        if (i >= p.n) return;
+        FBuf G = FBuf(p.a);
+        float gi = sigm(G.v[i]);
+        float gf = sigm(G.v[p.n + i]);
+        float gg = 2.0 * sigm(2.0 * G.v[2u * p.n + i]) - 1.0;
+        float go = sigm(G.v[3u * p.n + i]);
+        FBuf Cs = FBuf(p.c);
+        float cn = gf * Cs.v[i] + gi * gg;
+        Cs.v[i] = cn;
+        float hn = go * (2.0 * sigm(2.0 * cn) - 1.0);
+        FBuf(p.b).v[i] = hn;
+        if (p.count == 1u) {
+            FBuf XH = FBuf(p.d);
+            XH.v[i] = hn;
+            XH.v[p.n + i] = FBuf(p.e).v[i];
+        } else {
+            FBuf(p.e).v[i] = hn;
+        }
+    } else {
+        // a = E [T][n], b = pg, c = z [count][n], token = first frame
+        if (i >= p.count * p.n) return;
+        uint r = i / p.n;
+        uint j = i - r * p.n;
+        float v = FBuf(p.a).v[(p.token + r) * p.n + j] + FBuf(p.b).v[j];
+        FBuf(p.c).v[i] = max(v, 0.0);
+    }
+}

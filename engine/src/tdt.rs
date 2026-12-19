@@ -191,67 +191,111 @@ impl TdtHead {
 
     /// Greedy TDT decoding over `t` frames of `enc_proj` ([t][joint_hidden]).
     pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, threads: usize) -> Vec<usize> {
-        // Reset state. The start symbol is blank, whose embedding row is the pad row.
+        let mut src = CpuJoint { head: self, s, enc_proj, threads };
+        greedy(&mut src, t, self.blank, &self.durations, self.max_symbols)
+    }
+}
+
+/// Where the greedy loop gets its decisions from: the predictor state and
+/// the joint network, on whichever device holds them.
+pub trait JointSource {
+    /// Reset the predictor and run it on the start symbol.
+    fn start(&mut self, t: usize);
+    /// Run the predictor on an emitted token from the accepted state, and
+    /// accept the result. `t` is the current frame.
+    fn emit(&mut self, token: usize, t: usize);
+    /// (token, duration index) with the largest logits at frame `t`, under
+    /// the current predictor output. Ties go to the lowest index.
+    fn query(&mut self, t: usize) -> (usize, usize);
+}
+
+/// Greedy TDT decoding (NeMo's GreedyTDTInfer loop semantics).
+pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[usize], max_symbols: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    src.start(0);
+    let mut time = 0;
+    while time < t {
+        let mut symbols = 0;
+        let mut need_loop = true;
+        while need_loop && symbols < max_symbols {
+            let (best, bd) = src.query(time);
+            let mut skip = durations[bd];
+            if best == blank {
+                if skip == 0 {
+                    skip = 1;
+                }
+            } else {
+                out.push(best);
+                src.emit(best, time);
+            }
+            symbols += 1;
+            time += skip;
+            need_loop = skip == 0;
+        }
+        if symbols == max_symbols {
+            time += 1;
+        }
+    }
+    out
+}
+
+/// The CPU joint source: the predictor and joint run on demand, one frame
+/// at a time.
+pub struct CpuJoint<'a> {
+    head: &'a TdtHead,
+    s: &'a mut DecodeState,
+    enc_proj: &'a [f32],
+    threads: usize,
+}
+
+impl<'a> JointSource for CpuJoint<'a> {
+    fn start(&mut self, _t: usize) {
+        let h = self.head;
         let mut layer = 0;
-        while layer < self.lstm.len() {
+        while layer < h.lstm.len() {
             let mut j = 0;
-            while j < self.hidden {
-                s.h[layer][j] = 0.0;
-                s.c[layer][j] = 0.0;
+            while j < h.hidden {
+                self.s.h[layer][j] = 0.0;
+                self.s.c[layer][j] = 0.0;
                 j += 1;
             }
             layer += 1;
         }
-        self.predict(s, self.blank, threads);
-        self.accept(s);
-        // The state after the start symbol is where the first emitted token's
-        // predictor step starts from (NeMo stores hidden_prime from the SOS step).
-        let jh = self.joint_hidden;
-        let n_tok = self.vocab;
-        let n_dur = self.durations.len();
-        let mut out: Vec<usize> = Vec::new();
-        let mut time = 0;
-        while time < t {
-            let e = &enc_proj[time * jh..(time + 1) * jh];
-            let mut symbols = 0;
-            let mut need_loop = true;
-            while need_loop && symbols < self.max_symbols {
-                self.joint(s, e, false, threads);
-                let mut best = 0;
-                let mut j = 1;
-                while j < n_tok {
-                    if s.logits[j] > s.logits[best] {
-                        best = j;
-                    }
-                    j += 1;
-                }
-                let mut bd = 0;
-                let mut j = 1;
-                while j < n_dur {
-                    if s.logits[n_tok + j] > s.logits[n_tok + bd] {
-                        bd = j;
-                    }
-                    j += 1;
-                }
-                let mut skip = self.durations[bd];
-                if best == self.blank {
-                    if skip == 0 {
-                        skip = 1;
-                    }
-                } else {
-                    out.push(best);
-                    // The predictor runs from the new label and the accepted state.
-                    self.predict(s, best, threads);
-                    self.accept(s);
-                }
-                symbols += 1;
-                time += skip;
-                need_loop = skip == 0;
+        // The start symbol is blank, whose embedding row is the pad row; the
+        // state after it is where the first emitted token's step starts.
+        h.predict(self.s, h.blank, self.threads);
+        h.accept(self.s);
+    }
+
+    fn emit(&mut self, token: usize, _t: usize) {
+        self.head.predict(self.s, token, self.threads);
+        self.head.accept(self.s);
+    }
+
+    fn query(&mut self, t: usize) -> (usize, usize) {
+        let h = self.head;
+        let jh = h.joint_hidden;
+        let e = &self.enc_proj[t * jh..(t + 1) * jh];
+        h.joint(self.s, e, false, self.threads);
+        let n_tok = h.vocab;
+        let n_dur = h.durations.len();
+        let l = &self.s.logits;
+        let mut best = 0;
+        let mut j = 1;
+        while j < n_tok {
+            if l[j] > l[best] {
+                best = j;
             }
-            if symbols == self.max_symbols {
-                time += 1;
-            }
+            j += 1;
         }
-        out
+        let mut bd = 0;
+        let mut j = 1;
+        while j < n_dur {
+            if l[n_tok + j] > l[n_tok + bd] {
+                bd = j;
+            }
+            j += 1;
+        }
+        (best, bd)
     }
 }

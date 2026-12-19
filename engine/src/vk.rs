@@ -17,6 +17,11 @@ const K_DWCONV2D: u32 = 7;
 const K_GEMM_REDUCE: u32 = 8;
 const K_ATTENTION_LONG: u32 = 9;
 const ATT_SHORT_T: usize = 1024;
+const K_GEMM_SMALL16: u32 = 13;
+const K_GEMM_SMALL32: u32 = 14;
+const K_GEMM_SMALL64: u32 = 15;
+/// Up to this many rows, an F16 matmul uses the bandwidth-bound kernel.
+const SMALL_M: usize = 16;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -28,7 +33,7 @@ struct WeightLoc {
 }
 
 pub struct VkOps {
-    h: u64,
+    pub(crate) h: u64,
     chunk_id: u32,
     chunk_addr: u64,
     chunk_used: u64,
@@ -53,6 +58,13 @@ fn push_addr(p: &mut Vec<u32>, a: u64) {
     p.push((a >> 32) as u32);
 }
 
+fn small_target() -> usize {
+    match std::env::var("VOXASR_SMALL_TARGET") {
+        Ok(v) => v.parse().unwrap_or(256),
+        Err(_) => 256,
+    }
+}
+
 fn ceil_div(a: usize, b: usize) -> u32 {
     ((a + b - 1) / b) as u32
 }
@@ -69,7 +81,7 @@ impl VkOps {
         Ok(VkOps { h, chunk_id: 0, chunk_addr: 0, chunk_used: 0, chunk_size: 0, weights: Vec::new(), bufs: Vec::new(), recording: false, scratch: None, gpu_ns: 0, dispatches: 0 })
     }
 
-    fn fail(&self, what: &str) -> ! {
+    pub(crate) fn fail(&self, what: &str) -> ! {
         let mut buf = vec![0u8; 512];
         let n = vkffi::error(self.h, &mut buf);
         buf.truncate(n);
@@ -95,15 +107,38 @@ impl VkOps {
         (self.chunk_id, off, self.chunk_addr + off)
     }
 
-    fn waddr(&self, w: &Weight) -> u64 {
+    pub(crate) fn waddr(&self, w: &Weight) -> u64 {
         self.weights[w.id as usize].addr
     }
 
-    fn baddr(&self, b: Buf) -> u64 {
-        self.bufs[b.id as usize].1
+    pub(crate) fn baddr(&self, b: Buf) -> u64 {
+        self.bufs[b.id as usize].1 + (b.off as u64) * 4
     }
 
-    fn dispatch(&mut self, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32) {
+    /// The voxvk id of an activation buffer.
+    pub(crate) fn vk_id(&self, b: Buf) -> u32 {
+        self.bufs[b.id as usize].0
+    }
+
+    pub(crate) fn begin_batch(&mut self) {
+        if !self.recording {
+            if vkffi::begin(self.h) != 0 {
+                self.fail("begin");
+            }
+            self.recording = true;
+        }
+    }
+
+    /// Record a copy between a buffer and the staging area in the open batch.
+    pub(crate) fn record_copy(&mut self, to_host: bool, b: Buf, staging_offset: u64, floats: usize) {
+        self.begin_batch();
+        let id = self.vk_id(b);
+        if vkffi::copy(self.h, if to_host { 1 } else { 0 }, id, (b.off * 4) as u64, staging_offset, (floats * 4) as u64) != 0 {
+            self.fail("copy");
+        }
+    }
+
+    pub(crate) fn dispatch(&mut self, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32) {
         if !self.recording {
             if vkffi::begin(self.h) != 0 {
                 self.fail("begin");
@@ -163,7 +198,7 @@ impl Ops for VkOps {
         let addr = vkffi::address(self.h, id);
         let bid = self.bufs.len() as u32;
         self.bufs.push((id, addr));
-        Buf { id: bid, len }
+        Buf { id: bid, len, off: 0 }
     }
 
     fn write(&mut self, b: Buf, data: &[f32]) {
@@ -174,6 +209,17 @@ impl Ops for VkOps {
         if vkffi::write_f32(self.h, self.bufs[b.id as usize].0, 0, data) != 0 {
             self.fail("write");
         }
+    }
+
+    fn upload(&mut self, b: Buf, data: &[f32]) {
+        assert!(data.len() <= b.len && data.len() * 4 <= (60 << 20), "upload too large for staging");
+        if self.recording {
+            self.flush();
+        }
+        if vkffi::stage_write(self.h, 0, data) != 0 {
+            self.fail("stage write");
+        }
+        self.record_copy(false, b, 0, data.len());
     }
 
     fn read(&mut self, b: Buf, out: &mut [f32]) {
@@ -210,18 +256,22 @@ impl Ops for VkOps {
         if accumulate != 0.0 {
             flags |= 8;
         }
-        let groups = ceil_div(n, 64) as usize * ceil_div(m, 64) as usize;
+        let small = w.dtype == DType::F16 && m <= SMALL_M;
+        let (col_tile, k_quantum) = if small { (64, 128) } else { (64, 32) };
+        let groups = ceil_div(n, col_tile) as usize * if small { 1 } else { ceil_div(m, 64) as usize };
+        let target = if small { small_target() } else { TARGET_GROUPS };
         let mut splits = 1;
-        if groups < TARGET_GROUPS {
-            splits = (TARGET_GROUPS + groups - 1) / groups;
-            if splits > k / 64 {
-                splits = k / 64;
+        if groups < target {
+            splits = (target + groups - 1) / groups;
+            if splits > k / (2 * k_quantum) {
+                splits = k / (2 * k_quantum);
             }
             if splits < 1 {
                 splits = 1;
             }
         }
-        let kchunk = ((k + splits - 1) / splits + 31) / 32 * 32;
+        let kchunk = ((k + splits - 1) / splits + k_quantum - 1) / k_quantum * k_quantum;
+
         let splits = (k + kchunk - 1) / kchunk;
         if splits > 1 {
             let need = splits * m * n;
@@ -256,11 +306,22 @@ impl Ops for VkOps {
         p.push(n as u32);
         p.push(kchunk as u32);
         p.push(accumulate.to_bits());
-        let kernel = match w.dtype {
-            DType::F16 => K_GEMM_F16,
-            DType::F32 => K_GEMM_F32,
-        };
-        self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32);
+        if small {
+            let kernel = if m <= 16 {
+                K_GEMM_SMALL16
+            } else if m <= 32 {
+                K_GEMM_SMALL32
+            } else {
+                K_GEMM_SMALL64
+            };
+            self.dispatch(kernel, &p, ceil_div(n, 64), 1, splits as u32);
+        } else {
+            let kernel = match w.dtype {
+                DType::F16 => K_GEMM_F16,
+                DType::F32 => K_GEMM_F32,
+            };
+            self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32);
+        }
         if splits > 1 {
             let mut r: Vec<u32> = Vec::with_capacity(12);
             r.push(p[4]);
@@ -380,7 +441,7 @@ impl Ops for VkOps {
         let mut s = format!("  gpu {:.2} ms over {} dispatches\n", (self.gpu_ns as f64) / 1e6, self.dispatches);
         let mut kt = vec![0u64; 32];
         if vkffi::kernel_times(self.h, &mut kt) == 0 {
-            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_l"];
+            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_l", "gemv_f16", "dec_step", "argmax", "gemm_small16", "gemm_small32", "gemm_small64"];
             let mut k = 0;
             while k < names.len() {
                 if kt[2 * k + 1] > 0 {

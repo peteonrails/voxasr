@@ -32,5 +32,7 @@ pub mod selftest;
 pub mod tdt;
 #[path = "../src/vk.rs"]
 pub mod vk;
+#[path = "../src/vkdec.rs"]
+pub mod vkdec;
 #[path = "../src/wav.rs"]
 pub mod wav;

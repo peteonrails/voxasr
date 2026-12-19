@@ -143,9 +143,10 @@ impl Encoder {
     }
 
     /// Queue the encoder for `n_mel` frames already written to `plan.mel`.
+    /// `pos` holds the relative positions for this T (rows T-1 .. -(T-1)).
     /// Returns T and the buffer that holds the result, [T][d]. `pos` must hold the
     /// relative positions for T (see `rel_positions`) in `plan.pos_in`.
-    pub fn run(&self, ops: &mut dyn Ops, plan: &Plan, n_mel: usize) -> (usize, Buf) {
+    pub fn run(&self, ops: &mut dyn Ops, plan: &Plan, pos: Buf, n_mel: usize) -> (usize, Buf) {
         let s = &self.sub;
         let c = s.channels;
         let f0 = self.n_mels;
@@ -176,7 +177,7 @@ impl Encoder {
             // Self-attention with relative positions.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_attn.gamma, &l.norm_attn.beta, eps);
             ops.matmul(plan.h, &l.qkv, None, plan.big, t, Act::None, 0.0);
-            ops.matmul(plan.pos_in, &l.pos, None, plan.pos_p, 2 * t - 1, Act::None, 0.0);
+            ops.matmul(pos, &l.pos, None, plan.pos_p, 2 * t - 1, Act::None, 0.0);
             ops.rel_attention(plan.big, plan.pos_p, &l.bias_u, &l.bias_v, plan.att, t, self.heads, dk);
             ops.matmul(plan.att, &l.out, None, cur, t, Act::None, 1.0);
             // Convolution module.

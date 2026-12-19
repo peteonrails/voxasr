@@ -1,0 +1,3 @@
+# load 2.95 4.00 9.54
+ref	speech_hello.wav	median_ms	27.48	min_ms	25.79	Hello world.
+ref	speech_hello.wav	median_ms	23.20	min_ms	21.83	Hello world.

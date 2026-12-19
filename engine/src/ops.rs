@@ -21,11 +21,21 @@ pub enum DType {
     F16,
 }
 
-/// An activation buffer, sized when it is created.
+/// An activation buffer, sized when it is created, or a view of one that
+/// starts `off` values in (only matmul inputs take views).
 #[derive(Clone, Copy)]
 pub struct Buf {
     pub id: u32,
     pub len: usize,
+    pub off: usize,
+}
+
+impl Buf {
+    /// The part of this buffer from `skip` values on.
+    pub fn view(self, skip: usize) -> Buf {
+        assert!(skip <= self.len);
+        Buf { id: self.id, len: self.len - skip, off: self.off + skip }
+    }
 }
 
 /// A resident weight: `rows x cols` values.
@@ -48,6 +58,10 @@ pub trait Ops {
 
     fn buffer(&mut self, len: usize) -> Buf;
     fn write(&mut self, b: Buf, data: &[f32]);
+    /// Like `write`, but may be queued with the work that follows.
+    fn upload(&mut self, b: Buf, data: &[f32]) {
+        self.write(b, data);
+    }
     /// Waits for all queued work, then copies `out.len()` values from the start of `b`.
     fn read(&mut self, b: Buf, out: &mut [f32]);
 

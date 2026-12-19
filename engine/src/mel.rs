@@ -21,6 +21,10 @@ pub struct Frontend {
     window: Vec<f64>,   // n_fft long, the win_length Hann centered
     filters: Vec<f32>,  // [n_mels][n_bins]
     n_bins: usize,
+    /// Nonzero bin range [lo, hi) of each filter: the filters are
+    /// triangles a few bins wide, so the product skips the zeros.
+    band_lo: Vec<usize>,
+    band_hi: Vec<usize>,
     cos_tab: Vec<f64>,
     sin_tab: Vec<f64>,
     bitrev: Vec<usize>,
@@ -131,7 +135,30 @@ impl Frontend {
             bitrev[i] = r;
             i += 1;
         }
-        Ok(Frontend { cfg, window, filters, n_bins, cos_tab, sin_tab, bitrev })
+        let mut band_lo = vec![0usize; n_mels];
+        let mut band_hi = vec![0usize; n_mels];
+        let mut m = 0;
+        while m < n_mels {
+            let mut lo = n_bins;
+            let mut hi = 0;
+            let mut b = 0;
+            while b < n_bins {
+                if filters[m * n_bins + b] != 0.0 {
+                    if b < lo {
+                        lo = b;
+                    }
+                    hi = b + 1;
+                }
+                b += 1;
+            }
+            if lo > hi {
+                lo = hi;
+            }
+            band_lo[m] = lo;
+            band_hi[m] = hi;
+            m += 1;
+        }
+        Ok(Frontend { cfg, window, filters, n_bins, band_lo, band_hi, cos_tab, sin_tab, bitrev })
     }
 
     /// Number of feature frames for `n_samples` of audio (centered STFT).
@@ -230,8 +257,8 @@ impl Frontend {
                 while m < n_mels {
                     let mut acc = 0.0f64;
                     let row = m * n_bins;
-                    let mut b = 0;
-                    while b < n_bins {
+                    let mut b = self.band_lo[m];
+                    while b < self.band_hi[m] {
                         acc += (self.filters[row + b] as f64) * power[b];
                         b += 1;
                     }

@@ -9,6 +9,7 @@
 //!   --device auto|cpu|vulkan|vulkan:N   compute device (env VOXASR_DEVICE, default auto)
 //!   --threads N                         CPU threads (env VOXASR_THREADS, default 8)
 //!   --repeat N                          run each file N times, report the fastest
+//!   --runs N                            one warmup, then N timed runs; print the median
 //!   --timings                           print timings to stderr
 
 use std::time::Instant;
@@ -88,6 +89,7 @@ fn compare(files: &[String], threads: usize) {
         eprintln!("voxasr: {}", e);
         std::process::exit(1)
     });
+    gpu.cpu_decode = true;
     println!("compare: {} vs {}", cpu.device, gpu.device);
     let mut bad = false;
     for f in &files[1..] {
@@ -103,11 +105,14 @@ fn compare(files: &[String], threads: usize) {
             mx = mx.max(pa[i].abs());
             md = md.max((pa[i] - pb[i]).abs());
         }
-        let same = a.text == b.text;
+        gpu.cpu_decode = false;
+        let c = gpu.transcribe(&pcm).unwrap();
+        gpu.cpu_decode = true;
+        let same = a.text == b.text && b.text == c.text;
         bad |= !same || !(md / mx < 1e-2);
         println!("  {}: joint input max rel err {:.2e}, transcripts {}", f, md / mx, if same { "identical" } else { "DIFFER" });
         if !same {
-            println!("    cpu: {}\n    gpu: {}", a.text, b.text);
+            println!("    cpu: {}\n    gpu: {}\n    gpu decode: {}", a.text, b.text, c.text);
         }
     }
     if bad {
@@ -126,6 +131,7 @@ fn main() {
         Err(_) => 8,
     };
     let mut repeat = 1;
+    let mut runs: usize = 0;
     let mut timings = false;
     let mut files: Vec<String> = Vec::new();
     let mut mode = 0;
@@ -146,6 +152,9 @@ fn main() {
             i += 1;
         } else if a == "--threads" && i + 1 < args.len() {
             threads = args[i + 1].parse().unwrap_or_else(|_| usage());
+            i += 1;
+        } else if a == "--runs" && i + 1 < args.len() {
+            runs = args[i + 1].parse().unwrap_or_else(|_| usage());
             i += 1;
         } else if a == "--repeat" && i + 1 < args.len() {
             repeat = args[i + 1].parse().unwrap_or_else(|_| usage());
@@ -175,9 +184,9 @@ fn main() {
             Ok(device::Selected::Vulkan(i, _)) => Box::new(voxasr::vk::VkOps::new(i).unwrap()),
             _ => Box::new(voxasr::cpu::CpuOps::new(threads)),
         };
-        let t = 61;
+        let t: usize = std::env::var("VOXASR_BENCH_T").ok().and_then(|v| v.parse().ok()).unwrap_or(61);
         let t0 = Instant::now();
-        voxasr::selftest::bench(ops.as_mut(), t, 20);
+        voxasr::selftest::bench(ops.as_mut(), t, std::env::var("VOXASR_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
         eprintln!("bench-ops: T={} x20 in {:.1} ms", t, ms(t0));
         eprint!("{}", ops.take_profile());
         return;
@@ -214,6 +223,40 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        if runs > 0 {
+            let mut all: Vec<voxasr::api::Transcript> = Vec::new();
+            let mut r = 0;
+            while r <= runs {
+                match engine.transcribe(&pcm) {
+                    Ok(t) => {
+                        if r > 0 {
+                            all.push(t);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("voxasr: {}: {}", files[f], e);
+                        std::process::exit(1);
+                    }
+                }
+                r += 1;
+            }
+            all.sort_by(|a, b| a.timings.total_ms.partial_cmp(&b.timings.total_ms).unwrap());
+            let med = &all[all.len() / 2];
+            let name = match files[f].rsplit('/').next() {
+                Some(n) => n,
+                None => files[f].as_str(),
+            };
+            if timings {
+                eprintln!(
+                    "{}: median {:.2} ms (mel {:.2}, encode {:.2}, decode {:.2})",
+                    name, med.timings.total_ms, med.timings.mel_ms, med.timings.encode_ms, med.timings.decode_ms
+                );
+                eprint!("{}", engine.take_profile());
+            }
+            println!("voxasr\t{}\tmedian_ms\t{:.2}\tmin_ms\t{:.2}\t{}", name, med.timings.total_ms, all[0].timings.total_ms, med.text);
+            f += 1;
+            continue;
+        }
         let mut best: Option<voxasr::api::Transcript> = None;
         let mut r = 0;
         while r < repeat {

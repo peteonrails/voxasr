@@ -107,7 +107,7 @@ impl Ops for CpuOps {
     fn buffer(&mut self, len: usize) -> Buf {
         let id = self.bufs.len() as u32;
         self.bufs.push(vec![0.0f32; len]);
-        Buf { id, len }
+        Buf { id, len, off: 0 }
     }
 
     fn write(&mut self, b: Buf, data: &[f32]) {
@@ -159,7 +159,7 @@ impl Ops for CpuOps {
         }
         let mut o = self.take(out);
         {
-            let xs = &self.bufs[x.id as usize][..m * k];
+            let xs = &self.bufs[x.id as usize][x.off..x.off + m * k];
             let pk = &self.packed[w.id as usize];
             let bs: Option<&[f32]> = match bias {
                 Some(b) => Some(&self.weights[b.id as usize]),

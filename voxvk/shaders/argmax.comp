@@ -1,0 +1,43 @@
+#version 460
+#include "common.glsl"
+// For each row b of logits [B][stride]: the first index of the largest of
+// columns [0, ntok) and of [ntok, ntok + ndur). out[2b] = token,
+// out[2b + 1] = duration index (as floats). One workgroup per row.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 logits; uvec2 out_; uint stride; uint ntok; uint ndur; } p;
+shared float bv[256];
+shared uint bi[256];
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    FBuf L = FBuf(p.logits);
+    uint base = b * p.stride;
+    float best = -3.0e38;
+    uint idx = 0xffffffffu;
+    for (uint j = tid; j < p.ntok; j += 256u) {
+        float v = L.v[base + j];
+        if (v > best) { best = v; idx = j; }
+    }
+    bv[tid] = best;
+    bi[tid] = idx;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float o = bv[tid + s];
+            uint oi = bi[tid + s];
+            if (o > bv[tid] || (o == bv[tid] && oi < bi[tid])) { bv[tid] = o; bi[tid] = oi; }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        FBuf O = FBuf(p.out_);
+        O.v[2u * b] = float(bi[0]);
+        uint bd = 0u;
+        float dv = L.v[base + p.ntok];
+        for (uint j = 1u; j < p.ndur; j++) {
+            float v = L.v[base + p.ntok + j];
+            if (v > dv) { dv = v; bd = j; }
+        }
+        O.v[2u * b + 1u] = float(bd);
+    }
+}

@@ -1,5 +1,7 @@
 //! Black-box reference runner for transcribe.cpp (voxasr validation only).
-//! usage: reftool <cpu|vulkan> <threads> <model.gguf> <wav>...
+//! usage: reftool <cpu|vulkan> <threads> <runs> <model.gguf> <wav>...
+//! runs = 0: one untimed-warmup-free run per file (for end-to-end timing).
+//! runs = N: one warmup run, then N timed runs; prints the median.
 use std::time::Instant;
 use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, SessionOptions};
 
@@ -15,21 +17,34 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let backend = match args[1].as_str() { "cpu" => Backend::Cpu, "vulkan" => Backend::Vulkan, _ => panic!() };
     let threads: i32 = args[2].parse().unwrap();
+    let runs: usize = args[3].parse().unwrap();
+    transcribe_cpp::disable_logging();
     transcribe_cpp::init_backends_default().unwrap();
     let t0 = Instant::now();
-    let model = Model::load_with(&args[3], &ModelOptions { backend, ..Default::default() }).unwrap();
+    let model = Model::load_with(&args[4], &ModelOptions { backend, ..Default::default() }).unwrap();
     let mut session = model.session_with(&SessionOptions { n_threads: threads, ..Default::default() }).unwrap();
-    eprintln!("load {:.1} ms, backend {} device {:?}", t0.elapsed().as_secs_f64() * 1e3, model.backend(), model.device().map(|d| d.name));
-    for wav in &args[4..] {
+    eprintln!("load {:.1} ms, backend {}", t0.elapsed().as_secs_f64() * 1e3, model.backend());
+    for wav in &args[5..] {
         let pcm = read_wav(wav);
-        let mut best = f64::MAX;
         let mut text = String::new();
-        for _ in 0..3 {
+        let mut times: Vec<f64> = Vec::new();
+        let mut stages: Vec<(f64, f32, f32, f32)> = Vec::new();
+        if runs > 0 {
+            session.run(&pcm, &RunOptions::default()).unwrap();
+        }
+        for _ in 0..runs.max(1) {
             let t = Instant::now();
             let tr = session.run(&pcm, &RunOptions::default()).unwrap();
-            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            let e = t.elapsed().as_secs_f64() * 1e3;
+            times.push(e);
+            stages.push((e, tr.timings.mel_ms, tr.timings.encode_ms, tr.timings.decode_ms));
             text = tr.text;
         }
-        println!("{}\t{:.1}s\tbest {:.1} ms\t{}", wav, pcm.len() as f64 / 16000.0, best, text);
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        stages.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let m = stages[stages.len() / 2];
+        eprintln!("ref stages: total {:.2} mel {:.2} encode {:.2} decode {:.2}", m.0, m.1, m.2, m.3);
+        let name = wav.rsplit('/').next().unwrap();
+        println!("ref\t{}\tmedian_ms\t{:.2}\tmin_ms\t{:.2}\t{}", name, times[times.len() / 2], times[0], text);
     }
 }

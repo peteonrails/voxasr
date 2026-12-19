@@ -18,6 +18,9 @@ unsafe extern "C" {
     safe fn vx_begin(h: u64) -> i32;
     safe fn vx_dispatch(h: u64, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32) -> i32;
     safe fn vx_submit(h: u64) -> i64;
+    safe fn vx_stage_write(h: u64, offset: u64, data: &[f32]) -> i32;
+    safe fn vx_stage_read(h: u64, offset: u64, out: &mut [f32]) -> i32;
+    safe fn vx_copy(h: u64, to_host: u32, id: u32, offset: u64, staging_offset: u64, bytes: u64) -> i32;
     safe fn vx_kernel_times(h: u64, out: &mut [u64]) -> i32;
 }
 
@@ -65,4 +68,13 @@ pub fn submit(h: u64) -> i64 {
 }
 pub fn kernel_times(h: u64, out: &mut [u64]) -> i32 {
     vx_kernel_times(h, out)
+}
+pub fn stage_write(h: u64, offset: u64, data: &[f32]) -> i32 {
+    vx_stage_write(h, offset, data)
+}
+pub fn stage_read(h: u64, offset: u64, out: &mut [f32]) -> i32 {
+    vx_stage_read(h, offset, out)
+}
+pub fn copy(h: u64, to_host: u32, id: u32, offset: u64, staging_offset: u64, bytes: u64) -> i32 {
+    vx_copy(h, to_host, id, offset, staging_offset, bytes)
 }

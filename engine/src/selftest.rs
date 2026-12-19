@@ -245,6 +245,20 @@ pub fn bench(o: &mut dyn Ops, t: usize, reps: usize) {
     let b = o.weight_f32(&rng.fill(d, 1.0), 1, d);
     let dw = o.weight_f32(&rng.fill(d * 9, 0.3), d, 9);
     let u = o.weight_f32(&rng.fill(d, 0.1), 8, 128);
+    {
+        // Memory bandwidth probe: GLU over 64M inputs (256 MB read, 128 MB written).
+        let rows = 32768;
+        let cols = 1024;
+        let bx = o.buffer(rows * 2 * cols);
+        let by = o.buffer(rows * cols);
+        let mut r = 0;
+        while r < 10 {
+            o.glu(bx, by, rows, cols);
+            r += 1;
+        }
+        o.flush();
+        eprint!("{:<24} {}", "glu 384 MB x10", o.take_profile());
+    }
     let mut kind = 0;
     while kind < 7 {
         let mut r = 0;

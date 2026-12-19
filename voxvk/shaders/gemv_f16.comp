@@ -1,0 +1,43 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+// y[b][n] = act(sum_k W[n][k] * x[b][k] + bias[n]) for b < B (B <= 8),
+// W f16 [N][K], x f32 [B][K] (row stride K), y f32 [B][N] (row stride N).
+// For the transducer decoder's small matrix-vector products: a workgroup
+// takes 32 rows, 8 lanes per row walk K two halves at a time, and a
+// clustered subgroup sum finishes each dot product. x is staged in shared
+// memory once per workgroup. K must be even and B*K <= 5120.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 w; uvec2 x; uvec2 y; uvec2 bias; uint N; uint K; uint B; uint flags; } p;
+shared float xs[5120];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    FBuf X = FBuf(p.x);
+    for (uint i = tid; i < p.B * p.K; i += 256u) xs[i] = X.v[i];
+    barrier();
+    uint n = gl_WorkGroupID.x * 32u + (tid >> 3u);
+    uint lane = tid & 7u;
+    float acc[8];
+    for (uint b = 0u; b < 8u; b++) acc[b] = 0.0;
+    if (n < p.N) {
+        UBuf W = UBuf(p.w);
+        uint base = (n * p.K) >> 1u;
+        for (uint k2 = lane; k2 < p.K / 2u; k2 += 8u) {
+            vec2 w = unpackHalf2x16(W.v[base + k2]);
+            uint k = 2u * k2;
+            for (uint b = 0u; b < p.B; b++) acc[b] = fma(w.x, xs[b * p.K + k], fma(w.y, xs[b * p.K + k + 1u], acc[b]));
+        }
+    }
+    FBuf Y = FBuf(p.y);
+    for (uint b = 0u; b < 8u; b++) {
+        if (b >= p.B) break;
+        float s = subgroupClusteredAdd(acc[b], 8u);
+        if (lane == 0u && n < p.N) {
+            if ((p.flags & 1u) != 0u) s += FBuf(p.bias).v[n];
+            if ((p.flags & 2u) != 0u) s = max(s, 0.0);
+            Y.v[b * p.N + n] = s;
+        }
+    }
+}

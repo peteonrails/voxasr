@@ -24,4 +24,5 @@ pub mod parakeet;
 pub mod selftest;
 pub mod tdt;
 pub mod vk;
+pub mod vkdec;
 pub mod wav;

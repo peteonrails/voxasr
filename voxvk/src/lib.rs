@@ -19,7 +19,7 @@ use ash::vk;
 use std::ffi::CStr;
 use std::sync::Mutex;
 
-const SPIRV: [&[u8]; 10] = [
+const SPIRV: [&[u8]; 16] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/layernorm.spv")),
@@ -30,6 +30,12 @@ const SPIRV: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/dwconv2d_s2.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_reduce.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_long.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemv_f16.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/dec_step.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/argmax.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_small16.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_small32.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_small64.spv")),
 ];
 
 const PUSH_BYTES: u32 = 128;
@@ -304,10 +310,12 @@ fn open(index: u32) -> Result<Ctx, String> {
     let Some(&pd) = pdevs.get(index as usize) else { return Err(format!("no Vulkan device {}", index)) };
     let props = unsafe { instance.get_physical_device_properties(pd) };
     let qfs = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-    // Prefer a compute queue family without graphics (async compute), else any with compute.
+    // The first family with compute (on AMD the graphics queue, which gets
+    // the whole GPU); VOXVK_ASYNC_COMPUTE=1 picks a compute-only family.
     let mut family = None;
+    let want_async = std::env::var("VOXVK_ASYNC_COMPUTE").map(|v| v == "1").unwrap_or(false);
     for (i, q) in qfs.iter().enumerate() {
-        if q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+        if want_async && q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
             family = Some(i as u32);
             break;
         }
@@ -655,6 +663,76 @@ pub extern "C" fn vx_submit(h: u64) -> i64 {
                 return ((ts[1].wrapping_sub(ts[0])) as f64 * c.ts_period) as i64;
             }
         }
+        0
+    })
+}
+
+/// Copy `len` floats from `data` into the staging buffer at byte offset
+/// `offset` (host side only; pair with vx_copy in a batch).
+#[no_mangle]
+pub extern "C" fn vx_stage_write(h: u64, offset: u64, ptr: *const f32, len: usize) -> i32 {
+    let data: &[f32] = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
+    with_ctx(h, -1, |c| {
+        let bytes = (data.len() * 4) as u64;
+        if offset > STAGING_BYTES || bytes > STAGING_BYTES - offset {
+            c.error = String::from("vx_stage_write: out of range");
+            return -1;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, c.staging_ptr.add(offset as usize), bytes as usize) };
+        0
+    })
+}
+
+/// Copy `len` floats out of the staging buffer at byte offset `offset`
+/// (host side only; valid after the batch that filled it was submitted).
+#[no_mangle]
+pub extern "C" fn vx_stage_read(h: u64, offset: u64, ptr: *mut f32, len: usize) -> i32 {
+    let out: &mut [f32] = if len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(ptr, len) } };
+    with_ctx(h, -1, |c| {
+        let bytes = (out.len() * 4) as u64;
+        if offset > STAGING_BYTES || bytes > STAGING_BYTES - offset {
+            c.error = String::from("vx_stage_read: out of range");
+            return -1;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(c.staging_ptr.add(offset as usize), out.as_mut_ptr() as *mut u8, bytes as usize) };
+        0
+    })
+}
+
+/// Record, in the current batch, a copy of `bytes` between buffer `id` at
+/// `offset` and the staging buffer at `staging_offset`: `to_host` 0 copies
+/// staging -> buffer, 1 copies buffer -> staging. Barriers order it after
+/// earlier shader writes and before later shader reads.
+#[no_mangle]
+pub extern "C" fn vx_copy(h: u64, to_host: u32, id: u32, offset: u64, staging_offset: u64, bytes: u64) -> i32 {
+    with_ctx(h, -1, |c| unsafe {
+        let (buf, size) = match c.buffers.get(id as usize) {
+            Some(Some(b)) => (b.buf, b.size),
+            _ => {
+                c.error = String::from("vx_copy: bad buffer");
+                return -1;
+            }
+        };
+        if !c.recording || offset > size || bytes > size - offset || staging_offset > STAGING_BYTES || bytes > STAGING_BYTES - staging_offset {
+            c.error = String::from("vx_copy: bad call");
+            return -1;
+        }
+        let d = &c.device;
+        let before = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        d.cmd_pipeline_barrier(c.cmd, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[before], &[], &[]);
+        if to_host == 0 {
+            let region = vk::BufferCopy { src_offset: staging_offset, dst_offset: offset, size: bytes };
+            d.cmd_copy_buffer(c.cmd, c.staging.buf, buf, &[region]);
+        } else {
+            let region = vk::BufferCopy { src_offset: offset, dst_offset: staging_offset, size: bytes };
+            d.cmd_copy_buffer(c.cmd, buf, c.staging.buf, &[region]);
+        }
+        let after = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::HOST_READ);
+        d.cmd_pipeline_barrier(c.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
         0
     })
 }

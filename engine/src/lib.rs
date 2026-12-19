@@ -1,19 +1,16 @@
 //! voxasr: a speech-to-text engine with a CPU and a Vulkan backend.
-//! See DESIGN.md.
+//! See DESIGN.md. This is the Rattle crate root; `twin/lib.rs` is the
+//! plain-Rust root that compiles the same files with cargo.
 
-#[cfg(feature = "rattle")]
 #[path = "v8_rattle.rs"]
 pub mod v8;
-#[cfg(not(feature = "rattle"))]
-#[path = "v8_rust.rs"]
-pub mod v8;
-
-#[cfg(feature = "rattle")]
 #[path = "vkffi_rattle.rs"]
 pub mod vkffi;
-#[cfg(not(feature = "rattle"))]
-#[path = "vkffi_rust.rs"]
-pub mod vkffi;
+
+/// The proved shape checks (crate `extents`).
+pub mod extents {
+    pub use ::extents::{fits, gemm_fits};
+}
 
 pub mod api;
 pub mod conformer;

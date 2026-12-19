@@ -4,3 +4,4 @@ reftool/build.log
 bazel-*
 *.log
 voxvk/lib/
+tools/rattle-stage1

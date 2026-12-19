@@ -1,0 +1,30 @@
+#![targets("x86_64-linux")]
+
+//! Shape checks for kernel dispatches, with contracts.
+//!
+//! A Vulkan kernel reads `rows * cols` values from a buffer that it reaches
+//! by address, and nothing on the GPU checks the bound. Every dispatch in
+//! voxasr asks these functions first, and a dispatch only goes ahead when
+//! they return true, which is proved to mean that the buffer is big enough.
+
+/// Whether a `rows x cols` matrix fits in a buffer of `len` values.
+#[total]
+pub fn fits(len: usize, rows: usize, cols: usize) -> bool
+    ensures { result ≡ true → rows * cols ≤ len }
+{
+    if cols == 0 {
+        return true;
+    }
+    rows <= len / cols
+}
+
+/// Whether `out[m][n] = x[m][k] . w^T` stays inside `x` and `out`.
+#[total]
+pub fn gemm_fits(x_len: usize, out_len: usize, m: usize, k: usize, n: usize) -> bool
+    ensures { result ≡ true → (m * k ≤ x_len) × (m * n ≤ out_len) }
+{
+    if !fits(x_len, m, k) {
+        return false;
+    }
+    fits(out_len, m, n)
+}

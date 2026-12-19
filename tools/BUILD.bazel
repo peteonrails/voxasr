@@ -1,0 +1,11 @@
+# A Rattle compiler for early front-end checks while the bootstrap is still
+# running: a copy of its stage-1 compiler (tools/rattle-stage1, not in git).
+# Use with --@rattle//bazel:rattle=//tools:stage1.
+genrule(
+    name = "stage1",
+    srcs = ["rattle-stage1"],
+    outs = ["rattle"],
+    cmd = "cp $< $@",
+    executable = True,
+    visibility = ["//visibility:public"],
+)

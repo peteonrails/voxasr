@@ -1,12 +1,14 @@
 load("@rattle//bazel:rules.bzl", "rattle_library")
 
-# The engine, in Rattle's Rust dialect. `rattle` selects v8_rattle.rs
-# (Simd<f32, 8>) and vkffi_rattle.rs (the voxvk imports with slices).
+# The engine, in Rattle's Rust dialect (src/lib.rs is the root; it uses
+# v8_rattle.rs for Simd<f32, 8> and vkffi_rattle.rs for the voxvk imports).
 rattle_library(
     name = "voxasr",
     cc_deps = ["//voxvk"],
-    crate_features = ["rattle"],
     proved = False,
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//extents",
+        "@rattle//library/std",
+    ],
 )

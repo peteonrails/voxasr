@@ -5,11 +5,7 @@ edition = "2021"
 publish = false
 
 [lib]
-path = "src/lib.rs"
-
-[features]
-# Set by the Bazel/Rattle build only.
-rattle = []
+path = "twin/lib.rs"
 
 [dependencies]
 voxvk = { path = "../voxvk" }

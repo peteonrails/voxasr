@@ -187,7 +187,7 @@ impl Ops for VkOps {
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
         let n = w.rows;
         let k = w.cols;
-        assert!(x.len >= m * k && out.len >= m * n, "matmul: buffer too small");
+        assert!(crate::extents::gemm_fits(x.len, out.len, m, k, n), "matmul: buffer too small");
         assert!(m > 0 && k > 0);
         let mut flags: u32 = match act {
             Act::None => 0,
@@ -277,6 +277,8 @@ impl Ops for VkOps {
     }
 
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32) {
+        assert!(crate::extents::fits(x.len, rows, cols) && crate::extents::fits(out.len, rows, cols));
+        assert!(gamma.rows * gamma.cols >= cols && beta.rows * beta.cols >= cols);
         let mut p: Vec<u32> = Vec::with_capacity(11);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
@@ -289,6 +291,7 @@ impl Ops for VkOps {
     }
 
     fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        assert!(crate::extents::fits(x.len, rows, 2 * cols) && crate::extents::fits(out.len, rows, cols));
         let mut p: Vec<u32> = Vec::with_capacity(6);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
@@ -298,6 +301,8 @@ impl Ops for VkOps {
     }
 
     fn dwconv1d_bn_silu(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, scale: &Weight, shift: &Weight) {
+        assert!(crate::extents::fits(x.len, t, c) && crate::extents::fits(out.len, t, c));
+        assert!(w.rows == c && scale.rows * scale.cols >= c && shift.rows * shift.cols >= c);
         let mut p: Vec<u32> = Vec::with_capacity(13);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
@@ -312,7 +317,10 @@ impl Ops for VkOps {
 
     fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize) {
         assert!(t <= ATT_MAX_T, "clip too long for the Vulkan attention kernel");
-        assert!(dk <= 256);
+        assert!(dk <= 256 && t > 0);
+        let d = heads * dk;
+        assert!(crate::extents::fits(qkv.len, t, 3 * d) && crate::extents::fits(pos.len, 2 * t - 1, d) && crate::extents::fits(out.len, t, d));
+        assert!(u.rows * u.cols >= d && v.rows * v.cols >= d);
         let mut p: Vec<u32> = Vec::with_capacity(13);
         push_addr(&mut p, self.baddr(qkv));
         push_addr(&mut p, self.baddr(pos));
@@ -327,6 +335,8 @@ impl Ops for VkOps {
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
         let c = w.rows;
+        assert!(w.cols == 9 && bias.cols >= c);
+        assert!(crate::extents::fits(x.len, t_in, f_in) && crate::extents::fits(out.len, s2_len(t_in), s2_len(f_in) * c));
         let mut p: Vec<u32> = Vec::with_capacity(11);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
@@ -339,6 +349,8 @@ impl Ops for VkOps {
     }
 
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
+        assert!(w.rows == c && w.cols == 9 && bias.cols >= c);
+        assert!(crate::extents::fits(x.len, t_in, f_in * c) && crate::extents::fits(out.len, s2_len(t_in), s2_len(f_in) * c));
         let mut p: Vec<u32> = Vec::with_capacity(11);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));

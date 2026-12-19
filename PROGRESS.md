@@ -154,3 +154,51 @@ AVX-512.
 - Q8_0 weights: one more GEMM variant per backend.
 - More plain-Rattle contracts: the WAV parser's sample range, the
   `Cursor::take` bound in the GGUF reader.
+
+## 2026-12-18/19: Vulkan speed vs transcribe.cpp (RX 7800 XT)
+
+Goal: match (within 3%) or beat transcribe.cpp 0.5.2 Vulkan on every clip,
+steady state (median of 7) and end to end (fresh process). Benchmark:
+`bench/run.sh` (exclusive flock on ~/Work/rattle-src/bench.lock, waits for
+1-minute load < 3, interleaves reference and voxasr). `bench/long35.wav`
+(36.4 s) is the three fixtures x3 with 0.5 s gaps (`bench/make_long35.py`).
+
+Starting point (load ~4, steady medians): long35 voxasr 320-380 ms vs
+reference 175 ms; reference stages mel 6 / encode 111 / decode 58 ms,
+voxasr mel 18 / encode 205 / decode 118 ms.
+
+What changed, in order of effect:
+
+1. **TDT decode on the GPU** (`vkdec.rs`, kernels `gemv_f16`, `dec_step`,
+   `argmax`). The greedy loop stays on the host (`tdt::greedy`, shared with
+   the CPU path through a `JointSource` trait); each step that needs logits
+   records one batch: the LSTM (fused [Wx|Wh] rows), the predictor
+   projection, the joint for a window of 8 frames, and the argmax, then
+   reads back 16 floats. Blank steps inside the window cost nothing. The
+   first window joins the encoder's batch, so a short clip is one submit
+   per emitted token plus one. long35 decode 118 -> ~20 ms of GPU.
+2. **One submit for the encoder**: mel goes through staging inside the
+   batch (`vx_stage_write` + `vx_copy`), relative positions are resident
+   (a clip reads the middle rows through a buffer view), no readback.
+3. **Graphics queue** instead of the async compute queue.
+4. **Small-M GEMM** (M <= 16): no shared memory, 16 lanes per column
+   group, 4 columns per group, 16-byte weight loads, K order rotated per
+   group to spread memory channels. 64 -> ~30 us for a 1024x4096 F16
+   matrix at M=1.
+5. **Attention for T >= 128**: 8 queries per workgroup, keys 32 at a time
+   with an online softmax. long35: 50 -> 10 ms per pass.
+6. **Large-M GEMM** (M >= 128): 128x64 tiles, 8x4 per thread. ff-up at
+   T=455: 890 -> 667 us.
+7. **Mel**: the filterbank product skips each triangle's zeros, all
+   threads. long35: 18 -> 4.5 ms.
+8. **Load**: only the GGUF header is read on the host; the tensor data
+   goes from the file to one resident GPU buffer (`vx_file_to_buffer`:
+   four parallel `pread`s per 32 MB half of the staging buffer, the GPU
+   copying one half while the next is read), and matrices are views into
+   it. The CPU copy of the TDT head is no longer loaded on GPU runs. One
+   Vulkan instance is shared by enumeration and the context. Load 770 ->
+   350 ms; end-to-end CLI ~800 -> ~400 ms (reference ~490 ms).
+
+New voxvk imports (all in the verdict's axioms): `vx_stage_write`,
+`vx_stage_read`, `vx_copy`, `vx_file_to_buffer`. Engine and extents still
+prove; the CLI's verdict lists 19 axioms.

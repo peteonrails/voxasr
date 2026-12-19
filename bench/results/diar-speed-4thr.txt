@@ -1,0 +1,7 @@
+# reftool zmm: 17336; voxasr 493e0cd; model diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf
+# TS3003a.wav cpu round 1, load 40.39 40.37 69.77
+ref {"uri":"TS3003a","backend":"CPU","threads":4,"preset":"default","chunk_len_env":"","audio_s":1505.64,"load_ms":390.5,"wall_ms":45850.7,"mel_ms":0.0,"encode_ms":45391.9,"rtf_x":32.8,"windows":1,"win_med_ms":45850.7,"win_max_ms":45850.7,"n_spk":4,"spk_secs":{"S1":565.3,"S2":24.8,"S3":16.7,"S4":75.0}}
+vox {"uri":"TS3003a","device":"cpu (avx512)","threads":4,"mode":"B","feed_ms":0,"audio_s":1505.64,"load_ms":72.8,"wall_ms":24785.9,"rtf_x":60.7,"frames":18821,"first_frame":0,"n_spk":4,"spk_secs":{"S1":565.6,"S2":24.8,"S3":16.5,"S4":74.2}}
+# TS3003a.wav cpu round 2, load 22.71 32.87 62.83
+ref {"uri":"TS3003a","backend":"CPU","threads":4,"preset":"default","chunk_len_env":"","audio_s":1505.64,"load_ms":110.3,"wall_ms":48467.0,"mel_ms":0.0,"encode_ms":48069.3,"rtf_x":31.1,"windows":1,"win_med_ms":48467.0,"win_max_ms":48467.0,"n_spk":4,"spk_secs":{"S1":565.3,"S2":24.8,"S3":16.7,"S4":75.0}}
+vox {"uri":"TS3003a","device":"cpu (avx512)","threads":4,"mode":"B","feed_ms":0,"audio_s":1505.64,"load_ms":141.1,"wall_ms":15716.7,"rtf_x":95.8,"frames":18821,"first_frame":0,"n_spk":4,"spk_secs":{"S1":565.6,"S2":24.8,"S3":16.5,"S4":74.2}}

@@ -1,0 +1,13 @@
+# reftool zmm: 17336; voxasr 13b90a4; model diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf
+# TS3003a.wav cpu round 1, load 52.21 151.65 112.33
+ref {"uri":"TS3003a","backend":"CPU","threads":8,"preset":"default","chunk_len_env":"","audio_s":1505.64,"load_ms":182.3,"wall_ms":35166.5,"mel_ms":0.0,"encode_ms":34658.3,"rtf_x":42.8,"windows":1,"win_med_ms":35166.5,"win_max_ms":35166.5,"n_spk":4,"spk_secs":{"S1":565.3,"S2":24.8,"S3":16.7,"S4":75.0}}
+vox {"uri":"TS3003a","device":"cpu (avx512)","threads":8,"mode":"B","feed_ms":0,"audio_s":1505.64,"load_ms":80.0,"wall_ms":18208.1,"rtf_x":82.7,"frames":18821,"first_frame":0,"n_spk":4,"spk_secs":{"S1":565.6,"S2":24.8,"S3":16.5,"S4":74.2}}
+# TS3003a.wav cpu round 2, load 24.70 84.75 93.49
+ref {"uri":"TS3003a","backend":"CPU","threads":8,"preset":"default","chunk_len_env":"","audio_s":1505.64,"load_ms":108.9,"wall_ms":34434.6,"mel_ms":0.0,"encode_ms":33916.4,"rtf_x":43.7,"windows":1,"win_med_ms":34434.6,"win_max_ms":34434.6,"n_spk":4,"spk_secs":{"S1":565.3,"S2":24.8,"S3":16.7,"S4":75.0}}
+vox {"uri":"TS3003a","device":"cpu (avx512)","threads":8,"mode":"B","feed_ms":0,"audio_s":1505.64,"load_ms":69.3,"wall_ms":15399.2,"rtf_x":97.8,"frames":18821,"first_frame":0,"n_spk":4,"spk_secs":{"S1":565.6,"S2":24.8,"S3":16.5,"S4":74.2}}
+# TS3003a.wav vulkan round 1, load 160.51 193.23 136.15
+ref {"uri":"TS3003a","backend":"Vulkan0","threads":8,"preset":"default","chunk_len_env":"","audio_s":1505.64,"load_ms":403.9,"wall_ms":4875.6,"mel_ms":0.0,"encode_ms":4393.2,"rtf_x":308.8,"windows":1,"win_med_ms":4875.6,"win_max_ms":4875.6,"n_spk":4,"spk_secs":{"S1":566.3,"S2":24.6,"S3":17.0,"S4":74.3}}
+vox {"uri":"TS3003a","device":"vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32))","threads":8,"mode":"B","feed_ms":0,"audio_s":1505.64,"load_ms":362.9,"wall_ms":3150.8,"rtf_x":477.9,"frames":18821,"first_frame":0,"n_spk":4,"spk_secs":{"S1":565.4,"S2":24.5,"S3":16.2,"S4":73.8}}
+# TS3003a.wav vulkan round 2, load 101.47 175.74 132.14
+ref {"uri":"TS3003a","backend":"Vulkan0","threads":8,"preset":"default","chunk_len_env":"","audio_s":1505.64,"load_ms":149.6,"wall_ms":6155.3,"mel_ms":0.0,"encode_ms":5667.9,"rtf_x":244.6,"windows":1,"win_med_ms":6155.3,"win_max_ms":6155.3,"n_spk":4,"spk_secs":{"S1":566.3,"S2":24.6,"S3":17.0,"S4":74.3}}
+vox {"uri":"TS3003a","device":"vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32))","threads":8,"mode":"B","feed_ms":0,"audio_s":1505.64,"load_ms":324.3,"wall_ms":3715.5,"rtf_x":405.2,"frames":18821,"first_frame":0,"n_spk":4,"spk_secs":{"S1":565.4,"S2":24.5,"S3":16.2,"S4":73.8}}

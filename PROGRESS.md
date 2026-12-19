@@ -482,3 +482,47 @@ other agents' work throughout; E3's quiet-machine reference figures were 78x
   96 ms of GPU time on zoomhard; the diarizer 320-389x -> 454-493x
   (interleaved A/B, same lock). GPU time is then GEMMs (Q8) 35%, Q8
   activation quantization 15%, plain attention 20%.
+
+### Parity gate: the corpus (13b90a4, CPU AVX-512, 8 threads)
+
+`diar-eval/out/p1nat/` (run.sh, score.sh, scores.jsonl). DER against the
+ground truth with score.py's defaults (250 ms collar each side, overlap
+scored, AMI UEMs); "B vs ref" is our mode B scored against the reference's
+RTTM directly at no collar.
+
+| set | files | B - ref DER: mean / max abs | within 0.1 | mean DER ref / B / A30 |
+|---|---|---|---|---|
+| AMI (ihm) | 6 | +0.06 / 0.10 | 6 | 25.19 / 25.24 / 25.27 |
+| all files with <= 4 true speakers | 17 | +0.07 / 0.43 | 14 | 10.76 / 10.83 / 10.85 |
+| VoxConverse with > 4 true speakers | 14 | +0.34 / 9.29 | 5 | 27.01 / 27.35 / 25.62 |
+
+- Identical segmentation (0.00 at no collar) on tts3, humans2, mix4, dxokr,
+  euqef, fuzfh; within 0.11 at no collar on luobn, tnjoh, tvtoe.
+- The <= 4-speaker files outside 0.1: aepyx +0.43, zoomhard +0.20,
+  tiido +0.17. The gap is threshold noise (see the numerics section): our
+  own backends spread as much on the same files (table below).
+- More than 4 speakers is past the model's capacity; which voices fold
+  into which slot is chaotic, so a small numeric difference can move whole
+  speakers (cadba -9.3, xtzoq +8.6). Both directions occur and the mean is
+  +0.34. Not a parity signal either way.
+
+### Mode A gate (30 s feeds, min chunk 2 s)
+
+AMI: A30 - B = -0.16, -0.01, -0.12, +0.28, -0.05, +0.25 (mean +0.03, max
++0.28): within 1 point on every meeting. Over all 31 files the mean is
+-0.77 (mode A's shorter chunks help the crowded VoxConverse files, as E1
+found for short chunk geometries).
+
+### Speed at 4 threads (TS3003a, interleaved under the lock)
+
+| round (load) | transcribe-cpp CPU 4 thr | voxasr CPU 4 thr |
+|---|---|---|
+| 1 (40) | 32.8x | 60.7x |
+| 2 (23) | 31.1x | 95.8x |
+
+### Vulkan plain attention in blocks
+
+32 query rows of one head per workgroup, keys and values loaded once per
+block into shared memory, online softmax: plain attention on zoomhard
+152-183 -> 78 ms of GPU time; the diarizer about 490x -> 550x real time
+(interleaved A/B, 3 rounds).

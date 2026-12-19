@@ -43,7 +43,7 @@ use crate::cpu::CpuOps;
 use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q8_0};
 use crate::kernels;
 use crate::ops::{Act, Weight, WeightSink};
-use crate::par::rows_mut;
+use crate::par::{rows_mut, Slots};
 
 #[derive(Clone, Debug)]
 pub struct EcapaConfig {
@@ -425,7 +425,6 @@ pub struct Scratch {
     y: Vec<f32>,
     r: Vec<f32>,
     z: Vec<f32>,
-    xin: Vec<f32>,
     sub: Vec<f32>,
     cat: Vec<f32>,
     m: Vec<f32>,
@@ -453,27 +452,57 @@ fn reflect(i: isize, t: usize) -> usize {
     i as usize
 }
 
-/// Rows `[T][k * c]` for a dilated conv with reflect padding to the same
-/// length: block j of row t is input row `t + j * d - pad`, reflected.
-/// The input rows are `c` values at a stride of `stride`.
-fn gather(x: &[f32], stride: usize, t: usize, c: usize, k: usize, d: usize, out: &mut [f32]) {
+/// Rows `[r0, r0 + rows)` of the `[T][k * c]` gather for a dilated conv
+/// with reflect padding to the same length: block j of row t is input row
+/// `t + j * d - pad`, reflected. Input row s is `x[s * stride..][..c]`, plus
+/// `add[s * stride..][..c]` when given (a Res2Net chunk plus the previous
+/// chunk's output).
+#[allow(clippy::too_many_arguments)]
+fn gather_rows(x: &[f32], add: Option<&[f32]>, stride: usize, t: usize, c: usize, k: usize, d: usize, r0: usize, out: &mut [f32]) {
     let pad = (d * (k - 1) / 2) as isize;
-    for r in 0..t {
+    let rows = out.len() / (k * c);
+    for i in 0..rows {
+        let r = r0 + i;
         for j in 0..k {
             let s = reflect(r as isize + (j * d) as isize - pad, t);
-            out[(r * k + j) * c..(r * k + j + 1) * c].copy_from_slice(&x[s * stride..s * stride + c]);
+            let o = &mut out[(i * k + j) * c..(i * k + j + 1) * c];
+            o.copy_from_slice(&x[s * stride..s * stride + c]);
+            if let Some(a) = add {
+                let a = &a[s * stride..s * stride + c];
+                for q in 0..c {
+                    o[q] += a[q];
+                }
+            }
         }
     }
 }
 
-/// One TDNN block on `[t][c_in]` rows (gathered first for k > 1).
-fn run_tdnn(ops: &mut CpuOps, name: &'static str, l: &Tdnn, x: &[f32], t: usize, cols: &mut Vec<f32>, out: &mut [f32]) {
+#[cfg(test)]
+fn gather(x: &[f32], stride: usize, t: usize, c: usize, k: usize, d: usize, out: &mut [f32]) {
+    gather_rows(x, None, stride, t, c, k, d, 0, &mut out[..t * k * c]);
+}
+
+/// Row pieces for host work over `rows` rows of `work` values in all.
+fn parts_for(par: &dyn crate::par::Parallel, rows: usize, work: usize) -> usize {
+    par.threads().min(rows).min(work / 32768 + 1).max(1)
+}
+
+/// One TDNN block on `t` input rows of `c_in` values at `stride` (plus
+/// `add` at the same stride, for k > 1 only): gathered first for k > 1.
+#[allow(clippy::too_many_arguments)]
+fn run_tdnn(ops: &mut CpuOps, name: &'static str, l: &Tdnn, x: &[f32], stride: usize, add: Option<&[f32]>, t: usize, cols: &mut Vec<f32>, out: &mut [f32]) {
     if l.k == 1 {
+        assert!(stride == l.c_in && add.is_none(), "run_tdnn: a 1x1 layer takes contiguous rows");
         ops.matmul_host(name, x, &l.w, Some(&l.bias), out, t, Act::Relu, Some((&l.scale, &l.shift)));
     } else {
         let t0 = ops.clock();
-        grow(cols, t * l.k * l.c_in);
-        gather(x, l.c_in, t, l.c_in, l.k, l.dilation, cols);
+        let unit = l.k * l.c_in;
+        grow(cols, t * unit);
+        let par = ops.par.clone();
+        let parts = parts_for(par.as_ref(), t, t * unit);
+        rows_mut(par.as_ref(), &mut cols[..t * unit], unit, t, parts, &|first, chunk| {
+            gather_rows(x, add, stride, t, l.c_in, l.k, l.dilation, first, chunk);
+        });
         ops.note("ecapa gather", t0);
         ops.matmul_host(name, cols, &l.w, Some(&l.bias), out, t, Act::Relu, Some((&l.scale, &l.shift)));
     }
@@ -487,7 +516,6 @@ pub fn embed(model: &Ecapa, ops: &mut CpuOps, pcm: &[f32], s: &mut Scratch) -> R
     }
     let t = c.n_frames(pcm.len());
     let par = ops.par.clone();
-    let threads = par.threads();
 
     // Fbank. Frames of the zero-padded signal, one product for the STFT.
     let n = c.n_fft;
@@ -548,51 +576,56 @@ pub fn embed(model: &Ecapa, ops: &mut CpuOps, pcm: &[f32], s: &mut Scratch) -> R
     // Block 0.
     let cc = c.channels;
     grow(&mut s.h, t * cc);
-    run_tdnn(ops, "ecapa blk0", &model.blk0, &s.feats, t, &mut s.cols, &mut s.h);
+    run_tdnn(ops, "ecapa blk0", &model.blk0, &s.feats, nm, None, t, &mut s.cols, &mut s.h);
 
     // SE-Res2Net blocks; each output also goes into its third of `cat`.
     let w2 = cc / c.res2net_scale;
     grow(&mut s.y, t * cc);
     grow(&mut s.r, t * cc);
     grow(&mut s.z, t * cc);
-    grow(&mut s.xin, t * w2);
     grow(&mut s.sub, t * w2);
     grow(&mut s.cat, t * 3 * cc);
     for (bi, b) in model.blocks.iter().enumerate() {
-        run_tdnn(ops, "ecapa tdnn1", &b.tdnn1, &s.h, t, &mut s.cols, &mut s.y);
+        run_tdnn(ops, "ecapa tdnn1", &b.tdnn1, &s.h, cc, None, t, &mut s.cols, &mut s.y);
         let t0 = ops.clock();
         for r in 0..t {
             s.r[r * cc..r * cc + w2].copy_from_slice(&s.y[r * cc..r * cc + w2]);
         }
         ops.note("ecapa host res2", t0);
         for j in 1..c.res2net_scale {
-            let t0 = ops.clock();
-            for r in 0..t {
-                let xi = &mut s.xin[r * w2..(r + 1) * w2];
-                xi.copy_from_slice(&s.y[r * cc + j * w2..r * cc + (j + 1) * w2]);
-                if j >= 2 {
-                    let prev = &s.r[r * cc + (j - 1) * w2..r * cc + j * w2];
-                    for q in 0..w2 {
-                        xi[q] += prev[q];
-                    }
-                }
-            }
-            ops.note("ecapa host res2", t0);
-            run_tdnn(ops, "ecapa res2", &b.res2[j - 1], &s.xin, t, &mut s.cols, &mut s.sub);
+            // Chunk j of y, plus the previous output from j = 2 on, gathered directly.
+            let add = if j >= 2 { Some(&s.r[(j - 1) * w2..]) } else { None };
+            run_tdnn(ops, "ecapa res2", &b.res2[j - 1], &s.y[j * w2..], cc, add, t, &mut s.cols, &mut s.sub);
             let t0 = ops.clock();
             for r in 0..t {
                 s.r[r * cc + j * w2..r * cc + (j + 1) * w2].copy_from_slice(&s.sub[r * w2..(r + 1) * w2]);
             }
             ops.note("ecapa host res2", t0);
         }
-        run_tdnn(ops, "ecapa tdnn2", &b.tdnn2, &s.r, t, &mut s.cols, &mut s.z);
+        run_tdnn(ops, "ecapa tdnn2", &b.tdnn2, &s.r, cc, None, t, &mut s.cols, &mut s.z);
         // Squeeze-excitation.
         let t0 = ops.clock();
+        let parts = parts_for(par.as_ref(), t, t * cc);
+        let per = t.div_ceil(parts);
+        let mut partial = vec![0.0f32; parts * cc];
+        {
+            let z = &s.z;
+            rows_mut(par.as_ref(), &mut partial, cc, parts, parts, &|first, chunk| {
+                for (i, acc) in chunk.chunks_mut(cc).enumerate() {
+                    let p = first + i;
+                    for r in p * per..((p + 1) * per).min(t) {
+                        let zr = &z[r * cc..(r + 1) * cc];
+                        for q in 0..cc {
+                            acc[q] += zr[q];
+                        }
+                    }
+                }
+            });
+        }
         let mut sq = vec![0.0f32; cc];
-        for r in 0..t {
-            let zr = &s.z[r * cc..(r + 1) * cc];
+        for p in 0..parts {
             for q in 0..cc {
-                sq[q] += zr[q];
+                sq[q] += partial[p * cc + q];
             }
         }
         let inv = 1.0 / t as f32;
@@ -609,19 +642,23 @@ pub fn embed(model: &Ecapa, ops: &mut CpuOps, pcm: &[f32], s: &mut Scratch) -> R
         }
         // h = z * s2 + h, also into cat[.., bi * cc..].
         let t0 = ops.clock();
-        let (z, cat) = (&s.z, &mut s.cat);
-        let parts = threads.min(t).max(1);
-        let s2r = &s2;
-        rows_mut(par.as_ref(), &mut s.h[..t * cc], cc, t, parts, &|first, chunk| {
-            for (i, hr) in chunk.chunks_mut(cc).enumerate() {
-                let zr = &z[(first + i) * cc..(first + i + 1) * cc];
-                for q in 0..cc {
-                    hr[q] += zr[q] * s2r[q];
+        {
+            let parts = parts_for(par.as_ref(), t, 2 * t * cc);
+            let (hs, counts) = Slots::rows(&mut s.h[..t * cc], cc, t, parts);
+            let (cs, _) = Slots::rows(&mut s.cat[..t * 3 * cc], 3 * cc, t, parts);
+            let (z, s2r) = (&s.z, &s2);
+            par.run(counts.len(), &|p| {
+                let (Some(hp), Some(cp)) = (hs.take(p), cs.take(p)) else { return };
+                let first = p * counts[0];
+                for i in 0..counts[p] {
+                    let hr = &mut hp[i * cc..(i + 1) * cc];
+                    let zr = &z[(first + i) * cc..(first + i + 1) * cc];
+                    for q in 0..cc {
+                        hr[q] += zr[q] * s2r[q];
+                    }
+                    cp[i * 3 * cc + bi * cc..i * 3 * cc + (bi + 1) * cc].copy_from_slice(hr);
                 }
-            }
-        });
-        for r in 0..t {
-            cat[r * 3 * cc + bi * cc..r * 3 * cc + (bi + 1) * cc].copy_from_slice(&s.h[r * cc..(r + 1) * cc]);
+            });
         }
         ops.note("ecapa host se", t0);
     }
@@ -629,7 +666,7 @@ pub fn embed(model: &Ecapa, ops: &mut CpuOps, pcm: &[f32], s: &mut Scratch) -> R
     // MFA.
     let cm = c.mfa_channels;
     grow(&mut s.m, t * cm);
-    run_tdnn(ops, "ecapa mfa", &model.mfa, &s.cat, t, &mut s.cols, &mut s.m);
+    run_tdnn(ops, "ecapa mfa", &model.mfa, &s.cat, 3 * cc, None, t, &mut s.cols, &mut s.m);
 
     // Attentive statistics pooling: global mean and std first.
     let t0 = ops.clock();

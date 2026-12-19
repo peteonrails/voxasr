@@ -72,6 +72,11 @@ pub trait Ops {
 
     /// Start running what is queued (a no-op on the CPU).
     fn flush(&mut self);
+
+    /// Per-op time since the last call, if the backend measures it.
+    fn take_profile(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// Output length of a 3-wide, stride-2, padding-1 conv.

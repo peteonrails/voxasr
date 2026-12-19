@@ -4,16 +4,42 @@
 use crate::gguf::f16_to_f32;
 use crate::kernels;
 use crate::ops::{s2_len, Act, Buf, DType, Ops, Weight};
+use std::sync::{Barrier, RwLock};
+use std::time::Instant;
 
 pub struct CpuOps {
     pub threads: usize,
     bufs: Vec<Vec<f32>>,
+    /// Row-major weights; empty for matrices kept only as panels.
     weights: Vec<Vec<f32>>,
+    /// Panel-packed matrices (see kernels::pack_panels), for matmul.
+    packed: Vec<Vec<f32>>,
+    /// Per-thread GEMM tiles, reused across calls.
+    tiles: Vec<RwLock<Vec<f32>>>,
+    prof_names: Vec<&'static str>,
+    prof_ms: Vec<f64>,
+    prof_calls: Vec<usize>,
 }
 
 impl CpuOps {
     pub fn new(threads: usize) -> CpuOps {
-        CpuOps { threads, bufs: Vec::new(), weights: Vec::new() }
+        CpuOps { threads, bufs: Vec::new(), weights: Vec::new(), packed: Vec::new(), tiles: Vec::new(), prof_names: Vec::new(), prof_ms: Vec::new(), prof_calls: Vec::new() }
+    }
+
+    fn note(&mut self, name: &'static str, t: Instant) {
+        let dt = t.elapsed().as_secs_f64() * 1000.0;
+        let mut i = 0;
+        while i < self.prof_names.len() {
+            if self.prof_names[i] == name {
+                self.prof_ms[i] += dt;
+                self.prof_calls[i] += 1;
+                return;
+            }
+            i += 1;
+        }
+        self.prof_names.push(name);
+        self.prof_ms.push(dt);
+        self.prof_calls.push(1);
     }
 
     fn take(&mut self, b: Buf) -> Vec<f32> {
@@ -24,8 +50,27 @@ impl CpuOps {
         self.bufs[b.id as usize] = v;
     }
 
-    pub fn weight_data(&self, w: &Weight) -> &[f32] {
-        &self.weights[w.id as usize]
+    /// Threads worth using for an op that touches `work` values: spawning
+    /// costs tens of microseconds, so small ops run on fewer threads.
+    fn threads_for(&self, work: usize) -> usize {
+        let t = work / 65536 + 1;
+        if t < self.threads {
+            t
+        } else {
+            self.threads
+        }
+    }
+
+    fn store_weight(&mut self, v: Vec<f32>, rows: usize, cols: usize) -> Weight {
+        let id = self.weights.len() as u32;
+        if rows % kernels::PANEL == 0 && cols >= 64 {
+            self.packed.push(kernels::pack_panels(&v, rows, cols));
+            self.weights.push(Vec::new());
+        } else {
+            self.packed.push(Vec::new());
+            self.weights.push(v);
+        }
+        Weight { id, rows, cols, dtype: DType::F32 }
     }
 }
 
@@ -45,9 +90,7 @@ impl Ops for CpuOps {
             }
         }
         assert!(v.len() == rows * cols, "weight_f16: size mismatch");
-        let id = self.weights.len() as u32;
-        self.weights.push(v);
-        Weight { id, rows, cols, dtype: DType::F32 }
+        self.store_weight(v, rows, cols)
     }
 
     fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Weight {
@@ -56,9 +99,7 @@ impl Ops for CpuOps {
         for &x in data {
             v.push(x);
         }
-        let id = self.weights.len() as u32;
-        self.weights.push(v);
-        Weight { id, rows, cols, dtype: DType::F32 }
+        self.store_weight(v, rows, cols)
     }
 
     fn weights_done(&mut self) {}
@@ -88,29 +129,105 @@ impl Ops for CpuOps {
     }
 
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
+        let t0 = Instant::now();
         assert!(x.id != out.id);
         let n = w.rows;
         let k = w.cols;
         assert!(x.len >= m * k && out.len >= m * n, "matmul: buffer too small");
+        assert!(!self.packed[w.id as usize].is_empty(), "matmul: weight is not packed");
+        let panels = n / kernels::PANEL;
+        let mut nt = self.threads;
+        if nt > panels {
+            nt = panels;
+        }
+        if nt < 1 {
+            nt = 1;
+        }
+        let per = (panels + nt - 1) / nt;
+        let nt = (panels + per - 1) / per;
+        while self.tiles.len() < nt {
+            self.tiles.push(RwLock::new(Vec::new()));
+        }
+        let mut ti = 0;
+        while ti < nt {
+            let need = m * per * kernels::PANEL;
+            let mut g = self.tiles[ti].write().unwrap();
+            if g.len() < need {
+                g.resize(need, 0.0);
+            }
+            ti += 1;
+        }
         let mut o = self.take(out);
         {
-            let xs = &self.bufs[x.id as usize];
-            let ws = &self.weights[w.id as usize];
+            let xs = &self.bufs[x.id as usize][..m * k];
+            let pk = &self.packed[w.id as usize];
             let bs: Option<&[f32]> = match bias {
                 Some(b) => Some(&self.weights[b.id as usize]),
                 None => None,
             };
-            let f = |first: usize, chunk: &mut [f32]| {
+            let tiles = &self.tiles;
+            let barrier = Barrier::new(nt);
+            let rows_per = (m + nt - 1) / nt;
+            // Each worker computes its panels for all rows, then, after the
+            // barrier, writes its own rows of the output from every tile.
+            let work = |t: usize, chunk: &mut [f32]| {
+                let p0 = t * per;
+                let mut p1 = p0 + per;
+                if p1 > panels {
+                    p1 = panels;
+                }
+                {
+                    let mut tile = tiles[t].write().unwrap();
+                    kernels::gemm_panels(xs, m, k, pk, p0, p1, &mut tile[..m * (p1 - p0) * kernels::PANEL]);
+                }
+                barrier.wait();
+                let r0 = t * rows_per;
                 let rows = chunk.len() / n;
-                kernels::gemm(&xs[first * k..(first + rows) * k], rows, k, ws, n, bs, act, accumulate, chunk);
+                let mut u = 0;
+                while u < nt {
+                    let q0 = u * per;
+                    let mut q1 = q0 + per;
+                    if q1 > panels {
+                        q1 = panels;
+                    }
+                    let tile = tiles[u].read().unwrap();
+                    let nc = (q1 - q0) * kernels::PANEL;
+                    kernels::scatter_tile(&tile, nc, q0 * kernels::PANEL, r0, rows, n, bs, act, accumulate, chunk);
+                    u += 1;
+                }
             };
-            kernels::par_chunks(&mut o[..m * n], n, m, self.threads, &f);
+            let workr = &work;
+            std::thread::scope(|s| {
+                let mut rest: &mut [f32] = &mut o[..m * n];
+                let mut t = 0;
+                while t < nt {
+                    let mut rows = rows_per;
+                    if t * rows_per >= m {
+                        rows = 0;
+                    } else if rows > m - t * rows_per {
+                        rows = m - t * rows_per;
+                    }
+                    let r = rest;
+                    let (head, tail) = r.split_at_mut(rows * n);
+                    rest = tail;
+                    let tt = t;
+                    if t + 1 == nt {
+                        workr(tt, head);
+                    } else {
+                        s.spawn(move || workr(tt, head));
+                    }
+                    t += 1;
+                }
+            });
         }
         self.give(out, o);
+        self.note("matmul", t0);
     }
 
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32) {
+        let t0 = Instant::now();
         assert!(x.id != out.id);
+        let nt = self.threads_for(rows * cols);
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize];
@@ -120,12 +237,14 @@ impl Ops for CpuOps {
                 let r = chunk.len() / cols;
                 kernels::layer_norm_rows(&xs[first * cols..(first + r) * cols], r, cols, g, b, eps, chunk);
             };
-            kernels::par_chunks(&mut o[..rows * cols], cols, rows, self.threads, &f);
+            kernels::par_chunks(&mut o[..rows * cols], cols, rows, nt, &f);
         }
         self.give(out, o);
+        self.note("layer_norm", t0);
     }
 
     fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        let t0 = Instant::now();
         assert!(x.id != out.id);
         let mut o = self.take(out);
         {
@@ -143,12 +262,15 @@ impl Ops for CpuOps {
             }
         }
         self.give(out, o);
+        self.note("glu", t0);
     }
 
     fn dwconv1d_bn_silu(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, scale: &Weight, shift: &Weight) {
+        let t0 = Instant::now();
         assert!(x.id != out.id);
         let kw = w.cols;
         let half = (kw - 1) / 2;
+        let nt = self.threads_for(t * c * kw);
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize];
@@ -197,12 +319,14 @@ impl Ops for CpuOps {
                     r += 1;
                 }
             };
-            kernels::par_chunks(&mut o[..t * c], c, t, self.threads, &f);
+            kernels::par_chunks(&mut o[..t * c], c, t, nt, &f);
         }
         self.give(out, o);
+        self.note("dwconv1d_bn_silu", t0);
     }
 
     fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize) {
+        let t0 = Instant::now();
         let d = heads * dk;
         let mut o = self.take(out);
         {
@@ -217,9 +341,11 @@ impl Ops for CpuOps {
             kernels::par_chunks(&mut o[..t * d], d, t, self.threads, &f);
         }
         self.give(out, o);
+        self.note("rel_attention", t0);
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
+        let t0 = Instant::now();
         let c = w.rows;
         let t_out = s2_len(t_in);
         let f_out = s2_len(f_in);
@@ -288,9 +414,11 @@ impl Ops for CpuOps {
             kernels::par_chunks(&mut o[..t_out * f_out * c], f_out * c, t_out, self.threads, &f);
         }
         self.give(out, o);
+        self.note("conv2d_s2_relu", t0);
     }
 
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
+        let t0 = Instant::now();
         let t_out = s2_len(t_in);
         let f_out = s2_len(f_in);
         let mut o = self.take(out);
@@ -351,7 +479,21 @@ impl Ops for CpuOps {
             kernels::par_chunks(&mut o[..t_out * f_out * c], f_out * c, t_out, self.threads, &f);
         }
         self.give(out, o);
+        self.note("dwconv2d_s2", t0);
     }
 
     fn flush(&mut self) {}
+
+    fn take_profile(&mut self) -> String {
+        let mut out = String::new();
+        let mut i = 0;
+        while i < self.prof_names.len() {
+            out.push_str(&format!("  {:<18} {:>8.2} ms {:>6} calls\n", self.prof_names[i], self.prof_ms[i], self.prof_calls[i]));
+            i += 1;
+        }
+        self.prof_names.clear();
+        self.prof_ms.clear();
+        self.prof_calls.clear();
+        out
+    }
 }

@@ -149,6 +149,9 @@ fn main() {
                     t.tokens.len()
                 );
             }
+            if timings {
+                eprint!("{}", engine.take_profile());
+            }
             if files.len() > 2 {
                 println!("{}\t{}", files[f], t.text);
             } else {

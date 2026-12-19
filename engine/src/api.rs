@@ -151,10 +151,23 @@ impl Engine {
         let encode_ms = ms(t1);
 
         let t2 = Instant::now();
-        let tokens = self.model.head.decode(&mut self.state, &self.proj_host[..t * jh], t, self.threads);
+        // The decode loop's GEMVs are small, so more than four threads
+        // spend more on spawning than they save.
+        let mut dec_threads = if self.threads < 4 { self.threads } else { 4 };
+        if let Ok(v) = std::env::var("VOXASR_DECODE_THREADS") {
+            if let Ok(n) = v.parse::<usize>() {
+                dec_threads = n;
+            }
+        }
+        let tokens = self.model.head.decode(&mut self.state, &self.proj_host[..t * jh], t, dec_threads);
         let text = parakeet::detokenize(&self.model.vocab, &tokens);
         let decode_ms = ms(t2);
         Ok(Transcript { text, tokens, timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
+
+    /// Per-op profile from the backend since the last call (CPU only).
+    pub fn take_profile(&mut self) -> String {
+        self.ops.take_profile()
     }
 
     /// Debug hook: the encoder output projected for the joint, [T][joint_hidden].

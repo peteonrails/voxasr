@@ -333,3 +333,158 @@ pub fn rel_attention_rows(
         r += 1;
     }
 }
+
+/// Columns per packed panel.
+pub const PANEL: usize = 16;
+/// K block kept in L1 while a panel slice is reused across rows.
+const KB: usize = 256;
+
+/// Pack a row-major `[n][k]` matrix (n a multiple of PANEL) into panels
+/// `[n / PANEL][k][PANEL]`, so the GEMM inner loop reads 16 consecutive
+/// output columns for each k.
+pub fn pack_panels(w: &[f32], n: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n * k];
+    let mut p = 0;
+    while p < n / PANEL {
+        let mut kk = 0;
+        while kk < k {
+            let mut l = 0;
+            while l < PANEL {
+                out[(p * k + kk) * PANEL + l] = w[(p * PANEL + l) * k + kk];
+                l += 1;
+            }
+            kk += 1;
+        }
+        p += 1;
+    }
+    out
+}
+
+/// tile[m][(p1 - p0) * PANEL] = x[m][k] . W^T for panels p0..p1 of `packed`.
+/// Outer-product form: six rows of x are broadcast against 16 columns, so
+/// twelve 8-lane accumulators stay in registers and no horizontal sums are
+/// needed.
+pub fn gemm_panels(x: &[f32], m: usize, k: usize, packed: &[f32], p0: usize, p1: usize, tile: &mut [f32]) {
+    let nc = (p1 - p0) * PANEL;
+    let mut z = 0;
+    while z < m * nc {
+        tile[z] = 0.0;
+        z += 1;
+    }
+    let mut kb = 0;
+    while kb < k {
+        let mut kl = KB;
+        if kl > k - kb {
+            kl = k - kb;
+        }
+        let mut p = p0;
+        while p < p1 {
+            let pw = &packed[(p * k + kb) * PANEL..(p * k + kb + kl) * PANEL];
+            let col = (p - p0) * PANEL;
+            let mut i = 0;
+            while i + 6 <= m {
+                let x0 = &x[i * k + kb..i * k + kb + kl];
+                let x1 = &x[(i + 1) * k + kb..(i + 1) * k + kb + kl];
+                let x2 = &x[(i + 2) * k + kb..(i + 2) * k + kb + kl];
+                let x3 = &x[(i + 3) * k + kb..(i + 3) * k + kb + kl];
+                let x4 = &x[(i + 4) * k + kb..(i + 4) * k + kb + kl];
+                let x5 = &x[(i + 5) * k + kb..(i + 5) * k + kb + kl];
+                let b0 = i * nc + col;
+                let b1 = b0 + nc;
+                let b2 = b1 + nc;
+                let b3 = b2 + nc;
+                let b4 = b3 + nc;
+                let b5 = b4 + nc;
+                let mut a00 = v8::load(&tile[b0..]);
+                let mut a01 = v8::load(&tile[b0 + 8..]);
+                let mut a10 = v8::load(&tile[b1..]);
+                let mut a11 = v8::load(&tile[b1 + 8..]);
+                let mut a20 = v8::load(&tile[b2..]);
+                let mut a21 = v8::load(&tile[b2 + 8..]);
+                let mut a30 = v8::load(&tile[b3..]);
+                let mut a31 = v8::load(&tile[b3 + 8..]);
+                let mut a40 = v8::load(&tile[b4..]);
+                let mut a41 = v8::load(&tile[b4 + 8..]);
+                let mut a50 = v8::load(&tile[b5..]);
+                let mut a51 = v8::load(&tile[b5 + 8..]);
+                let mut kk = 0;
+                while kk < kl {
+                    let w0 = v8::load(&pw[kk * PANEL..]);
+                    let w1 = v8::load(&pw[kk * PANEL + 8..]);
+                    let s = v8::splat(x0[kk]);
+                    a00 = v8::fma(s, w0, a00);
+                    a01 = v8::fma(s, w1, a01);
+                    let s = v8::splat(x1[kk]);
+                    a10 = v8::fma(s, w0, a10);
+                    a11 = v8::fma(s, w1, a11);
+                    let s = v8::splat(x2[kk]);
+                    a20 = v8::fma(s, w0, a20);
+                    a21 = v8::fma(s, w1, a21);
+                    let s = v8::splat(x3[kk]);
+                    a30 = v8::fma(s, w0, a30);
+                    a31 = v8::fma(s, w1, a31);
+                    let s = v8::splat(x4[kk]);
+                    a40 = v8::fma(s, w0, a40);
+                    a41 = v8::fma(s, w1, a41);
+                    let s = v8::splat(x5[kk]);
+                    a50 = v8::fma(s, w0, a50);
+                    a51 = v8::fma(s, w1, a51);
+                    kk += 1;
+                }
+                v8::store(a00, &mut tile[b0..]);
+                v8::store(a01, &mut tile[b0 + 8..]);
+                v8::store(a10, &mut tile[b1..]);
+                v8::store(a11, &mut tile[b1 + 8..]);
+                v8::store(a20, &mut tile[b2..]);
+                v8::store(a21, &mut tile[b2 + 8..]);
+                v8::store(a30, &mut tile[b3..]);
+                v8::store(a31, &mut tile[b3 + 8..]);
+                v8::store(a40, &mut tile[b4..]);
+                v8::store(a41, &mut tile[b4 + 8..]);
+                v8::store(a50, &mut tile[b5..]);
+                v8::store(a51, &mut tile[b5 + 8..]);
+                i += 6;
+            }
+            while i < m {
+                let xr = &x[i * k + kb..i * k + kb + kl];
+                let b0 = i * nc + col;
+                let mut a0 = v8::load(&tile[b0..]);
+                let mut a1 = v8::load(&tile[b0 + 8..]);
+                let mut kk = 0;
+                while kk < kl {
+                    let s = v8::splat(xr[kk]);
+                    a0 = v8::fma(s, v8::load(&pw[kk * PANEL..]), a0);
+                    a1 = v8::fma(s, v8::load(&pw[kk * PANEL + 8..]), a1);
+                    kk += 1;
+                }
+                v8::store(a0, &mut tile[b0..]);
+                v8::store(a1, &mut tile[b0 + 8..]);
+                i += 1;
+            }
+            p += 1;
+        }
+        kb += kl;
+    }
+}
+
+/// Copy rows r0..r0+rows of a panel tile (columns c0..c0+nc of the full
+/// output) into `chunk` (rows of the full [m][n] output starting at r0),
+/// applying bias, activation and the accumulate rule.
+pub fn scatter_tile(tile: &[f32], nc: usize, c0: usize, r0: usize, rows: usize, n: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, chunk: &mut [f32]) {
+    let mut r = 0;
+    while r < rows {
+        let src = (r0 + r) * nc;
+        let dst = r * n + c0;
+        let mut c = 0;
+        while c < nc {
+            let mut v = tile[src + c];
+            if let Some(b) = bias {
+                v += b[c0 + c];
+            }
+            v = finish(v, act);
+            put(chunk, dst + c, v, accumulate);
+            c += 1;
+        }
+        r += 1;
+    }
+}

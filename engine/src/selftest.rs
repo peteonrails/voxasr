@@ -122,7 +122,7 @@ pub fn compare(a: &mut dyn Ops, b: &mut dyn Ops) -> Vec<(String, f32)> {
     let bv = rng.fill(n, 0.1);
     let w = wpair(a, b, &wv, n, k, true);
     let bias = wpair(a, b, &bv, 1, n, false);
-    let rows = [1usize, 13, 60, m, 64, 119];
+    let rows = [1usize, 13, 60, m, 64, 119, 130, 455];
     for &mm in rows.iter() {
         let x = rng.fill(mm * k, 1.0);
         let e = run_both(a, b, &x, mm * k, mm * n, &|o: &mut dyn Ops, i, r, first| {

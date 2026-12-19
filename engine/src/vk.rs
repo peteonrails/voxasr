@@ -25,6 +25,8 @@ const SMALL_M: usize = 16;
 const K_ATTENTION_FLASH: u32 = 16;
 /// From this length on, attention uses the query-blocked online-softmax kernel.
 const FLASH_T: usize = 128;
+const K_GEMM_BIG4: u32 = 17;
+const K_GEMM_BIG8: u32 = 18;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -45,6 +47,8 @@ pub struct VkOps {
     bufs: Vec<(u32, u64)>, // (vk buffer id, address)
     recording: bool,
     scratch: Option<(u32, u64, usize)>, // split-K partials: (vk id, address, floats)
+    /// The model file's tensor data, resident: (address, file offset it starts at, bytes).
+    bulk: Option<(u64, usize, usize)>,
     pub gpu_ns: i64,
     pub dispatches: usize,
 }
@@ -59,6 +63,20 @@ fn text(buf: Vec<u8>) -> String {
 fn push_addr(p: &mut Vec<u32>, a: u64) {
     p.push((a & 0xffff_ffff) as u32);
     p.push((a >> 32) as u32);
+}
+
+fn big_m() -> usize {
+    match std::env::var("VOXASR_BIG_M") {
+        Ok(v) => v.parse().unwrap_or(128),
+        Err(_) => 128,
+    }
+}
+
+fn big_tn() -> usize {
+    match std::env::var("VOXASR_BIG_TN") {
+        Ok(v) => v.parse().unwrap_or(4),
+        Err(_) => 4,
+    }
 }
 
 fn small_target() -> usize {
@@ -81,7 +99,24 @@ impl VkOps {
             buf.truncate(n);
             return Err(format!("Vulkan device {}: {}", index, text(buf)));
         }
-        Ok(VkOps { h, chunk_id: 0, chunk_addr: 0, chunk_used: 0, chunk_size: 0, weights: Vec::new(), bufs: Vec::new(), recording: false, scratch: None, gpu_ns: 0, dispatches: 0 })
+        Ok(VkOps { h, chunk_id: 0, chunk_addr: 0, chunk_used: 0, chunk_size: 0, weights: Vec::new(), bufs: Vec::new(), recording: false, scratch: None, bulk: None, gpu_ns: 0, dispatches: 0 })
+    }
+
+    /// Upload bytes [start, start + len) of the file at `path` into one
+    /// resident buffer; weight_in_file then hands out views of it.
+    pub fn load_bulk(&mut self, path: &str, start: usize, len: usize) -> Result<(), String> {
+        let id = vkffi::alloc(self.h, len as u64);
+        if id == 0 {
+            return Err(String::from("cannot allocate the weight buffer"));
+        }
+        if vkffi::file_to_buffer(self.h, path.as_bytes(), start as u64, len as u64, id, 0) != 0 {
+            let mut buf = vec![0u8; 512];
+            let n = vkffi::error(self.h, &mut buf);
+            buf.truncate(n);
+            return Err(format!("loading weights: {}", text(buf)));
+        }
+        self.bulk = Some((vkffi::address(self.h, id), start, len));
+        Ok(())
     }
 
     pub(crate) fn fail(&self, what: &str) -> ! {
@@ -191,6 +226,22 @@ impl Ops for VkOps {
         Weight { id: wid, rows, cols, dtype: DType::F32 }
     }
 
+    fn weight_in_file(&mut self, file_offset: usize, rows: usize, cols: usize) -> Option<Weight> {
+        let (addr, start, len) = match self.bulk {
+            Some(b) => b,
+            None => return None,
+        };
+        if file_offset < start || !crate::extents::range_fits(len as u64, (file_offset - start) as u64, (rows * cols * 2) as u64) {
+            return None;
+        }
+        if cols % 8 != 0 || (file_offset - start) % 16 != 0 {
+            return None;
+        }
+        let wid = self.weights.len() as u32;
+        self.weights.push(WeightLoc { addr: addr + (file_offset - start) as u64 });
+        Some(Weight { id: wid, rows, cols, dtype: DType::F16 })
+    }
+
     fn weights_done(&mut self) {}
 
     fn buffer(&mut self, len: usize) -> Buf {
@@ -260,8 +311,16 @@ impl Ops for VkOps {
             flags |= 8;
         }
         let small = w.dtype == DType::F16 && m <= SMALL_M;
-        let (col_tile, k_quantum) = if small { (64, 128) } else { (64, 32) };
-        let groups = ceil_div(n, col_tile) as usize * if small { 1 } else { ceil_div(m, 64) as usize };
+        let big = w.dtype == DType::F16 && m >= big_m();
+        let big_tn = big_tn();
+        let (col_tile, row_tile, k_quantum) = if small {
+            (64, m, 128)
+        } else if big {
+            (16 * big_tn, 128, 32)
+        } else {
+            (64, 64, 32)
+        };
+        let groups = ceil_div(n, col_tile) as usize * ceil_div(m, row_tile) as usize;
         let target = if small { small_target() } else { TARGET_GROUPS };
         let mut splits = 1;
         if groups < target {
@@ -309,7 +368,10 @@ impl Ops for VkOps {
         p.push(n as u32);
         p.push(kchunk as u32);
         p.push(accumulate.to_bits());
-        if small {
+        if big {
+            let kernel = if big_tn == 8 { K_GEMM_BIG8 } else { K_GEMM_BIG4 };
+            self.dispatch(kernel, &p, ceil_div(n, 16 * big_tn), ceil_div(m, 128), splits as u32);
+        } else if small {
             let kernel = if m <= 16 {
                 K_GEMM_SMALL16
             } else if m <= 32 {
@@ -448,7 +510,7 @@ impl Ops for VkOps {
         let mut s = format!("  gpu {:.2} ms over {} dispatches\n", (self.gpu_ns as f64) / 1e6, self.dispatches);
         let mut kt = vec![0u64; 64];
         if vkffi::kernel_times(self.h, &mut kt) == 0 {
-            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_l", "gemv_f16", "dec_step", "argmax", "gemm_small16", "gemm_small32", "gemm_small64", "attention_flash"];
+            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_l", "gemv_f16", "dec_step", "argmax", "gemm_small16", "gemm_small32", "gemm_small64", "attention_flash", "gemm_big4", "gemm_big8"];
             let mut k = 0;
             while k < names.len() {
                 if kt[2 * k + 1] > 0 {

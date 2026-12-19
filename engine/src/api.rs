@@ -67,26 +67,59 @@ pub fn ms(t: Instant) -> f64 {
 impl Engine {
     /// Load `path` onto the device that `choice` resolves to.
     pub fn load(path: &str, choice: &Choice, threads: usize) -> Result<Engine, String> {
+        Engine::load_with(path, choice, threads, false)
+    }
+
+    /// `host_decoder`: with a GPU, also keep the TDT head on the host so
+    /// `cpu_decode` can be switched on (for --compare).
+    pub fn load_with(path: &str, choice: &Choice, threads: usize, host_decoder: bool) -> Result<Engine, String> {
+        let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
+        let tl = Instant::now();
         let selected = device::select(choice)?;
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => return Err(format!("cannot read {}: {}", path, e)),
-        };
-        let g = gguf::parse(bytes)?;
+        if trace {
+            eprintln!("load: select {:.1} ms", ms(tl));
+        }
         let (back, model, device) = match selected {
             Selected::Cpu => {
+                let bytes = match std::fs::read(path) {
+                    Ok(b) => b,
+                    Err(e) => return Err(format!("cannot read {}: {}", path, e)),
+                };
+                let g = gguf::parse(bytes)?;
+                if trace {
+                    eprintln!("load: read and parse {:.1} ms", ms(tl));
+                }
                 let mut c = CpuOps::new(threads);
-                let model = parakeet::load(&g, &mut c)?;
+                let model = parakeet::load(&g, &mut c, true)?;
                 (Back::Cpu(c), model, String::from("cpu"))
             }
             Selected::Vulkan(index, name) => {
+                // Only the header is read on the host; the tensor data goes
+                // from the file to the GPU in one pass (VkOps::load_bulk).
+                let g = gguf::open(path)?;
+                if trace {
+                    eprintln!("load: header {:.1} ms", ms(tl));
+                }
                 let mut v = VkOps::new(index)?;
-                let model = parakeet::load(&g, &mut v)?;
+                if trace {
+                    eprintln!("load: open {:.1} ms", ms(tl));
+                }
+                v.load_bulk(path, g.data_start, g.file_len - g.data_start)?;
+                if trace {
+                    eprintln!("load: bulk weights {:.1} ms", ms(tl));
+                }
+                let model = parakeet::load(&g, &mut v, host_decoder)?;
+                if trace {
+                    eprintln!("load: encoder weights {:.1} ms", ms(tl));
+                }
                 let dec = VkTdt::load(&g, &mut v)?;
+                if trace {
+                    eprintln!("load: decoder weights {:.1} ms", ms(tl));
+                }
                 (Back::Vk(v, dec), model, format!("vulkan:{} ({})", index, name))
             }
         };
-        drop(g);
+
         let frontend = Frontend::new(crate::mel::MelConfig {
             sample_rate: model.mel.sample_rate,
             n_fft: model.mel.n_fft,

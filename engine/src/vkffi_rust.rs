@@ -18,6 +18,7 @@ extern "C" {
     fn vx_begin(h: u64) -> i32;
     fn vx_dispatch(h: u64, kernel: u32, push: *const u32, push_len: usize, gx: u32, gy: u32, gz: u32) -> i32;
     fn vx_submit(h: u64) -> i64;
+    fn vx_file_to_buffer(h: u64, path: *const u8, path_len: usize, file_offset: u64, bytes: u64, id: u32, offset: u64) -> i32;
     fn vx_stage_write(h: u64, offset: u64, data: *const f32, len: usize) -> i32;
     fn vx_stage_read(h: u64, offset: u64, out: *mut f32, len: usize) -> i32;
     fn vx_copy(h: u64, to_host: u32, id: u32, offset: u64, staging_offset: u64, bytes: u64) -> i32;
@@ -77,4 +78,7 @@ pub fn stage_read(h: u64, offset: u64, out: &mut [f32]) -> i32 {
 }
 pub fn copy(h: u64, to_host: u32, id: u32, offset: u64, staging_offset: u64, bytes: u64) -> i32 {
     unsafe { vx_copy(h, to_host, id, offset, staging_offset, bytes) }
+}
+pub fn file_to_buffer(h: u64, path: &[u8], file_offset: u64, bytes: u64, id: u32, offset: u64) -> i32 {
+    unsafe { vx_file_to_buffer(h, path.as_ptr(), path.len(), file_offset, bytes, id, offset) }
 }

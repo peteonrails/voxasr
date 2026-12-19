@@ -19,7 +19,7 @@ use ash::vk;
 use std::ffi::CStr;
 use std::sync::Mutex;
 
-const SPIRV: [&[u8]; 17] = [
+const SPIRV: [&[u8]; 19] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/layernorm.spv")),
@@ -37,6 +37,8 @@ const SPIRV: [&[u8]; 17] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_small32.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_small64.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_flash.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_big4.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_big8.spv")),
 ];
 
 const PUSH_BYTES: u32 = 128;
@@ -61,7 +63,7 @@ struct Buffer {
 
 struct Ctx {
     _entry: ash::Entry,
-    instance: ash::Instance,
+    _instance: ash::Instance,
     device: ash::Device,
     queue: vk::Queue,
     pool: vk::CommandPool,
@@ -103,14 +105,25 @@ fn new_instance(entry: &ash::Entry) -> Result<ash::Instance, String> {
     unsafe { entry.create_instance(&info, None) }.map_err(|e| format!("vkCreateInstance: {:?}", e))
 }
 
+/// One Vulkan instance per process, shared by enumeration and every
+/// context (creating one costs tens of milliseconds).
+static INSTANCE: Mutex<Option<(ash::Entry, ash::Instance)>> = Mutex::new(None);
+
+fn shared_instance() -> Result<(ash::Entry, ash::Instance), String> {
+    let mut g = INSTANCE.lock().unwrap();
+    if g.is_none() {
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("cannot load libvulkan: {:?}", e))?;
+        let instance = new_instance(&entry)?;
+        *g = Some((entry, instance));
+    }
+    let (e, i) = g.as_ref().unwrap();
+    Ok((e.clone(), i.clone()))
+}
+
 fn enumerate() -> Vec<DeviceDesc> {
     let mut out = Vec::new();
-    let entry = match unsafe { ash::Entry::load() } {
-        Ok(e) => e,
-        Err(_) => return out,
-    };
-    let instance = match new_instance(&entry) {
-        Ok(i) => i,
+    let instance = match shared_instance() {
+        Ok((_, i)) => i,
         Err(_) => return out,
     };
     if let Ok(pdevs) = unsafe { instance.enumerate_physical_devices() } {
@@ -141,7 +154,6 @@ fn enumerate() -> Vec<DeviceDesc> {
             });
         }
     }
-    unsafe { instance.destroy_instance(None) };
     out
 }
 
@@ -305,8 +317,7 @@ impl Ctx {
 }
 
 fn open(index: u32) -> Result<Ctx, String> {
-    let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("cannot load libvulkan: {:?}", e))?;
-    let instance = new_instance(&entry)?;
+    let (entry, instance) = shared_instance()?;
     let pdevs = unsafe { instance.enumerate_physical_devices() }.map_err(|e| format!("{:?}", e))?;
     let Some(&pd) = pdevs.get(index as usize) else { return Err(format!("no Vulkan device {}", index)) };
     let props = unsafe { instance.get_physical_device_properties(pd) };
@@ -375,7 +386,7 @@ fn open(index: u32) -> Result<Ctx, String> {
     let mem_props = unsafe { instance.get_physical_device_memory_properties(pd) };
     let mut ctx = Ctx {
         _entry: entry,
-        instance,
+        _instance: instance,
         device,
         queue,
         pool,
@@ -481,7 +492,6 @@ pub extern "C" fn vx_close(h: u64) {
             c.device.destroy_fence(c.fence, None);
             c.device.destroy_command_pool(c.pool, None);
             c.device.destroy_device(None);
-            c.instance.destroy_instance(None);
         }
     }
 }
@@ -735,5 +745,92 @@ pub extern "C" fn vx_copy(h: u64, to_host: u32, id: u32, offset: u64, staging_of
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::HOST_READ);
         d.cmd_pipeline_barrier(c.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
         0
+    })
+}
+
+impl Ctx {
+    /// Read `bytes` of the file at `file_offset` straight into the staging
+    /// buffer (32 MB halves, four reader threads per half) and copy each
+    /// half to buffer `id` at `offset`, reading the next half while the GPU
+    /// copies the last.
+    fn file_to_buffer(&mut self, path: &str, file_offset: u64, bytes: u64, id: u32, offset: u64) -> Result<(), String> {
+        use std::os::unix::fs::FileExt;
+        let (dst, size) = match self.buffers.get(id as usize) {
+            Some(Some(b)) => (b.buf, b.size),
+            _ => return Err(format!("bad buffer {}", id)),
+        };
+        if offset > size || bytes > size - offset {
+            return Err(String::from("file_to_buffer: out of range"));
+        }
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
+        let half = STAGING_BYTES / 2;
+        let mut done: u64 = 0;
+        let mut slot: u64 = 0;
+        let mut pending = false;
+        while done < bytes {
+            let n = (bytes - done).min(half);
+            let base = (slot * half) as usize;
+            // Fill this half with four parallel reads.
+            {
+                let stage = unsafe { std::slice::from_raw_parts_mut(self.staging_ptr.add(base), n as usize) };
+                let quarter = ((n as usize) + 3) / 4;
+                let file = &file;
+                let errors: Vec<std::io::Result<()>> = std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for (i, part) in stage.chunks_mut(quarter.max(1)).enumerate() {
+                        let at = file_offset + done + (i * quarter) as u64;
+                        handles.push(s.spawn(move || file.read_exact_at(part, at)));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                for e in errors {
+                    e.map_err(|e| format!("{}: {}", path, e))?;
+                }
+            }
+            let d = &self.device;
+            unsafe {
+                if pending {
+                    d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(|e| format!("{:?}", e))?;
+                    d.reset_fences(&[self.fence]).map_err(|e| format!("{:?}", e))?;
+                }
+                d.reset_command_buffer(self.xfer, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("{:?}", e))?;
+                d.begin_command_buffer(self.xfer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                    .map_err(|e| format!("{:?}", e))?;
+                let region = vk::BufferCopy { src_offset: base as u64, dst_offset: offset + done, size: n };
+                d.cmd_copy_buffer(self.xfer, self.staging.buf, dst, &[region]);
+                d.end_command_buffer(self.xfer).map_err(|e| format!("{:?}", e))?;
+                let cmds = [self.xfer];
+                let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+                d.queue_submit(self.queue, &[submit], self.fence).map_err(|e| format!("vkQueueSubmit: {:?}", e))?;
+            }
+            pending = true;
+            done += n;
+            slot ^= 1;
+        }
+        if pending {
+            unsafe {
+                self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(|e| format!("{:?}", e))?;
+                self.device.reset_fences(&[self.fence]).map_err(|e| format!("{:?}", e))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Load `bytes` of the file named by `path` (UTF-8, no NUL), starting at
+/// `file_offset`, into buffer `id` at `offset`. Returns 0 or -1.
+#[no_mangle]
+pub extern "C" fn vx_file_to_buffer(h: u64, path_ptr: *const u8, path_len: usize, file_offset: u64, bytes: u64, id: u32, offset: u64) -> i32 {
+    let path_bytes: &[u8] = if path_len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(path_ptr, path_len) } };
+    let path = match std::str::from_utf8(path_bytes) {
+        Ok(p) => p.to_string(),
+        Err(_) => return -1,
+    };
+    with_ctx(h, -1, |c| match c.file_to_buffer(&path, file_offset, bytes, id, offset) {
+        Ok(()) => 0,
+        Err(e) => {
+            c.error = e;
+            -1
+        }
     })
 }

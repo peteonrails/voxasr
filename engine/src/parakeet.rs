@@ -22,7 +22,11 @@ fn mat(g: &Gguf, ops: &mut dyn Ops, name: &str, dims: &[u64], rows: usize, cols:
     let i = g.expect(name, dims)?;
     let t = &g.tensors[i];
     if t.dtype == TYPE_F16 {
-        let parts: [&[u8]; 1] = [g.tensor_bytes(i)];
+        if let Some(w) = ops.weight_in_file(t.start, rows, cols) {
+            return Ok(w);
+        }
+        let bytes = g.tensor_vec(i)?;
+        let parts: [&[u8]; 1] = [&bytes];
         Ok(ops.weight_f16(&parts, rows, cols))
     } else if t.dtype == TYPE_F32 {
         let v = gguf::to_f32(g, i)?;
@@ -54,7 +58,9 @@ fn key_usize(g: &Gguf, k: &str) -> Result<usize, String> {
     Ok(g.get_u64(k)? as usize)
 }
 
-pub fn load(g: &Gguf, ops: &mut dyn Ops) -> Result<Parakeet, String> {
+/// Load the model. `host_head` also loads the TDT head's weights as F32 on
+/// the host, for decoding on the CPU.
+pub fn load(g: &Gguf, ops: &mut dyn Ops, host_head: bool) -> Result<Parakeet, String> {
     if g.get_str("general.architecture")? != "parakeet" {
         return Err(String::from("not a parakeet model"));
     }
@@ -146,8 +152,15 @@ pub fn load(g: &Gguf, ops: &mut dyn Ops) -> Result<Parakeet, String> {
         let qi = g.expect(&format!("{}.attn.linear_q.weight", p), &[d64, d64])?;
         let ki = g.expect(&format!("{}.attn.linear_k.weight", p), &[d64, d64])?;
         let vi = g.expect(&format!("{}.attn.linear_v.weight", p), &[d64, d64])?;
-        let qkv = if g.tensors[qi].dtype == TYPE_F16 && g.tensors[ki].dtype == TYPE_F16 && g.tensors[vi].dtype == TYPE_F16 {
-            let parts: [&[u8]; 3] = [g.tensor_bytes(qi), g.tensor_bytes(ki), g.tensor_bytes(vi)];
+        let all_f16 = g.tensors[qi].dtype == TYPE_F16 && g.tensors[ki].dtype == TYPE_F16 && g.tensors[vi].dtype == TYPE_F16;
+        let adjacent = g.tensors[qi].start + g.tensors[qi].nbytes == g.tensors[ki].start
+            && g.tensors[ki].start + g.tensors[ki].nbytes == g.tensors[vi].start;
+        let resident = if all_f16 && adjacent { ops.weight_in_file(g.tensors[qi].start, 3 * d, d) } else { None };
+        let qkv = if let Some(w) = resident {
+            w
+        } else if all_f16 {
+            let (qb, kb, vb) = (g.tensor_vec(qi)?, g.tensor_vec(ki)?, g.tensor_vec(vi)?);
+            let parts: [&[u8]; 3] = [&qb, &kb, &vb];
             ops.weight_f16(&parts, 3 * d, d)
         } else {
             let mut all = gguf::to_f32(g, qi)?;
@@ -223,7 +236,7 @@ pub fn load(g: &Gguf, ops: &mut dyn Ops) -> Result<Parakeet, String> {
     let h64 = hidden as u64;
     let mut lstm: Vec<Lstm> = Vec::new();
     let mut l = 0;
-    while l < pred_layers {
+    while host_head && l < pred_layers {
         let wx = host(g, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?;
         let wh = host(g, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?;
         let bias = host(g, &format!("pred.lstm.{}.bias", l), &[4 * h64])?;
@@ -238,11 +251,11 @@ pub fn load(g: &Gguf, ops: &mut dyn Ops) -> Result<Parakeet, String> {
         blank,
         durations,
         max_symbols,
-        embed: host(g, "pred.embed.weight", &[h64, vocab_n as u64])?,
+        embed: if host_head { host(g, "pred.embed.weight", &[h64, vocab_n as u64])? } else { Vec::new() },
         lstm,
-        pred_w: host(g, "joint.pred.weight", &[h64, jh as u64])?,
-        pred_b: host(g, "joint.pred.bias", &[jh as u64])?,
-        out_w: host(g, "joint.out.weight", &[jh as u64, n_out])?,
+        pred_w: if host_head { host(g, "joint.pred.weight", &[h64, jh as u64])? } else { Vec::new() },
+        pred_b: if host_head { host(g, "joint.pred.bias", &[jh as u64])? } else { Vec::new() },
+        out_w: if host_head { host(g, "joint.out.weight", &[jh as u64, n_out])? } else { Vec::new() },
         out_b: host(g, "joint.out.bias", &[n_out])?,
     };
     let joint_enc_w = mat(g, ops, "joint.enc.weight", &[d64, jh as u64], jh, d)?;

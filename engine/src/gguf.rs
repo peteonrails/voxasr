@@ -44,7 +44,13 @@ impl TensorInfo {
 }
 
 pub struct Gguf {
+    /// The whole file, or (when `lazy`) only a prefix that holds the header.
     pub data: Vec<u8>,
+    pub lazy: bool,
+    pub path: String,
+    pub file_len: usize,
+    /// Byte offset of the tensor data section.
+    pub data_start: usize,
     pub keys: Vec<String>,
     pub values: Vec<Value>,
     pub tensors: Vec<TensorInfo>,
@@ -156,12 +162,62 @@ pub fn type_size(dtype: u32, n: u64) -> Option<u64> {
     }
 }
 
+/// Parse `data`, which is the whole file of `file_len` bytes or a prefix of
+/// it that holds the header (then reads go to `path`).
+pub fn parse_prefix(data: Vec<u8>, file_len: usize, path: &str) -> Result<Gguf, String> {
+    let lazy = data.len() < file_len;
+    let mut g = parse_inner(data, file_len)?;
+    g.lazy = lazy;
+    g.path = String::from(path);
+    Ok(g)
+}
+
 pub fn parse(data: Vec<u8>) -> Result<Gguf, String> {
+    let n = data.len();
+    parse_inner(data, n)
+}
+
+/// Open a GGUF file reading only its header; tensor data is read on demand.
+pub fn open(path: &str) -> Result<Gguf, String> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("cannot open {}: {}", path, e)),
+    };
+    let file_len = match f.metadata() {
+        Ok(m) => m.len() as usize,
+        Err(e) => return Err(format!("cannot stat {}: {}", path, e)),
+    };
+    let mut want: usize = 1 << 20;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if want > file_len {
+            want = file_len;
+        }
+        let have = buf.len();
+        buf.resize(want, 0);
+        if let Err(e) = f.read_exact(&mut buf[have..want]) {
+            return Err(format!("cannot read {}: {}", path, e));
+        }
+        match parse_prefix(buf.clone(), file_len, path) {
+            Ok(g) => return Ok(g),
+            Err(e) => {
+                if want == file_len || !e.contains("truncated") {
+                    return Err(e);
+                }
+                want *= 4;
+            }
+        }
+    }
+}
+
+fn parse_inner(data: Vec<u8>, file_len_total: usize) -> Result<Gguf, String> {
     let mut keys: Vec<String> = Vec::new();
     let mut values: Vec<Value> = Vec::new();
     let mut infos: Vec<TensorInfo> = Vec::new();
     let mut alignment: u64 = 32;
     let header_end;
+    let data_start_out: usize;
     {
         let mut c = Cursor { buf: &data, pos: 0 };
         let magic = c.take(4)?;
@@ -215,7 +271,8 @@ pub fn parse(data: Vec<u8>) -> Result<Gguf, String> {
             return Err(String::from("gguf: bad alignment"));
         }
         let data_start = (header_end + alignment - 1) / alignment * alignment;
-        let file_len = data.len() as u64;
+        data_start_out = data_start as usize;
+        let file_len = file_len_total as u64;
         for (name, dims, dtype, off) in raw {
             let mut n: u64 = 1;
             for &d in &dims {
@@ -238,7 +295,8 @@ pub fn parse(data: Vec<u8>) -> Result<Gguf, String> {
             infos.push(TensorInfo { name, dims, dtype, start: start as usize, nbytes: nbytes as usize });
         }
     }
-    Ok(Gguf { data, keys, values, tensors: infos })
+    let _ = header_end;
+    Ok(Gguf { data, lazy: false, path: String::new(), file_len: file_len_total, data_start: data_start_out, keys, values, tensors: infos })
 }
 
 impl Gguf {
@@ -342,7 +400,34 @@ impl Gguf {
         Err(format!("missing tensor {}", name))
     }
 
-    /// The tensor's bytes. The range was checked against the file in `parse`.
+    /// The tensor's bytes, from memory or (lazy) from the file. The range
+    /// was checked against the file in `parse`.
+    pub fn tensor_vec(&self, index: usize) -> Result<Vec<u8>, String> {
+        if !self.lazy {
+            let b = self.tensor_bytes(index);
+            let mut v: Vec<u8> = Vec::with_capacity(b.len());
+            for &x in b {
+                v.push(x);
+            }
+            return Ok(v);
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        let t = &self.tensors[index];
+        let mut f = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) => return Err(format!("cannot open {}: {}", self.path, e)),
+        };
+        if let Err(e) = f.seek(SeekFrom::Start(t.start as u64)) {
+            return Err(format!("seek: {}", e));
+        }
+        let mut v = vec![0u8; t.nbytes];
+        if let Err(e) = f.read_exact(&mut v) {
+            return Err(format!("read: {}", e));
+        }
+        Ok(v)
+    }
+
+    /// The tensor's bytes in memory (not lazy). The range was checked in `parse`.
     pub fn tensor_bytes(&self, index: usize) -> &[u8] {
         let t = &self.tensors[index];
         let (_, rest) = self.data.split_at(t.start);
@@ -396,7 +481,8 @@ pub fn f16_to_f32(h: u16) -> f32 {
 /// Decode a tensor of F32 or F16 into f32 values.
 pub fn to_f32(g: &Gguf, index: usize) -> Result<Vec<f32>, String> {
     let t = &g.tensors[index];
-    let bytes = g.tensor_bytes(index);
+    let owned: Vec<u8> = if g.lazy { g.tensor_vec(index)? } else { Vec::new() };
+    let bytes: &[u8] = if g.lazy { &owned } else { g.tensor_bytes(index) };
     let n = t.n_elements();
     let mut out: Vec<f32> = Vec::with_capacity(n);
     if t.dtype == TYPE_F32 {

@@ -53,6 +53,11 @@ pub trait Ops {
     /// Upload an F16 matrix given as the concatenation of `parts` (little-endian half floats).
     fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Weight;
     fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Weight;
+    /// A resident F16 matrix that is a byte range of the model file, if the
+    /// backend loaded the file's tensor data in bulk (see VkOps::load_bulk).
+    fn weight_in_file(&mut self, _file_offset: usize, _rows: usize, _cols: usize) -> Option<Weight> {
+        None
+    }
     /// Called once after the last weight is uploaded.
     fn weights_done(&mut self);
 

@@ -50,12 +50,22 @@ fn push_addr(p: &mut Vec<u32>, a: u64) {
     p.push((a >> 32) as u32);
 }
 
-fn f16_tensor<'a>(g: &'a Gguf, name: &str, dims: &[u64]) -> Result<&'a [u8], String> {
+fn f16_index(g: &Gguf, name: &str, dims: &[u64]) -> Result<usize, String> {
     let i = g.expect(name, dims)?;
     if g.tensors[i].dtype != TYPE_F16 {
         return Err(format!("{}: the GPU decoder needs F16", name));
     }
-    Ok(g.tensor_bytes(i))
+    Ok(i)
+}
+
+/// A resident F16 matrix: a view of the bulk-loaded file if there is one.
+fn matrix(g: &Gguf, ops: &mut VkOps, name: &str, dims: &[u64], rows: usize, cols: usize) -> Result<Weight, String> {
+    let i = f16_index(g, name, dims)?;
+    if let Some(w) = ops.weight_in_file(g.tensors[i].start, rows, cols) {
+        return Ok(w);
+    }
+    let b = g.tensor_vec(i)?;
+    Ok(ops.weight_f16(&[&b], rows, cols))
 }
 
 impl VkTdt {
@@ -71,14 +81,13 @@ impl VkTdt {
         if 2 * hidden * 1 > 5120 || WINDOW * jh > 5120 {
             return Err(String::from("decoder too wide for the GEMV kernel"));
         }
-        let embed_b = f16_tensor(g, "pred.embed.weight", &[h64, vocab as u64])?;
-        let embed = ops.weight_f16(&[embed_b], vocab, hidden);
+        let embed = matrix(g, ops, "pred.embed.weight", &[h64, vocab as u64], vocab, hidden)?;
         let mut lstm_w: Vec<Weight> = Vec::new();
         let mut lstm_b: Vec<Weight> = Vec::new();
         let mut l = 0;
         while l < layers {
-            let wx = f16_tensor(g, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?;
-            let wh = f16_tensor(g, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?;
+            let wx = g.tensor_vec(f16_index(g, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?)?;
+            let wh = g.tensor_vec(f16_index(g, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?)?;
             // Row r of the fused matrix is Wx row r then Wh row r.
             let row = hidden * 2;
             let mut fused: Vec<u8> = Vec::with_capacity(4 * hidden * 2 * row);
@@ -102,10 +111,10 @@ impl VkTdt {
             lstm_b.push(ops.weight_f32(&b, 1, 4 * hidden));
             l += 1;
         }
-        let pred_w = ops.weight_f16(&[f16_tensor(g, "joint.pred.weight", &[h64, jh as u64])?], jh, hidden);
+        let pred_w = matrix(g, ops, "joint.pred.weight", &[h64, jh as u64], jh, hidden)?;
         let pbi = g.expect("joint.pred.bias", &[jh as u64])?;
         let pred_b = ops.weight_f32(&gguf::to_f32(g, pbi)?, 1, jh);
-        let out_w = ops.weight_f16(&[f16_tensor(g, "joint.out.weight", &[jh as u64, n_out as u64])?], n_out, jh);
+        let out_w = matrix(g, ops, "joint.out.weight", &[jh as u64, n_out as u64], n_out, jh)?;
         let obi = g.expect("joint.out.bias", &[n_out as u64])?;
         let out_b = ops.weight_f32(&gguf::to_f32(g, obi)?, 1, n_out);
         let mut h: Vec<Buf> = Vec::new();

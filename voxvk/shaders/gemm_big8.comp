@@ -1,0 +1,5 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#define TN 8u
+#include "common.glsl"
+#include "gemm_big.glsl"

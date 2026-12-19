@@ -85,7 +85,7 @@ fn compare(files: &[String], threads: usize) {
         eprintln!("voxasr: {}", e);
         std::process::exit(1)
     });
-    let mut gpu = Engine::load(&files[0], &device::Choice::Vulkan(None), threads).unwrap_or_else(|e| {
+    let mut gpu = Engine::load_with(&files[0], &device::Choice::Vulkan(None), threads, true).unwrap_or_else(|e| {
         eprintln!("voxasr: {}", e);
         std::process::exit(1)
     });

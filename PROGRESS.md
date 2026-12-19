@@ -202,3 +202,19 @@ What changed, in order of effect:
 New voxvk imports (all in the verdict's axioms): `vx_stage_write`,
 `vx_stage_read`, `vx_copy`, `vx_file_to_buffer`. Engine and extents still
 prove; the CLI's verdict lists 19 axioms.
+
+### Result (bench/run1.txt, 2026-12-19, Rattle verdict binary bazel-bin/cli/voxasr_cli)
+
+Load average 2.7-3.3 at the start of each clip. Steady state: median of 7
+after one warmup, two interleaved rounds per clip. End to end: fresh
+process (load, device init, one transcription), median of 5.
+
+| Clip | Steady: transcribe.cpp | Steady: voxasr | E2E: transcribe.cpp | E2E: voxasr |
+|---|---|---|---|---|
+| speech_hello (1.0 s) | 19.1 / 21.8 ms | 15.4 / 14.8 ms | 358 ms | 216 ms |
+| speech_long (4.8 s) | 38.1 / 41.3 ms | 23.6 / 23.0 ms | 387 ms | 225 ms |
+| hello16k (4.9 s) | 39.9 / 44.7 ms | 23.9 / 23.6 ms | 380 ms | 228 ms |
+| long35 (36.4 s) | 128.5 / 125.8 ms | 103.2 / 102.9 ms | 486 ms | 335 ms |
+
+Transcripts identical to the reference on all four clips; `--selftest`
+(19 checks) and `--compare` (CPU decode vs GPU decode vs CPU backend) pass.

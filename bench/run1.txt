@@ -1,0 +1,28 @@
+# load 2.94 4.72 6.67
+ref	speech_hello.wav	median_ms	19.05	min_ms	18.38	Hello world.
+voxasr	speech_hello.wav	median_ms	15.37	min_ms	13.63	Hello world.
+ref	speech_hello.wav	median_ms	21.76	min_ms	21.43	Hello world.
+voxasr	speech_hello.wav	median_ms	14.76	min_ms	12.98	Hello world.
+# load 2.94 4.72 6.67
+ref	speech_long.wav	median_ms	38.10	min_ms	37.59	This is a longer test of voice activity detection with multiple words and phrases.
+voxasr	speech_long.wav	median_ms	23.57	min_ms	20.39	This is a longer test of voice activity detection with multiple words and phrases.
+ref	speech_long.wav	median_ms	41.30	min_ms	38.17	This is a longer test of voice activity detection with multiple words and phrases.
+voxasr	speech_long.wav	median_ms	23.02	min_ms	19.78	This is a longer test of voice activity detection with multiple words and phrases.
+# load 2.86 4.67 6.64
+ref	hello16k.wav	median_ms	39.85	min_ms	39.27	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+voxasr	hello16k.wav	median_ms	23.86	min_ms	20.71	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+ref	hello16k.wav	median_ms	44.73	min_ms	43.90	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+voxasr	hello16k.wav	median_ms	23.60	min_ms	20.63	Hello comma this is Vox type written in Rattle period new line does it work question mark.
+# load 2.86 4.67 6.64
+ref	long35.wav	median_ms	128.45	min_ms	125.87	Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark. Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark. Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark.
+voxasr	long35.wav	median_ms	103.19	min_ms	102.26	Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark. Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark. Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark.
+ref	long35.wav	median_ms	125.75	min_ms	121.90	Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark. Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark. Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark.
+voxasr	long35.wav	median_ms	102.86	min_ms	102.18	Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark. Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark. Hello world. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is Vox type written in rattle period new line. Does it work? Question mark.
+e2e ref speech_hello.wav 358 ms
+e2e voxasr speech_hello.wav 216 ms
+e2e ref speech_long.wav 387 ms
+e2e voxasr speech_long.wav 225 ms
+e2e ref hello16k.wav 380 ms
+e2e voxasr hello16k.wav 228 ms
+e2e ref long35.wav 486 ms
+e2e voxasr long35.wav 335 ms

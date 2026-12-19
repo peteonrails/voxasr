@@ -8,6 +8,7 @@ rattle_binary(
     name = "voxasr_cli",
     axioms = ["voxasr::vkffi::*"],
     cc_deps = [],
+    o3 = True,
     deps = [
         "//engine:voxasr",
         "@rattle//library/std",

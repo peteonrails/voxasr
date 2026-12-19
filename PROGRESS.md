@@ -454,3 +454,46 @@ instead of by its norm: keep `normalize = false` for a drop-in swap.
 Parakeet transcripts after the `cpu.rs` change (row-split of narrow
 products): identical to main's binary on speech_long, hello16k and long30,
 F16 and Q8_0, AVX-512 and AVX2.
+
+### Speed gate (interleaved with ONNX Runtime, bench lock, AVX-512 host)
+
+ONNX Runtime 1.x on voxtype's `ecapa_tdnn.onnx` from Python
+(`ecapa-scripts/bench_onnx.py`: wavs read first, a warmup pass, then timed
+passes of `session.run` only); native `voxasr embed --clips --runs N`. Both
+time only the embedding calls. Real-time factor = audio seconds / wall
+seconds. The machine was shared throughout (load in the table).
+
+8 threads, all 306 clips (1012 s), median of 3 passes per entry:
+
+| Round (load) | ONNX 8 thr | ONNX default thr | native F16 | native Q8_0 | native F32 |
+|---|---|---|---|---|---|
+| 1 (25) | 66.9x | 35.3x | 177.1x | 185.3x | 183.8x |
+| 2 (37) | 88.1x | 35.3x | 204.4x | 208.9x | 197.5x |
+| 3 (35) | 85.8x | 28.9x | 199.3x | 189.1x | 178.8x |
+
+1 thread, 60 clips (214 s), median of 2 passes, lock per measurement:
+
+| Round (load) | ONNX | native F16 | native Q8_0 | native F32 |
+|---|---|---|---|---|
+| 1 (30) | 43.7x | 55.6x | 55.0x | 54.2x |
+| 2 (14) | 43.3x | 55.3x | 57.3x | 53.7x |
+| 3 (12) | 43.3x | 56.4x | 55.1x | 54.2x |
+
+**Speed passes**: about 2.3x ONNX at 8 threads and 1.28x at 1 thread.
+ONNX Runtime's default thread count (all cores) is slower than 8 threads
+on this shared machine. Q8_0 is no faster than F16 here (activation
+quantisation per product offsets the smaller weights); its gain is size.
+
+Profile at 8 threads (F16, 60 clips, per embedding of a 3.6 s clip, about
+13 ms): MFA 4.0 ms, tdnn1 1.8, tdnn2 1.8, Res2Net convs 1.6, ASP products
+0.9, pooling stats 0.7, gathers 0.5, the rest under 0.4 each. What got it
+there from 55x: row-splitting narrow products (Res2Net and ASP-TDNN have
+128 outputs, 4 panel sets), one-row matrices as host f32 (a one-row
+product on the packed path was ~0.5 ms of fixed cost), and parallel host
+passes (gathers, SE mean, residual + concat).
+
+### Decisions downstream
+
+Within-recording clip pairs (2363, 730 same speaker by RTTM): F16 makes
+the same match decision as the ONNX on every pair at 0.25 and 0.5; Q8_0
+flips 6 pairs at 0.25 (accuracy 0.8218 vs ONNX 0.8210) and none at 0.5.

@@ -262,19 +262,45 @@ pub fn load(g: &Gguf, ops: &mut dyn Ops) -> Result<Parakeet, String> {
     })
 }
 
-/// SentencePiece-style detokenization: '▁' starts a word; special tokens
-/// (`<...>`) are dropped.
+/// SentencePiece-style detokenization: U+2581 starts a word; special
+/// tokens (`<...>`) are dropped. Works on bytes (U+2581 is E2 96 81).
 pub fn detokenize(vocab: &[String], tokens: &[usize]) -> String {
-    let mut s = String::new();
+    let mut out: Vec<u8> = Vec::new();
     for &t in tokens {
         if t >= vocab.len() {
             continue;
         }
-        let piece = &vocab[t];
-        if piece.starts_with("<") && piece.ends_with(">") {
+        let b = vocab[t].as_bytes();
+        if b.len() >= 2 && b[0] == b'<' && b[b.len() - 1] == b'>' {
             continue;
         }
-        s.push_str(&piece.replace("\u{2581}", " "));
+        let mut i = 0;
+        while i < b.len() {
+            if i + 2 < b.len() && b[i] == 0xe2 && b[i + 1] == 0x96 && b[i + 2] == 0x81 {
+                out.push(b' ');
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
     }
-    String::from(s.trim())
+    let mut start = 0;
+    while start < out.len() && out[start] == b' ' {
+        start += 1;
+    }
+    let mut end = out.len();
+    while end > start && out[end - 1] == b' ' {
+        end -= 1;
+    }
+    let mut trimmed: Vec<u8> = Vec::with_capacity(end - start);
+    let mut i = start;
+    while i < end {
+        trimmed.push(out[i]);
+        i += 1;
+    }
+    match String::from_utf8(trimmed) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
 }

@@ -117,17 +117,20 @@ pub fn compare(a: &mut dyn Ops, b: &mut dyn Ops) -> Vec<(String, f32)> {
     let mut out: Vec<(String, f32)> = Vec::new();
     let (m, k, n) = (37, 1024, 2048);
 
-    // matmul, F16 weight, bias + SiLU.
-    let x = rng.fill(m * k, 1.0);
+    // matmul, F16 weight, bias + SiLU, at several row counts.
     let wv = rng.fill(n * k, 0.05);
     let bv = rng.fill(n, 0.1);
     let w = wpair(a, b, &wv, n, k, true);
     let bias = wpair(a, b, &bv, 1, n, false);
-    let e = run_both(a, b, &x, m * k, m * n, &|o: &mut dyn Ops, i, r, first| {
-        let (ww, bb) = if first { (&w.a, &bias.a) } else { (&w.b, &bias.b) };
-        o.matmul(i, ww, Some(bb), r, m, Act::Silu, 0.0);
-    });
-    out.push((String::from("matmul f16 +bias silu"), e));
+    let rows = [1usize, 13, 60, m, 64, 119];
+    for &mm in rows.iter() {
+        let x = rng.fill(mm * k, 1.0);
+        let e = run_both(a, b, &x, mm * k, mm * n, &|o: &mut dyn Ops, i, r, first| {
+            let (ww, bb) = if first { (&w.a, &bias.a) } else { (&w.b, &bias.b) };
+            o.matmul(i, ww, Some(bb), r, mm, Act::Silu, 0.0);
+        });
+        out.push((format!("matmul f16 silu m={}", mm), e));
+    }
 
     // matmul, F32 weight, ReLU, accumulate into zeros with 0.5.
     let wv2 = rng.fill(256 * 256, 0.1);
@@ -168,8 +171,9 @@ pub fn compare(a: &mut dyn Ops, b: &mut dyn Ops) -> Vec<(String, f32)> {
     });
     out.push((String::from("dwconv1d_bn_silu"), e));
 
-    // Relative-position attention: input is qkv followed by pos.
-    let t = 23;
+    // Relative-position attention at several lengths.
+    let lens = [23usize, 60, 61];
+    for &t in lens.iter() {
     let heads = 8;
     let dk = 128;
     let u = wpair(a, b, &rng.fill(heads * dk, 0.1), heads, dk, false);
@@ -195,7 +199,8 @@ pub fn compare(a: &mut dyn Ops, b: &mut dyn Ops) -> Vec<(String, f32)> {
         let mut rb = vec![0.0f32; t * d];
         a.read(oa, &mut ra);
         b.read(ob, &mut rb);
-        out.push((String::from("rel_attention"), rel_err(&ra, &rb)));
+        out.push((format!("rel_attention t={}", t), rel_err(&ra, &rb)));
+    }
     }
 
     // Subsampling convs.

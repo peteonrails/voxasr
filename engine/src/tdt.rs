@@ -127,11 +127,11 @@ impl TdtHead {
             while j < hd {
                 let gi = kernels::sigmoid(s.gates[j]);
                 let gf = kernels::sigmoid(s.gates[hd + j]);
-                let gg = s.gates[2 * hd + j].tanh();
+                let gg = kernels::tanh(s.gates[2 * hd + j]);
                 let go = kernels::sigmoid(s.gates[3 * hd + j]);
                 let c = gf * s.c[layer][j] + gi * gg;
                 s.c_new[layer][j] = c;
-                s.h_new[layer][j] = go * c.tanh();
+                s.h_new[layer][j] = go * kernels::tanh(c);
                 j += 1;
             }
             layer += 1;

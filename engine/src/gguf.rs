@@ -422,3 +422,41 @@ pub fn to_f32(g: &Gguf, index: usize) -> Result<Vec<f32>, String> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halves() {
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x0001), 5.960464477539063e-8);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert!(f16_to_f32(0x7c00).is_infinite());
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn rejects_truncated_and_out_of_range() {
+        assert!(parse(b"GGUF".to_vec()).is_err());
+        // Header with one tensor whose data lies past the end of the file.
+        let mut f: Vec<u8> = Vec::new();
+        f.extend_from_slice(b"GGUF");
+        f.extend_from_slice(&3u32.to_le_bytes());
+        f.extend_from_slice(&1u64.to_le_bytes());
+        f.extend_from_slice(&0u64.to_le_bytes());
+        f.extend_from_slice(&1u64.to_le_bytes());
+        f.push(b't');
+        f.extend_from_slice(&1u32.to_le_bytes());
+        f.extend_from_slice(&1000u64.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&0u64.to_le_bytes());
+        while f.len() % 32 != 0 {
+            f.push(0);
+        }
+        f.extend_from_slice(&[0u8; 64]);
+        let e = parse(f).err().unwrap();
+        assert!(e.contains("outside"), "{}", e);
+    }
+}

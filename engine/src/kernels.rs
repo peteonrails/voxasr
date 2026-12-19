@@ -46,14 +46,42 @@ where
     });
 }
 
+/// e^x for f32, accurate to a few ulp over the range that matters here.
+/// Rattle's own `f32::exp` is correctly rounded through f64 and too slow for
+/// the ~16 million calls an encoder pass makes, so the CPU backend uses this
+/// in both builds. x = n ln 2 + r, |r| <= ln2 / 2, e^r by a degree-6
+/// polynomial, 2^n by building the exponent bits.
+#[inline(always)]
+pub fn exp(x: f32) -> f32 {
+    let mut x = x;
+    if x > 88.0 {
+        x = 88.0;
+    }
+    if x < -87.0 {
+        x = -87.0;
+    }
+    // Round x / ln2 to the nearest integer with the 1.5 * 2^23 trick.
+    let t = x * 1.442_695_f32 + 12_582_912.0;
+    let n = t - 12_582_912.0;
+    let r = (x - n * 0.693_145_75) - n * 1.428_606_8e-6;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_888_9)))));
+    let bits = ((n as i32) + 127) as u32;
+    p * f32::from_bits(bits << 23)
+}
+
 #[inline(always)]
 pub fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + exp(-x))
 }
 
 #[inline(always)]
 pub fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + exp(-x))
+}
+
+#[inline(always)]
+pub fn tanh(x: f32) -> f32 {
+    2.0 * sigmoid(2.0 * x) - 1.0
 }
 
 #[inline(always)]
@@ -295,7 +323,7 @@ pub fn rel_attention_rows(
             let mut total = 0.0f32;
             let mut j = 0;
             while j < t {
-                let e = (sc[j] - mx).exp();
+                let e = exp(sc[j] - mx);
                 sc[j] = e;
                 total += e;
                 j += 1;
@@ -486,5 +514,50 @@ pub fn scatter_tile(tile: &[f32], nc: usize, c0: usize, r0: usize, rows: usize, 
             c += 1;
         }
         r += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exp_is_close() {
+        let mut worst = 0.0f64;
+        let mut x = -87.0f32;
+        while x < 88.0 {
+            let want = (x as f64).exp();
+            let got = exp(x) as f64;
+            let rel = ((got - want) / want).abs();
+            if rel > worst {
+                worst = rel;
+            }
+            x += 0.0137;
+        }
+        assert!(worst < 4e-7, "worst relative error {}", worst);
+    }
+
+    #[test]
+    fn gemm_matches_naive() {
+        let (m, k, n) = (7, 40, 9);
+        let mut x = vec![0.0f32; m * k];
+        let mut w = vec![0.0f32; n * k];
+        for i in 0..m * k {
+            x[i] = ((i * 7 % 13) as f32) * 0.1 - 0.6;
+        }
+        for i in 0..n * k {
+            w[i] = ((i * 5 % 11) as f32) * 0.1 - 0.5;
+        }
+        let mut out = vec![0.0f32; m * n];
+        gemm(&x, m, k, &w, n, None, Act::None, 0.0, &mut out);
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for p in 0..k {
+                    s += x[i * k + p] * w[j * k + p];
+                }
+                assert!((s - out[i * n + j]).abs() < 1e-4);
+            }
+        }
     }
 }

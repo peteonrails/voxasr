@@ -36,6 +36,9 @@ pub struct Engine {
     enc_proj: Option<Buf>,
     mel_host: Vec<f32>,
     pos_host: Vec<f32>,
+    /// Relative positions for the planned capacity; shorter clips take the
+    /// middle rows (positions T-1 .. -(T-1)).
+    pos_table: Vec<f32>,
     proj_host: Vec<f32>,
     state: DecodeState,
 }
@@ -83,6 +86,7 @@ impl Engine {
             enc_proj: None,
             mel_host: Vec::new(),
             pos_host: Vec::new(),
+            pos_table: Vec::new(),
             proj_host: Vec::new(),
             state,
         })
@@ -109,7 +113,10 @@ impl Engine {
         let jh = self.model.head.joint_hidden;
         self.enc_proj = Some(self.ops.buffer(t * jh));
         self.mel_host = vec![0.0f32; cap * self.model.mel.n_mels];
-        self.pos_host = vec![0.0f32; (2 * t - 1) * self.model.encoder.d_model];
+        let d = self.model.encoder.d_model;
+        self.pos_host = vec![0.0f32; (2 * t - 1) * d];
+        self.pos_table = vec![0.0f32; (2 * t - 1) * d];
+        rel_positions(t, d, &mut self.pos_table);
         self.proj_host = vec![0.0f32; t * jh];
         self.plan = Some(plan);
     }
@@ -130,7 +137,18 @@ impl Engine {
         let t1 = Instant::now();
         let d = self.model.encoder.d_model;
         let t = encoder_len(n_mel);
-        rel_positions(t, d, &mut self.pos_host[..(2 * t - 1) * d]);
+        {
+            let cap_t = (self.pos_table.len() / d + 1) / 2;
+            let first = (cap_t - t) * d;
+            let n = (2 * t - 1) * d;
+            let src = &self.pos_table[first..first + n];
+            let dst = &mut self.pos_host[..n];
+            let mut i = 0;
+            while i < n {
+                dst[i] = src[i];
+                i += 1;
+            }
+        }
         let jh = self.model.head.joint_hidden;
         {
             let plan = match &self.plan {

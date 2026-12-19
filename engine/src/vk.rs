@@ -39,6 +39,13 @@ pub struct VkOps {
     pub dispatches: usize,
 }
 
+fn text(buf: Vec<u8>) -> String {
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(_) => String::from("?"),
+    }
+}
+
 fn push_addr(p: &mut Vec<u32>, a: u64) {
     p.push((a & 0xffff_ffff) as u32);
     p.push((a >> 32) as u32);
@@ -55,7 +62,7 @@ impl VkOps {
             let mut buf = vec![0u8; 512];
             let n = vkffi::open_error(&mut buf);
             buf.truncate(n);
-            return Err(format!("Vulkan device {}: {}", index, String::from_utf8(buf).unwrap_or_default()));
+            return Err(format!("Vulkan device {}: {}", index, text(buf)));
         }
         Ok(VkOps { h, chunk_id: 0, chunk_addr: 0, chunk_used: 0, chunk_size: 0, weights: Vec::new(), bufs: Vec::new(), recording: false, scratch: None, gpu_ns: 0, dispatches: 0 })
     }
@@ -64,7 +71,7 @@ impl VkOps {
         let mut buf = vec![0u8; 512];
         let n = vkffi::error(self.h, &mut buf);
         buf.truncate(n);
-        panic!("vulkan {}: {}", what, String::from_utf8(buf).unwrap_or_default());
+        panic!("vulkan {}: {}", what, text(buf));
     }
 
     /// Reserve `bytes` (256-aligned) of weight memory, returning (buffer id, offset, address).

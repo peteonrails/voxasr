@@ -15,6 +15,8 @@ const K_ATTENTION: u32 = 5;
 const K_CONV2D: u32 = 6;
 const K_DWCONV2D: u32 = 7;
 const K_GEMM_REDUCE: u32 = 8;
+const K_ATTENTION_LONG: u32 = 9;
+const ATT_SHORT_T: usize = 1024;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -188,7 +190,7 @@ impl Ops for VkOps {
         let n = w.rows;
         let k = w.cols;
         assert!(crate::extents::gemm_fits(x.len, out.len, m, k, n), "matmul: buffer too small");
-        assert!(m > 0 && k > 0);
+        assert!(m > 0 && k > 0 && k % 8 == 0, "matmul: K must be a positive multiple of 8");
         let mut flags: u32 = match act {
             Act::None => 0,
             Act::Relu => 2,
@@ -212,14 +214,14 @@ impl Ops for VkOps {
         let mut splits = 1;
         if groups < TARGET_GROUPS {
             splits = (TARGET_GROUPS + groups - 1) / groups;
-            if splits > k / 128 {
-                splits = k / 128;
+            if splits > k / 64 {
+                splits = k / 64;
             }
             if splits < 1 {
                 splits = 1;
             }
         }
-        let kchunk = ((k + splits - 1) / splits + 15) / 16 * 16;
+        let kchunk = ((k + splits - 1) / splits + 31) / 32 * 32;
         let splits = (k + kchunk - 1) / kchunk;
         if splits > 1 {
             let need = splits * m * n;
@@ -330,7 +332,8 @@ impl Ops for VkOps {
         p.push(t as u32);
         p.push(heads as u32);
         p.push(dk as u32);
-        self.dispatch(K_ATTENTION, &p, t as u32, heads as u32, 1);
+        let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
+        self.dispatch(kernel, &p, t as u32, heads as u32, 1);
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
@@ -377,7 +380,7 @@ impl Ops for VkOps {
         let mut s = format!("  gpu {:.2} ms over {} dispatches\n", (self.gpu_ns as f64) / 1e6, self.dispatches);
         let mut kt = vec![0u64; 32];
         if vkffi::kernel_times(self.h, &mut kt) == 0 {
-            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce"];
+            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_l"];
             let mut k = 0;
             while k < names.len() {
                 if kt[2 * k + 1] > 0 {

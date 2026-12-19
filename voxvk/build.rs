@@ -3,7 +3,7 @@ use std::process::Command;
 
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
-    let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce"];
+    let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_long"];
     for name in names {
         let src = format!("shaders/{}.comp", name);
         println!("cargo:rerun-if-changed={}", src);
@@ -17,4 +17,5 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=shaders/common.glsl");
     println!("cargo:rerun-if-changed=shaders/gemm.glsl");
+    println!("cargo:rerun-if-changed=shaders/attention.glsl");
 }

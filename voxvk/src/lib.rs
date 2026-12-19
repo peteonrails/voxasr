@@ -19,7 +19,7 @@ use ash::vk;
 use std::ffi::CStr;
 use std::sync::Mutex;
 
-const SPIRV: [&[u8]; 9] = [
+const SPIRV: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/layernorm.spv")),
@@ -29,6 +29,7 @@ const SPIRV: [&[u8]; 9] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/conv2d_s2.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/dwconv2d_s2.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_reduce.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention_long.spv")),
 ];
 
 const PUSH_BYTES: u32 = 128;

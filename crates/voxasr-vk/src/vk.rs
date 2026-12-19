@@ -49,6 +49,7 @@ const K_QUANT_Q8: u32 = 25;
 const K_ATTENTION_PLAIN: u32 = 26;
 const K_ACT: u32 = 27;
 const K_ATTENTION_FLASH64: u32 = 28;
+const K_ATTENTION_PLAIN_FLASH: u32 = 29;
 /// Longest sequence the plain attention kernel takes (its score array).
 const ATT_PLAIN_MAX_T: usize = 1024;
 /// Split K until a GEMM has about this many workgroups.
@@ -678,7 +679,11 @@ impl Ops for VkOps {
         p.push(dk as u32);
         p.push(future.is_some() as u32);
         p.push(future.unwrap_or(0).min(u32::MAX as usize) as u32);
-        self.dispatch(K_ATTENTION_PLAIN, &p, t as u32, heads as u32, 1, (2 * t * t * d) as f64);
+        if dk <= 64 && t >= 64 {
+            self.dispatch(K_ATTENTION_PLAIN_FLASH, &p, ceil_div(t, 32), heads as u32, 1, (2 * t * t * d) as f64);
+        } else {
+            self.dispatch(K_ATTENTION_PLAIN, &p, t as u32, heads as u32, 1, (2 * t * t * d) as f64);
+        }
     }
 
     fn activate(&mut self, x: Buf, out: Buf, n: usize, act: Act) {

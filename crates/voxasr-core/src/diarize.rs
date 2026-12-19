@@ -245,21 +245,29 @@ impl Stream {
         if self.flushed {
             return Err(EngineError::Failed(String::from("diarize: the stream was flushed; reset it first")));
         }
-        fe.preemphasize(pcm, self.prev, &mut self.x);
-        if let Some(&last) = pcm.last() {
-            self.prev = Some(last);
-        }
-        self.n_samples += pcm.len() as u64;
-        let avail = self.avail();
-        self.extend_mel(fe, avail, usize::MAX, par);
         let p = self.cfg.params;
         let sub = self.sub as u64;
         let full = p.chunk_len as u64 * sub;
         let rc = p.right_context as u64 * sub;
         let mut up = Update { first_frame: self.frames_out, ..Update::default() };
-        while self.stt + full + rc <= avail {
-            let (stt, end) = (self.stt, self.stt + full);
-            self.run_chunk(model, ops, plan, stt, end, rc, &mut up)?;
+        // A long feed goes in pieces of about a chunk, so the PCM tail and
+        // pending mel stay small; full chunks run as soon as they can either
+        // way, so the pieces change nothing.
+        let piece = (full as usize * self.hop).max(1);
+        let mut avail = self.avail();
+        for part in pcm.chunks(piece) {
+            fe.preemphasize(part, self.prev, &mut self.x);
+            if let Some(&last) = part.last() {
+                self.prev = Some(last);
+            }
+            self.n_samples += part.len() as u64;
+            avail = self.avail();
+            self.extend_mel(fe, avail, usize::MAX, par);
+            while self.stt + full + rc <= avail {
+                let (stt, end) = (self.stt, self.stt + full);
+                self.run_chunk(model, ops, plan, stt, end, rc, &mut up)?;
+            }
+            self.prune();
         }
         if let Mode::OnFeed { min_chunk } = self.cfg.mode {
             if avail >= self.stt + rc {

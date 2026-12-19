@@ -100,6 +100,25 @@ in my own words.
 | `voxasr-vk` | `Instance`, `DeviceCtx`, `Buffer`, `Stream` (ctx.rs, on ash with libvulkan dlopen'd), `VkOps`, the GPU TDT decoder, the shaders and their committed SPIR-V. |
 | `voxasr` | `Runtime`, `Model`, `Session`, `Error`; device selection; the mmap `TensorSource`; the persistent pool. |
 
+### Small models: ECAPA-TDNN speaker embeddings
+
+Small models (ECAPA now; Silero, GTCRN later) run on the host and are written
+against the concrete CPU backend, not `dyn Ops`: weights still go through
+`CpuLoader` (packed panels, F16 and Q8_0 kept as stored), and the forward
+pass calls `CpuOps::matmul_host`, a product on host slices with an optional
+per-column affine applied to each output piece while it is in cache (the
+BatchNorm that follows each TDNN's ReLU). Everything else (reflect-padded
+gathering for dilated convs, Res2Net chunks, squeeze-excitation, attentive
+pooling) is plain loops. `Model::embedder()` gives an `Embedder` (`embed`,
+`embed_ranges`); `Runtime::load` routes `general.architecture =
+ecapa_tdnn` there and always loads it on the CPU. Matrices applied to one
+vector per clip (SE, pooled statistics, `fc`) are kept as host f32 rows:
+on the packed path a one-row product is all fixed cost.
+
+Narrow products (few 16-column panel sets, e.g. the 128-wide Res2Net convs)
+split their row tiles across jobs as well as their panels, so every thread
+gets work; each product's sums are unchanged (rows are independent).
+
 ### Weights and sessions
 
 Weights go through a `WeightSink` at load and end up immutable and shared

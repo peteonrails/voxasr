@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use voxasr_core::conformer::{encoder_len, rel_positions, Plan};
 use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
+use voxasr_core::ecapa::{self, Ecapa};
 use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
 use voxasr_core::kernels::KernelSet;
 use voxasr_core::mel::{Frontend, MelConfig};
@@ -239,6 +240,13 @@ impl Runtime {
     pub fn load_with(&self, path: &str, choice: &Choice, host_decoder: bool) -> Result<Arc<Model>, Error> {
         let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
         let tl = Instant::now();
+        {
+            let src = FileSource::open(path).map_err(Error::Model)?;
+            let g = gguf::read_header(&src).map_err(Error::Model)?;
+            if let Arch::Ecapa = arch(&g)? {
+                return self.load_ecapa(path);
+            }
+        }
         let selected = self.select(choice)?;
         let (backend, def, device, info, model_id) = match selected {
             Selected::Cpu => {
@@ -251,6 +259,7 @@ impl Runtime {
                 let def = match arch(&g)? {
                     Arch::Parakeet => Def::Parakeet(parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
                 if trace {
@@ -283,6 +292,7 @@ impl Runtime {
                         (Def::Parakeet(def), Some(dec))
                     }
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
                 if trace {
@@ -298,11 +308,13 @@ impl Runtime {
             match &mut def {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
+                Def::Ecapa(_) => {}
             }
         }
         let mel = match &def {
             Def::Parakeet(p) => &p.mel,
             Def::Sortformer(s) => &s.mel,
+            Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
         };
         let frontend = Frontend::new(MelConfig {
             sample_rate: mel.sample_rate,
@@ -321,7 +333,31 @@ impl Runtime {
         if trace {
             eprintln!("load: frontend {:.1} ms", ms(tl));
         }
-        Ok(Arc::new(Model { device, info, model_id, def, frontend, backend, ks: self.ks, par: self.par.clone(), host_decoder, _trim: Trim }))
+        Ok(Arc::new(Model { device, info, model_id, def, frontend: Some(frontend), backend, ks: self.ks, par: self.par.clone(), host_decoder, _trim: Trim }))
+    }
+
+    /// An ECAPA-TDNN speaker-embedding model. Small models run on the host
+    /// whatever device was asked for.
+    fn load_ecapa(&self, path: &str) -> Result<Arc<Model>, Error> {
+        let src = MmapSource::open(path).map_err(Error::Model)?;
+        let g = gguf::read_header(&src).map_err(Error::Model)?;
+        let mut loader = CpuLoader::new(self.load_par.clone());
+        let def = ecapa::load(&g, &src, &mut loader).map_err(Error::Model)?;
+        let model_id = gguf::model_id(&g, &src).map_err(Error::Model)?;
+        let mut info = info(&g, g.file_len as u64);
+        info.head = String::from("speaker_embedding");
+        Ok(Arc::new(Model {
+            device: format!("cpu ({})", self.ks.name),
+            info,
+            model_id,
+            def: Def::Ecapa(def),
+            frontend: None,
+            backend: Backend::Cpu(loader.finish()),
+            ks: self.ks,
+            par: self.par.clone(),
+            host_decoder: false,
+            _trim: Trim,
+        }))
     }
 }
 
@@ -367,20 +403,25 @@ fn host_decode_env() -> bool {
 enum Arch {
     Parakeet,
     Sortformer,
+    Ecapa,
 }
 
 fn arch(g: &Gguf) -> Result<Arch, Error> {
     match g.get_str("general.architecture").map_err(Error::Model)? {
         "parakeet" => Ok(Arch::Parakeet),
         "sortformer" => Ok(Arch::Sortformer),
+        "ecapa_tdnn" => Ok(Arch::Ecapa),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
     }
 }
 
-/// A model definition, by family.
+/// A model definition, by family (one per model, so the size difference
+/// between variants does not matter).
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Def {
     Parakeet(Parakeet),
     Sortformer(Sortformer),
+    Ecapa(Ecapa),
 }
 
 pub(crate) enum Backend {
@@ -395,7 +436,9 @@ pub struct Model {
     /// Identity of the model file (`gguf::model_id`), for saved state.
     pub model_id: u64,
     pub(crate) def: Def,
-    pub(crate) frontend: Frontend,
+    /// The mel frontend (Parakeet, Sortformer); ECAPA computes its own
+    /// filterbank features.
+    pub(crate) frontend: Option<Frontend>,
     pub(crate) backend: Backend,
     pub(crate) ks: &'static KernelSet,
     pub(crate) par: Arc<dyn Parallel>,
@@ -435,26 +478,54 @@ impl Model {
     }
 
     pub fn sample_rate(&self) -> usize {
-        self.frontend.cfg.sample_rate
+        match (&self.def, &self.frontend) {
+            (Def::Ecapa(e), _) => e.cfg.sample_rate,
+            (_, Some(f)) => f.cfg.sample_rate,
+            (_, None) => 16000,
+        }
     }
 
-    /// Whether the model transcribes (`session`) or diarizes (`diarizer`).
+    /// Whether the model diarizes (`diarizer`), rather than transcribing
+    /// (`session`) or embedding (`embedder`).
     pub fn is_diarizer(&self) -> bool {
         matches!(self.def, Def::Sortformer(_))
+    }
+
+    /// Whether the model gives speaker embeddings (`embedder`).
+    pub fn is_embedder(&self) -> bool {
+        matches!(self.def, Def::Ecapa(_))
     }
 
     /// The Parakeet definition; sessions exist only on Parakeet models.
     fn parakeet(&self) -> &Parakeet {
         match &self.def {
             Def::Parakeet(p) => p,
-            Def::Sortformer(_) => unreachable!("a transcription session on a diarizer"),
+            _ => unreachable!("a transcription session on another kind of model"),
         }
+    }
+
+    /// The mel frontend of a Parakeet or Sortformer model.
+    pub(crate) fn frontend(&self) -> &Frontend {
+        match &self.frontend {
+            Some(f) => f,
+            None => unreachable!("no mel frontend on this kind of model"),
+        }
+    }
+
+    /// A speaker embedder on this model (an ECAPA-TDNN speaker model).
+    pub fn embedder(self: &Arc<Self>) -> Result<Embedder, Error> {
+        let (Def::Ecapa(_), Backend::Cpu(w)) = (&self.def, &self.backend) else {
+            return Err(Error::Model(String::from("not a speaker-embedding model")));
+        };
+        Ok(Embedder { ops: CpuOps::new(w.clone(), self.ks, self.par.clone()), model: self.clone(), scratch: ecapa::Scratch::default(), normalize: true })
     }
 
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
-        if !matches!(self.def, Def::Parakeet(_)) {
-            return Err(Error::Model(String::from("this model diarizes; use Model::diarizer")));
+        match self.def {
+            Def::Parakeet(_) => {}
+            Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
+            Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
         }
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
@@ -520,7 +591,7 @@ impl Session {
     /// with the same or a shorter length.
     pub fn prepare(&mut self, seconds: f64) -> Result<(), Error> {
         let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
-        let n_mel = self.model.frontend.n_frames(samples);
+        let n_mel = self.model.frontend().n_frames(samples);
         self.ensure(n_mel)
     }
 
@@ -574,13 +645,13 @@ impl Session {
         let t0 = Instant::now();
         let model = self.model.clone();
         let m = model.parakeet();
-        let n_mel = model.frontend.n_frames(pcm.len());
+        let n_mel = model.frontend().n_frames(pcm.len());
         if n_mel < 9 {
             return Err(Error::Audio(String::from("audio too short")));
         }
         self.ensure(n_mel)?;
         let n_mels = m.mel.n_mels;
-        model.frontend.compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
         let mel_ms = ms(t0);
 
         let t1 = Instant::now();
@@ -653,3 +724,83 @@ impl Session {
     }
 }
 
+/// Speaker embeddings from an ECAPA-TDNN model (`Model::embedder`), on the
+/// CPU. Like a session: owns its scratch buffers, `&mut` per call, and as
+/// many as wanted can share one model.
+pub struct Embedder {
+    ops: CpuOps,
+    model: Arc<Model>,
+    scratch: ecapa::Scratch,
+    /// L2-normalise each embedding (default). Off, an embedding is the
+    /// model's raw output, as SpeechBrain's `encode_batch` and the ONNX
+    /// export give it (norms of a few hundred); cosine similarity is the
+    /// same either way, a running mean of raw vectors is not.
+    pub normalize: bool,
+}
+
+impl Embedder {
+    fn def(&self) -> &Ecapa {
+        match &self.model.def {
+            Def::Ecapa(e) => e,
+            _ => unreachable!("an embedder on another kind of model"),
+        }
+    }
+
+    pub fn model(&self) -> &Arc<Model> {
+        &self.model
+    }
+
+    /// Values per embedding.
+    pub fn dim(&self) -> usize {
+        self.def().cfg.embedding_dim
+    }
+
+    pub fn sample_rate(&self) -> usize {
+        self.def().cfg.sample_rate
+    }
+
+    /// The shortest clip `embed` takes, in samples.
+    pub fn min_samples(&self) -> usize {
+        self.def().cfg.min_samples().max(1)
+    }
+
+    /// The embedding of mono samples in [-1, 1] at `sample_rate()` (16 kHz),
+    /// computed over the whole clip.
+    pub fn embed(&mut self, pcm: &[f32]) -> Result<Vec<f32>, Error> {
+        let model = self.model.clone();
+        let Def::Ecapa(def) = &model.def else {
+            return Err(Error::Model(String::from("not a speaker-embedding model")));
+        };
+        let mut e = ecapa::embed(def, &mut self.ops, pcm, &mut self.scratch).map_err(Error::Audio)?;
+        if self.normalize {
+            let mut n = 0.0f64;
+            for v in &e {
+                n += (*v as f64) * (*v as f64);
+            }
+            let inv = if n > 0.0 { (1.0 / n.sqrt()) as f32 } else { 0.0 };
+            for v in e.iter_mut() {
+                *v *= inv;
+            }
+        }
+        Ok(e)
+    }
+
+    /// One embedding per sample range `[start, end)` of `pcm`, each computed
+    /// as `embed` would on that range alone.
+    pub fn embed_ranges(&mut self, pcm: &[f32], ranges: &[(usize, usize)]) -> Result<Vec<Vec<f32>>, Error> {
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(a, b) in ranges {
+            if a >= b || b > pcm.len() {
+                return Err(Error::Audio(format!("range {}..{} outside 0..{}", a, b, pcm.len())));
+            }
+            out.push(self.embed(&pcm[a..b])?);
+        }
+        Ok(out)
+    }
+
+    /// Per-op profile since the last call (`VOXASR_PROFILE=1`).
+    pub fn take_profile(&mut self) -> String {
+        use voxasr_core::ops::Ops;
+        self.ops.take_profile()
+    }
+}

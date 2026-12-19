@@ -10,7 +10,9 @@ corresponding voxasr code was written. The same holds for transcribe-rt's
 transcribe-rt's NOTICE): they were never opened.
 
 Everything here is MIT, as the repository is, except the parts translated
-from NVIDIA NeMo (Apache-2.0; marked below, notice at the end).
+from NVIDIA NeMo (Apache-2.0: the Sortformer streaming update and chunk grid)
+and from SpeechBrain (Apache-2.0: `ecapa.rs`). Both are marked in their rows
+below; the notices are at the end.
 
 ## voxasr-core
 
@@ -23,13 +25,14 @@ from NVIDIA NeMo (Apache-2.0; marked below, notice at the end).
 | `conformer.rs` | Gulati et al., "Conformer" (2020); Rekesh et al., "Fast Conformer" (2023) for 8x dw-striding subsampling; NeMo `ConformerLayer`, `ConformerConvolution`, `ConvSubsampling(dw_striding)`, `RelPositionalEncoding`, `RelPositionMultiHeadAttention` (Transformer-XL relative attention, Dai et al. 2019, with `pos_bias_u/v` and `rel_shift`). Local attention window: NeMo's documented long-form setting for Parakeet (`change_attention_model("rel_pos_local_attn", [256, 256])`), and a **black-box measurement** of transcribe.cpp 0.5.2 (its transcripts on clips over 257 encoder frames match a +-256 window and no other tried). |
 | `tdt.rs` | Xu et al., "Efficient Sequence Transduction by Jointly Predicting Tokens and Durations" (TDT, 2023); Graves, "Sequence Transduction with RNNs" (2012); NeMo `RNNTDecoder` (embedding with blank as pad, LSTM stack, PyTorch gate order i,f,g,o), `RNNTJoint`, `GreedyTDTInfer` loop semantics. |
 | `parakeet.rs` | GGUF metadata keys and tensor names/shapes of `parakeet-tdt-0.6b-v3-{F16,Q8_0}.gguf` (data-format interop). BatchNorm folding: standard eval-mode identity. SentencePiece detokenization convention (U+2581 marks a word start). |
+| `ecapa.rs` | **Translated (math and structure) from SpeechBrain 1.1.2, Apache-2.0**: `lobes/models/ECAPA_TDNN.py` (TDNNBlock conv -> ReLU -> BatchNorm order, Res2NetBlock chunk recurrence, SEBlock, SERes2NetBlock residual, AttentiveStatisticsPooling with global context, its `_compute_statistics` with eps clamp, ECAPA_TDNN forward), `lobes/features.py` (Fbank), `processing/features.py` (STFT defaults: centred, constant pad, periodic Hamming; `spectral_magnitude`; Filterbank triangular filters, `_amplitude_to_DB` with top_db; InputNormalization sentence mean), `nnet/CNN.py` (`padding="same"` with `padding_mode="reflect"`). Paper: Desplanques, Thienpondt, Demuynck, "ECAPA-TDNN", Interspeech 2020. No SpeechBrain code is copied; the Rust is new, but it follows that implementation operation by operation, so treat it as a derivative of Apache-2.0 code (keep SpeechBrain's copyright and licence notice with it when the repository is published). GGUF key names (`stt.frontend.*`, `stt.ecapa_tdnn.*`) and tensor names/layouts (`blk.N.conv.weight` as `[k][out][in]`, BatchNorm as `bn.scale`/`bn.shift`, MFA and ASP-TDNN weights split by input, asp_bn folded into `fc`): read from the header of the published `handy-computer/lang-id-voxlingua107-ecapa-gguf` files (data-format interop, as for Parakeet); transcribe.cpp's source was not read. STFT as a product with windowed DFT rows, the split-weight constant bias, and the host-side layout are original. |
 | `ops.rs`, `selftest.rs`, `v8.rs` | Original. |
 | `load.rs` | The encoder loader moved out of `parakeet.rs` (same sources). Folding the depthwise conv's bias into the BatchNorm shift: standard eval-mode identity. |
 | `sortformer.rs` | Park et al., "Sortformer: Seamless Integration of Speaker Diarization and ASR by Bridging Timestamps and Tokens" (2024); Medennikov et al., "Streaming Sortformer: Speaker Cache-Based Online Speaker Diarization with Arrival-Time Ordering" (2025); NeMo's `SortformerEncLabelModel` (`frontend_encoder`, `forward_infer`, `forward_streaming_step`: xscaling after concatenation, projection, post-LN Transformer, ReLU-linear-ReLU-linear-sigmoid head) and `TransformerEncoderBlock`/`MultiHeadAttention` (post-LN, scores scaled by 1/sqrt(d_head)). **`StreamState::update`, `silence_profile`, `compress`, `boost_topk` and the score functions are translations of NeMo's `SortformerModules.streaming_update`, `_get_silence_profile`, `_compress_spkcache`, `_get_log_pred_scores`, `_disable_low_scores`, `_boost_topk_scores`, `_get_topk_indices` and `_gather_spkcache_and_preds`** (NeMo `nemo/collections/asr/modules/sortformer_modules.py`, main branch fetched 2026-12-19; Apache-2.0, Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES; see the notice below). Tie-breaking in the top-k selections (higher score first, then lower index) is ours; NeMo leaves it to `torch.topk`. The AOSC constants (3 silence frames per speaker, floor 0.25, latest boost 0.05, silence threshold 0.2, boost rates 0.75/1.5, minimum positive rate 0.5) and xscaling are the model's own `model_config.yaml` (read from the `.nemo` archive's header on Hugging Face); the GGUF carries only the stream geometry. Tensor names and shapes: the `diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf` file (data-format interop). The model card's latency presets (very high, low) for `Preset`. |
 | `diarize.rs` | Chunk grid: a translation of NeMo's `SortformerModules.streaming_feat_loader` (Apache-2.0, as above): chunks of `chunk_len * 8` mel frames, left context `min(lc * 8, start)`, right context `min(rc * 8, remaining)`, `lc = round(left / 8)`, `rc = ceil(right / 8)`. The rest (incremental mel with a PCM tail, the on-feed mode, turn emission, snapshots) is original. Binarization at p > 0.5 with no padding or minimum durations: a **black-box measurement** of transcribe-cpp 0.5.2's DIARIZE role (its RTTMs for tts3, humans2 and mix4 are reproduced exactly only that way). |
 | `par.rs` | Original (`Slots`: disjoint `&mut` pieces behind uncontended mutexes so the core stays free of unsafe code). |
 | `kernels.rs` | Original. Fast exp: Cody-Waite range reduction with a Taylor polynomial. Panel packing `[n/16][k][16]`, the per-product row tiles `[k][rows]`, and "product kernels add one ordered FMA chain per element" follow the design of transcribe-rt's `kernels/packed.rs` (not listed in its NOTICE as derived; read for design, rewritten). Q8_0 activation quantization (`d = amax/127` kept as f16, scale by `127/amax`, round half to even) and integer dot per 32-block: ggml's documented Q8_0 x Q8_0 behaviour on x86 (ggml, MIT, ggml-org); the unsigned-by-signed `vpdpbusd` trick with a `128 * sum(w)` correction and the `vpmaddubsw` sign trick are standard. |
-| `cpu.rs` | Original: routing by row count (fused binary16 tiles up to 64 rows, widened panels in slices of k above, after transcribe-rt's routing rule "fused for binary16 products with t <= 64"), banded relative attention as block products. |
+| `cpu.rs` | Original: `matmul_host` (products on host slices with a fused post-affine) and row-tile splitting of narrow products are new for phase 1. Routing by row count (fused binary16 tiles up to 64 rows, widened panels in slices of k above, after transcribe-rt's routing rule "fused for binary16 products with t <= 64"), banded relative attention as block products. |
 
 ## voxasr-x86
 
@@ -60,12 +63,21 @@ from NVIDIA NeMo (Apache-2.0; marked below, notice at the end).
 | Module | Sources |
 |---|---|
 | `cli` | Original. |
+| `convert/ecapa_spkrec_to_gguf.py` | Original. Reads SpeechBrain's `embedding_model.ckpt` (state-dict names from `ECAPA_TDNN.py`) and `hyperparams.yaml`; mel filterbank formula as SpeechBrain's `Filterbank` computes it (in float32, so the matrix equals the ONNX export's bit for bit); BatchNorm eval-mode folding (standard); Q8_0 through gguf-py's `quants` (ggml's reference rounding). Key and tensor naming as for `ecapa.rs`. |
 | `reftool` | Uses the `transcribe-cpp` 0.5.2 public Rust API only, to produce reference transcripts and timings. Not part of the engine. |
 
-## Apache-2.0 notice for code translated from NVIDIA NeMo
+## Apache-2.0 notices for translated code
 
-The files marked above as translations of NeMo contain logic translated
-from NVIDIA NeMo (https://github.com/NVIDIA/NeMo), which carries this notice:
+Two sets of files contain logic translated from Apache-2.0 projects. Both
+translations are modified (rewritten in Rust, for a batch of one, with
+deterministic tie-breaking in NeMo's case). Shipping them in an MIT crate
+means shipping these notices and the Apache-2.0 licence text with it (a
+`NOTICE` file plus `LICENSE-APACHE`); add both before the repository goes
+public.
+
+**NVIDIA NeMo** (https://github.com/NVIDIA/NeMo), for `sortformer.rs`
+(`StreamState`: streaming update, cache compression, scores) and
+`diarize.rs` (the chunk grid):
 
     Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
@@ -81,10 +93,14 @@ from NVIDIA NeMo (https://github.com/NVIDIA/NeMo), which carries this notice:
     See the License for the specific language governing permissions and
     limitations under the License.
 
-The translated parts are modified (rewritten in Rust for a batch of one,
-with deterministic tie-breaking). Shipping them in an MIT crate means
-shipping this notice and the Apache-2.0 licence text with it (a `NOTICE`
-file); add both before the repository goes public.
+**SpeechBrain 1.1.2** (https://github.com/speechbrain/speechbrain), for
+`ecapa.rs` (ECAPA-TDNN and its Fbank frontend): licensed under the Apache
+License, Version 2.0 (same terms as above). SpeechBrain ships no NOTICE
+file and carries no single copyright line; its source files name their
+authors instead (`lobes/models/ECAPA_TDNN.py`: Hwidong Na, 2020; the
+features and CNN modules: their listed authors). The NOTICE file should
+credit "SpeechBrain (https://speechbrain.github.io), Apache-2.0" and list
+the files `ecapa.rs` follows, as its row above does.
 
 ## Model weights
 

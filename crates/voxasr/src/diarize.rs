@@ -111,7 +111,7 @@ impl DiarizeStream {
     fn sf(model: &Model) -> &Sortformer {
         match &model.def {
             Def::Sortformer(s) => s,
-            Def::Parakeet(_) => unreachable!("a diarizer on a transcription model"),
+            _ => unreachable!("a diarizer on another kind of model"),
         }
     }
 
@@ -124,7 +124,7 @@ impl DiarizeStream {
     pub fn feed(&mut self, pcm: &[f32]) -> Result<DiarUpdate, Error> {
         let model = self.model.clone();
         let sf = Self::sf(&model);
-        self.core.feed(sf, &model.frontend, self.ops.ops(), &self.plan, model.par.as_ref(), pcm).map_err(Error::Engine)
+        self.core.feed(sf, model.frontend(), self.ops.ops(), &self.plan, model.par.as_ref(), pcm).map_err(Error::Engine)
     }
 
     /// End of audio: commit the rest and close every turn. Feeding again
@@ -132,7 +132,7 @@ impl DiarizeStream {
     pub fn flush(&mut self) -> Result<DiarUpdate, Error> {
         let model = self.model.clone();
         let sf = Self::sf(&model);
-        self.core.flush(sf, &model.frontend, self.ops.ops(), &self.plan, model.par.as_ref()).map_err(Error::Engine)
+        self.core.flush(sf, model.frontend(), self.ops.ops(), &self.plan, model.par.as_ref()).map_err(Error::Engine)
     }
 
     /// Start over: no audio, no speakers.

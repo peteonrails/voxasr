@@ -32,7 +32,7 @@ ns() { date +%s%N; }
 for clip in $CLIPS; do
   wait_quiet
   echo "# load $(cut -d' ' -f1-3 /proc/loadavg)"
-  flock -x $LOCK bash -c "
+  flock -x -o $LOCK bash -c "
     $REF vulkan 8 $N $MODEL $clip 2>/dev/null
     $VOX --device vulkan:0 --threads 8 --runs $N $MODEL $clip 2>/dev/null
     $REF vulkan 8 $N $MODEL $clip 2>/dev/null
@@ -43,7 +43,7 @@ done
 for clip in $CLIPS; do
   wait_quiet
   name=$(basename $clip)
-  flock -x $LOCK bash -c "
+  flock -x -o $LOCK bash -c "
     r=(); v=()
     for i in \$(seq 1 $E); do
       t0=\$(date +%s%N); $REF vulkan 8 0 $MODEL $clip >/dev/null 2>&1; t1=\$(date +%s%N); r+=(\$(( (t1 - t0) / 1000000 )))

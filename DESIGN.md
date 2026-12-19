@@ -1,10 +1,11 @@
 # voxasr design
 
-voxasr is a speech-to-text inference engine written in Rattle (its Rust
-dialect, with plain-Rattle modules where a contract pays off). It runs on a
-Vulkan GPU when one is present and on the CPU otherwise. The first model is
-NVIDIA's Parakeet TDT 0.6B v3 (FastConformer encoder, TDT transducer head)
-read from a GGUF file.
+voxasr is a speech-to-text inference engine in plain Rust on stable rustc,
+with a core (`voxasr-core`) kept within Rattle's subset (no unsafe code, no
+dependencies) so it can be proved later. It runs on a Vulkan GPU when one is
+present and on the CPU otherwise. The first model is NVIDIA's Parakeet TDT
+0.6B v3 (FastConformer encoder, TDT transducer head) read from a GGUF file,
+at F16 or Q8_0.
 
 This is a new design. It was written after studying transcribe.cpp as a
 black box and at the level of structure (file layout, API, scheduling,
@@ -77,119 +78,109 @@ in my own words.
 ## 2. Architecture
 
 ```
-            +------------------------------------------------------+
-  CLI ----> | Session (api.rs): load once, prepare(T), transcribe   |
-            +------------------------------------------------------+
-                 |                |                      |
-            frontend (mel)   model definition      decode (TDT greedy)
-            wav.rs mel.rs    parakeet.rs           tdt.rs, CPU always
-                                   |
-                         Ops trait (ops.rs): ~10 fused ops
-                          /                       \
-               CpuOps (cpu.rs)                VkOps (vk.rs)
-               Simd<f32,8>, scoped threads    records dispatches
-               = the reference                       |
-                                         voxvk: trusted Rust+ash cdylib,
-                                         C ABI, SPIR-V embedded
+                 Runtime (one per process): CPU kernel set, thread pool, devices
+                    | load(path, device) -> Arc<Model>
+                 Model (immutable, shared): weights, frontend tables, model definition
+                    | session() -> Session
+                 Session (&mut): activation arenas, decode state; prepare, transcribe
+                    |
+        frontend (mel)    model definition (parakeet, conformer)    decode (TDT greedy)
+                                 |
+               WeightSink (load) + Ops (run): ~10 fused ops, fallible flush/read
+                     /                                  \
+     CpuLoader -> CpuWeights + CpuOps              VkLoader -> VkWeights + VkOps
+     KernelSet: portable | avx2 | avx512           DeviceCtx (Arc) + Stream per session
+     Parallel: persistent pool (facade)            SPIR-V committed, ash `loaded`
 ```
 
-### Shared core vs model definitions
+| Crate | Holds |
+|---|---|
+| `voxasr-core` | GGUF over `TensorSource`, `extents`, mel, conformer, parakeet, tdt + `JointSource`, `Ops`/`WeightSink`, the CPU backend on a `KernelSet` with the portable reference set, `Parallel` + `Slots`, selftest. `#![forbid(unsafe_code)]`, no dependencies. |
+| `voxasr-x86` | AVX2+FMA+F16C and AVX-512(+VNNI) kernel sets: `#[target_feature]` intrinsics behind safe wrappers, handed out only after `is_x86_feature_detected!`. The binary is built for the x86-64 baseline. |
+| `voxasr-vk` | `Instance`, `DeviceCtx`, `Buffer`, `Stream` (ctx.rs, on ash with libvulkan dlopen'd), `VkOps`, the GPU TDT decoder, the shaders and their committed SPIR-V. |
+| `voxasr` | `Runtime`, `Model`, `Session`, `Error`; device selection; the mmap `TensorSource`; the persistent pool. |
 
-- `gguf.rs`: the GGUF reader. Parses keys and tensor infos and checks that
-  every tensor's byte range lies inside the file before anything reads it.
-- `ops.rs`: the op interface (`Ops` trait) and the handles: `Buf` (an
-  activation region), `Weight` (a resident weight). Ops are coarse and
-  fused: `matmul` (with bias, activation and scaled-residual epilogue),
-  `layer_norm`, `glu`, `dwconv1d_bn_silu`, `rel_attention`,
-  `conv2d_s2` (first subsampling conv), `dwconv2d_s2`, plus `upload` and
-  `download`.
-- `conformer.rs`: a FastConformer layer and the dw-striding subsampler
-  written once against `Ops`. Canary, Cohere and GigaAM encoders are
-  conformers with different knobs (norm type, xscaling, bias), so their
-  definitions would call the same block.
-- `parakeet.rs`: the Parakeet model definition: which tensors, which
-  hyperparameters, the order of blocks, and the TDT head.
-- A new architecture (Whisper, Moonshine) adds a model definition file and,
-  only if needed, a new op with a kernel per backend.
+### Weights and sessions
 
-### Backends
+Weights go through a `WeightSink` at load and end up immutable and shared
+(`Arc<CpuWeights>`, `Arc<VkWeights>`), so dictation, both meeting tracks and
+a diarizer can share one model. A session owns its activations: `Ops`
+allocates buffers in arenas (`arena_create`, `buffer`, `arena_free`), and a
+session frees its plan's arena when it re-plans for a longer clip.
 
-One trait, two implementations, chosen at run time.
+### Failure
 
-- **CPU** (`cpu.rs`): safe Rattle/Rust only, `Simd<f32, 8>` inner loops,
-  `std::thread::scope` per op, rows of the output split between threads
-  with `chunks_mut` (so it needs no unsafe code and the compiler proves it
-  memory safe). Weights are converted from F16 to F32 at load: it doubles
-  resident memory (2.4 GB) but makes the inner loop pure FMA. The CPU
-  kernels are also the reference that the GPU kernels are tested against.
-- **Vulkan** (`vk.rs` + `voxvk`): weights are uploaded once into one
-  device-local buffer and stay F16 there; kernels unpack F16 and
-  accumulate in F32. Activations live in one arena buffer whose layout is
-  planned per sequence length. A transcription records every encoder
-  dispatch into one command buffer and submits it once. Shaders reach
-  buffers through buffer device addresses passed in push constants, so
-  there are no descriptor sets to manage and the trusted host code stays
-  small.
+`flush` and `read` return `EngineError { DeviceLost, OutOfDeviceMemory,
+Timeout, Unsupported, Failed }`. Ops record work and keep the first failure
+(an allocation the device refused), which the next `flush` returns. Fence
+waits are finite: 20 times the time the batch should take at the slowest
+rate the stream has measured (a prior per device type before that), at least
+2 s. A timeout marks the device lost; drops then wait briefly for the work
+and leak what they can't free safely rather than panic. `Model::is_lost`
+tells the caller to drop the model and reload, on the CPU if need be.
+`VOXASR_FAULT=device_lost@N|fence_timeout@N` fakes either failure on the
+Nth compute submission.
+
+### CPU backend
+
+- Weights stay as stored: F16 and Q8_0 matrices are packed once into
+  panels of 16 output features (`[n/16][k][16]`); no F32 copy.
+- Products route by row count: up to 64 rows (16 on one thread), the fused
+  binary16 tile kernel widens weights in registers as it streams them
+  (16x16 on AVX-512, 6x16 on AVX2); above, panel sets are widened a slice
+  of k at a time and the f32 block kernel (8x32, 6x16) runs every row tile
+  against them, so activations stay in cache. Q8_0 quantizes activations per
+  row and 32-block (as ggml does) and uses integer dot products
+  (`vpdpbusd`, `vpmaddubsw`).
+- Every product kernel adds one ordered FMA chain per output, so a product
+  split in k, across threads or across kernel sets is the same sum.
+- Attention runs as block products per head and row tile, over the band of
+  keys the local window allows.
+- Work runs on a persistent pool: atomic claim counter, spin then park, and
+  a gate so a job waits only for the workers that joined it.
+
+### Vulkan backend
+
+Unchanged in kind from the Rattle version: weights uploaded once (the
+file's tensor data streamed into one buffer, matrices are views), F16 kept
+F16 and Q8_0 repacked as int8 plus f16 scales and dequantized in the GEMM
+and GEMV shaders; activations planned per length; one submit per
+transcription plus one per decoder window; buffers reached by device
+address. Q8_0 products quantize their activations in a pass of their own,
+as ggml's Vulkan backend does.
+
+### Fidelity to the reference
+
+Two behaviours of transcribe.cpp 0.5.2 were measured (black box) and are
+matched: the mel frontend drops the centered STFT's last frame, and past
+257 encoder frames attention is local, +-256 frames (NeMo's long-form
+setting for these models; `VOXASR_ATT_WINDOW=0` restores full context).
 
 ### Device selection
 
-`--device auto|cpu|vulkan|vulkan:N`, or `VOXASR_DEVICE`. `auto`
-enumerates Vulkan physical devices, drops CPU-type devices (llvmpipe,
-lavapipe), prefers a discrete GPU, then an integrated GPU, and otherwise
-uses the CPU backend. If `libvulkan.so.1` is missing, enumeration returns
-no devices and auto picks the CPU. The choice is reported on stderr and by
-`--list-devices`.
-
-### Memory
-
-- Weights: resident, uploaded once (GPU: F16, one buffer; CPU: F32).
-- Activations: a static plan. `prepare(n_mel_frames)` sizes every buffer
-  for that length; later runs up to that length reuse it. Nothing in the
-  encoder or decode hot path allocates.
-- Decoder: the TDT loop keeps the LSTM state, the predictor output and the
-  logits in preallocated vectors.
-
-### Precision
-
-F16 weights, F32 activations, F32 accumulation everywhere. Room for Q8_0:
-`Weight` carries a dtype and the matmul kernels dispatch on it, so a
-quantized weight type is one more kernel variant per backend.
+`--device auto|cpu|vulkan|vulkan:N`, or `VOXASR_DEVICE`. `auto` enumerates
+Vulkan physical devices, drops CPU-type devices (llvmpipe, lavapipe), prefers
+a discrete GPU, then an integrated GPU, and otherwise uses the CPU backend. If
+`libvulkan.so.1` is missing, enumeration returns no devices and auto picks
+the CPU. CPU kernels: `--kernels auto|portable|avx2|avx512` or
+`VOXASR_KERNELS`.
 
 ### The decode loop
 
-TDT greedy decoding is sequential and data dependent, and per step it is a
-few small GEMVs. It runs on the CPU for both backends: the GPU computes the
-encoder output and its joint projection for all frames in one pass, and the
-host downloads `T x 640` floats. Each decode step is then
-`logits = W_out relu(E[t] + P(g)) + b`; the LSTM and `P(g)` run only after
-a non-blank token. This avoids a GPU round trip per step.
+TDT greedy decoding is sequential and data dependent; `tdt::greedy` runs it
+over a `JointSource`. On the CPU the predictor and joint run per step on
+packed f32 weights. On a GPU each step that needs logits records one batch
+(the LSTM, the predictor projection, the joint for a window of 8 frames and
+an argmax) and reads back 16 numbers; blank steps inside the window cost
+nothing.
 
-## 3. What Rattle proves and what is trusted
+## 3. Proofs
 
-Built with the bootstrapped compiler (`rattle/build/rattle`, 2026-12-18).
-
-- **Proved functionally** (plain Rattle, `extents/src/lib.rt`, `#[total]`):
-  `fits(len, rows, cols)` ensures `result ≡ true → rows * cols ≤ len`;
-  `gemm_fits` gives both operand bounds of a matmul; `range_fits` ensures
-  `result ≡ true → start + len ≤ file_len`. The default tactic proves all
-  three; breaking `fits`'s body makes the build refuse it (checked). Every
-  Vulkan dispatch asserts these before recording, and the GGUF reader
-  accepts a tensor only through `range_fits`.
-- **Proved memory safe**: the whole engine crate (`//engine:voxasr`, Rust
-  dialect, no `unsafe`) builds as a proved library: a theorem and typing
-  check, with the voxvk imports as hypotheses. That covers the CPU kernels,
-  the threading (scoped threads, `RwLock`, `Barrier`), the GGUF/WAV
-  parsers, the decoder and the Vulkan backend's host side.
-- **Conditional verdict for the program**: `//cli:voxasr_cli` is built with
-  `axioms = ["voxasr::vkffi::*"]` at O3. Rattle prints the verdict "the
-  program's MIR keeps main's contract if these axioms hold" and lists the
-  15 `vx_*` imports in `voxasr_cli.verdict.axioms`.
-- **Trusted**: voxvk (Rust + ash, ~600 lines, `unsafe` throughout), the
-  SPIR-V shaders (their indexing must stay within the shapes the host
-  passes), the Vulkan loader and driver, the image's Rust std and libc,
-  Rattle's front end and the backend/link as its threat model says. The
-  import contracts are only signatures plus "safe at any arguments" and
-  "touches only the slices it is given".
+The Rattle build and its proofs (the `extents` contracts, the engine's
+memory-safety theorem, the CLI's conditional verdict over the voxvk imports)
+stay in `~/Work/rattle-src/voxasr`. Here the core is written to stay within
+Rattle's subset so it can be proved again; the x86 kernels and the Vulkan
+layer are the trusted parts.
 
 ## 4. Decisions log
 

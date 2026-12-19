@@ -16,6 +16,21 @@ extern "C" {
 const PROT_READ: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
 const MADV_WILLNEED: i32 = 3;
+const MADV_DONTNEED: i32 = 4;
+const MADV_HUGEPAGE: i32 = 14;
+
+/// Ask for transparent huge pages over the whole 2 MB pages inside
+/// `[addr, addr + bytes)` (a hint: the kernel may decline). Weights are
+/// streamed every pass, so fewer TLB misses help, and loading faults in
+/// 2 MB at a time.
+pub fn advise_hugepages(addr: usize, bytes: usize) {
+    const HUGE: usize = 2 << 20;
+    let start = (addr + HUGE - 1) / HUGE * HUGE;
+    let end = (addr + bytes) / HUGE * HUGE;
+    if end > start {
+        unsafe { madvise(start as *mut u8, end - start, MADV_HUGEPAGE) };
+    }
+}
 
 /// A read-only private mapping of a whole file.
 pub struct MmapSource {
@@ -50,7 +65,13 @@ impl MmapSource {
 
 impl Drop for MmapSource {
     fn drop(&mut self) {
-        unsafe { munmap(self.ptr as *mut u8, self.len) };
+        // Zap the page tables first: madvise holds the mm lock for reading,
+        // so other threads keep faulting pages in, and the munmap that
+        // follows (which holds it for writing) has nothing left to walk.
+        unsafe {
+            madvise(self.ptr as *mut u8, self.len, MADV_DONTNEED);
+            munmap(self.ptr as *mut u8, self.len);
+        }
     }
 }
 

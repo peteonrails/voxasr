@@ -72,15 +72,26 @@ fn packs(rows: usize, cols: usize) -> bool {
     rows >= 64 && cols >= 32
 }
 
+/// A memory hint for a fresh buffer, given its address and length in bytes
+/// (the facade asks for huge pages; it touches nothing).
+pub type Advise = fn(addr: usize, bytes: usize);
+
 /// Builds [`CpuWeights`].
 pub struct CpuLoader {
     mats: Vec<CpuMat>,
     par: Arc<dyn Parallel>,
+    advise: Option<Advise>,
 }
 
 impl CpuLoader {
     pub fn new(par: Arc<dyn Parallel>) -> CpuLoader {
-        CpuLoader { mats: Vec::new(), par }
+        CpuLoader { mats: Vec::new(), par, advise: None }
+    }
+
+    /// Call `advise` on every large buffer before its first write.
+    pub fn with_advise(mut self, advise: Advise) -> CpuLoader {
+        self.advise = Some(advise);
+        self
     }
 
     pub fn finish(self) -> Arc<CpuWeights> {
@@ -117,8 +128,11 @@ fn concat_range<'a>(parts: &[&'a [u8]], at: usize, len: usize, scratch: &'a mut 
 }
 
 /// Pack `np` panels in parallel: `f(p, out_panel)`.
-fn pack_parallel<T: Send + Default + Clone>(par: &dyn Parallel, np: usize, panel_len: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) -> Vec<T> {
+fn pack_parallel<T: Send + Default + Clone>(par: &dyn Parallel, advise: Option<Advise>, np: usize, panel_len: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) -> Vec<T> {
     let mut data = vec![T::default(); np * panel_len];
+    if let Some(a) = advise {
+        a(data.as_mut_ptr() as usize, data.len() * std::mem::size_of::<T>());
+    }
     let parts = par.threads().min(np).max(1);
     rows_mut(par, &mut data, panel_len, np, parts, &|first, chunk| {
         for (i, panel) in chunk.chunks_mut(panel_len).enumerate() {
@@ -144,7 +158,7 @@ impl WeightSink for CpuLoader {
             return Ok(self.push(CpuMat::Rows(v), rows, cols, DType::F32));
         }
         let np = kernels::panel_count(rows);
-        let data = pack_parallel(self.par.as_ref(), np, cols * PANEL, &|p, out: &mut [u16]| {
+        let data = pack_parallel(self.par.as_ref(), self.advise, np, cols * PANEL, &|p, out: &mut [u16]| {
             // The panel's rows, as one slice of bytes when they lie in one part.
             let r0 = (p * PANEL).min(rows);
             let r1 = ((p + 1) * PANEL).min(rows);
@@ -163,7 +177,7 @@ impl WeightSink for CpuLoader {
             return Ok(self.push(CpuMat::Rows(data.to_vec()), rows, cols, DType::F32));
         }
         let np = kernels::panel_count(rows);
-        let packed = pack_parallel(self.par.as_ref(), np, cols * PANEL, &|p, out: &mut [f32]| {
+        let packed = pack_parallel(self.par.as_ref(), self.advise, np, cols * PANEL, &|p, out: &mut [f32]| {
             kernels::pack_panel_f32(data, rows, cols, p, out);
         });
         Ok(self.push(CpuMat::F32 { n: rows, k: cols, np, data: packed }, rows, cols, DType::F32))
@@ -189,7 +203,7 @@ impl WeightSink for CpuLoader {
         }
         let np = kernels::panel_count(rows);
         let panel_len = cols / 32 * Q8_BLOCK_BYTES;
-        let data = pack_parallel(self.par.as_ref(), np, panel_len, &|p, out: &mut [u8]| {
+        let data = pack_parallel(self.par.as_ref(), self.advise, np, panel_len, &|p, out: &mut [u8]| {
             let r0 = (p * PANEL).min(rows);
             let r1 = ((p + 1) * PANEL).min(rows);
             let mut scratch = Vec::new();
@@ -361,8 +375,11 @@ impl CpuOps {
                 Block,
                 Q8,
             }
+            // A job that runs a whole product alone re-widens every panel per
+            // row tile on the fused path: one thread keeps it to one tile.
+            let fused_rows = if par.threads() > 1 { self.tuning.fused_rows } else { ks.tile_rows.min(self.tuning.fused_rows) };
             let path = match w {
-                Wsrc::F16(_) if m <= self.tuning.fused_rows => Path::Fused,
+                Wsrc::F16(_) if m <= fused_rows => Path::Fused,
                 Wsrc::Q8(_) => Path::Q8,
                 _ => Path::Block,
             };
@@ -634,14 +651,16 @@ impl Ops for CpuOps {
         assert!(x.id != out.id);
         let weights = self.weights.clone();
         let (g, b) = (weights.rows(gamma), weights.rows(beta));
+        let ks = self.ks;
         let par = self.par.clone();
         let parts = self.parts(rows, rows * cols);
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize][x.off..];
             rows_mut(par.as_ref(), &mut o[..rows * cols], cols, rows, parts, &|first, chunk| {
-                let r = chunk.len() / cols;
-                layer_norm_rows(&xs[first * cols..(first + r) * cols], r, cols, g, b, eps, chunk);
+                for (i, row) in chunk.chunks_mut(cols).enumerate() {
+                    (ks.layer_norm)(&xs[(first + i) * cols..(first + i + 1) * cols], g, b, eps, row);
+                }
             });
         }
         self.give(out, o);
@@ -747,6 +766,7 @@ impl Ops for CpuOps {
                 wt[q * c + ch] = ws[ch * 9 + q];
             }
         }
+        let ks = self.ks;
         let par = self.par.clone();
         let parts = self.parts(t_out, t_out * f_out * c * 9);
         let mut o = self.take(out);
@@ -773,9 +793,7 @@ impl Ops for CpuOps {
                                 }
                                 let xv = xs[(ti - 1) * f_in + fi - 1];
                                 let wb = &wtr[(kh * 3 + kx) * c..(kh * 3 + kx + 1) * c];
-                                for ch in 0..c {
-                                    dst[ch] += wb[ch] * xv;
-                                }
+                                (ks.axpy)(xv, wb, dst);
                             }
                         }
                         for v in dst.iter_mut() {
@@ -858,12 +876,8 @@ impl Ops for CpuOps {
 
 /// `y[i] += a[i] * b[i]`.
 #[inline(always)]
-fn mul_acc(_ks: &KernelSet, a: &[f32], b: &[f32], y: &mut [f32]) {
-    let n = y.len().min(a.len()).min(b.len());
-    let (a, b, y) = (&a[..n], &b[..n], &mut y[..n]);
-    for i in 0..n {
-        y[i] = crate::v8::fmadd(a[i], b[i], y[i]);
-    }
+fn mul_acc(ks: &KernelSet, a: &[f32], b: &[f32], y: &mut [f32]) {
+    (ks.mul_acc)(a, b, y)
 }
 
 pub fn layer_norm_rows(x: &[f32], rows: usize, cols: usize, gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {

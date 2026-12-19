@@ -30,6 +30,8 @@ pub(crate) static SET: KernelSet = KernelSet {
     glu,
     bn_silu,
     exp_sum,
+    mul_acc,
+    layer_norm,
 };
 
 /// The VNNI-less variant differs only in `tile_q8`.
@@ -341,4 +343,56 @@ unsafe fn exp_sum_k(x: *mut f32, n: usize, mx: f32) -> f32 {
         i += 16;
     }
     _mm512_reduce_add_ps(s)
+}
+
+fn mul_acc(a: &[f32], b: &[f32], y: &mut [f32]) {
+    let n = y.len().min(a.len()).min(b.len());
+    unsafe { mul_acc_k(a.as_ptr(), b.as_ptr(), y.as_mut_ptr(), n) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn mul_acc_k(a: *const f32, b: *const f32, y: *mut f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        let m = mask(n - i);
+        let r = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(m, a.add(i)), _mm512_maskz_loadu_ps(m, b.add(i)), _mm512_maskz_loadu_ps(m, y.add(i)));
+        _mm512_mask_storeu_ps(y.add(i), m, r);
+        i += 16;
+    }
+}
+
+fn layer_norm(x: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {
+    let n = out.len();
+    assert!(x.len() >= n && gamma.len() >= n && beta.len() >= n, "layer_norm: shapes");
+    unsafe { layer_norm_k(x.as_ptr(), gamma.as_ptr(), beta.as_ptr(), eps, out.as_mut_ptr(), n) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn layer_norm_k(x: *const f32, g: *const f32, b: *const f32, eps: f32, out: *mut f32, n: usize) {
+    let mut s = _mm512_setzero_ps();
+    let mut i = 0;
+    while i < n {
+        s = _mm512_add_ps(s, _mm512_maskz_loadu_ps(mask(n - i), x.add(i)));
+        i += 16;
+    }
+    let mean = _mm512_reduce_add_ps(s) / n as f32;
+    let mv = _mm512_set1_ps(mean);
+    let mut v = _mm512_setzero_ps();
+    i = 0;
+    while i < n {
+        let m = mask(n - i);
+        let d = _mm512_maskz_mov_ps(m, _mm512_sub_ps(_mm512_maskz_loadu_ps(m, x.add(i)), mv));
+        v = _mm512_add_ps(v, _mm512_mul_ps(d, d));
+        i += 16;
+    }
+    let var = _mm512_reduce_add_ps(v) / n as f32;
+    let inv = _mm512_set1_ps(1.0 / (var + eps).sqrt());
+    i = 0;
+    while i < n {
+        let m = mask(n - i);
+        let d = _mm512_mul_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(m, x.add(i)), mv), inv);
+        let r = _mm512_add_ps(_mm512_mul_ps(d, _mm512_maskz_loadu_ps(m, g.add(i))), _mm512_maskz_loadu_ps(m, b.add(i)));
+        _mm512_mask_storeu_ps(out.add(i), m, r);
+        i += 16;
+    }
 }

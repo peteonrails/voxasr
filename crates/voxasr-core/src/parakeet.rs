@@ -110,6 +110,11 @@ fn key_usize(g: &Gguf, k: &str) -> Result<usize, String> {
 /// Load the model's weights into `ops`. `host_head` also loads the TDT
 /// head's weights as F32 on the host, for decoding on the CPU.
 pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_head: bool) -> Result<Parakeet, String> {
+    load_on(g, src, ops, host_head, &crate::par::Serial)
+}
+
+/// As `load`, packing the host head's matrices on `par`.
+pub fn load_on(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_head: bool, par: &dyn crate::par::Parallel) -> Result<Parakeet, String> {
     if g.get_str("general.architecture")? != "parakeet" {
         return Err(String::from("not a parakeet model"));
     }
@@ -270,7 +275,7 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_hea
         let wx = host(g, src, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?;
         let wh = host(g, src, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?;
         let bias = host(g, src, &format!("pred.lstm.{}.bias", l), &[4 * h64])?;
-        lstm.push(Lstm::new(&wx, &wh, bias, hidden, hidden));
+        lstm.push(Lstm::new(&wx, &wh, bias, hidden, hidden, par));
         l += 1;
     }
     let n_out = (vocab_n + n_extra) as u64;
@@ -283,9 +288,9 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_hea
         max_symbols,
         embed: if host_head { host(g, src, "pred.embed.weight", &[h64, vocab_n as u64])? } else { Vec::new() },
         lstm,
-        pred_w: if host_head { PackedF32::new(&host(g, src, "joint.pred.weight", &[h64, jh as u64])?, jh, hidden) } else { PackedF32::empty() },
+        pred_w: if host_head { PackedF32::new_on(&host(g, src, "joint.pred.weight", &[h64, jh as u64])?, jh, hidden, par) } else { PackedF32::empty() },
         pred_b: if host_head { host(g, src, "joint.pred.bias", &[jh as u64])? } else { Vec::new() },
-        out_w: if host_head { PackedF32::new(&host(g, src, "joint.out.weight", &[jh as u64, n_out])?, n_out as usize, jh) } else { PackedF32::empty() },
+        out_w: if host_head { PackedF32::new_on(&host(g, src, "joint.out.weight", &[jh as u64, n_out])?, n_out as usize, jh, par) } else { PackedF32::empty() },
         out_b: host(g, src, "joint.out.bias", &[n_out])?,
     };
     let joint_enc_w = mat(g, src, ops, "joint.enc.weight", &[d64, jh as u64], jh, d)?;

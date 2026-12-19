@@ -28,6 +28,8 @@ pub(crate) static SET: KernelSet = KernelSet {
     glu,
     bn_silu,
     exp_sum,
+    mul_acc,
+    layer_norm,
 };
 
 pub(crate) fn tile_q8_pub(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
@@ -370,4 +372,66 @@ unsafe fn exp_sum_k(x: *mut f32, n: usize, mx: f32) -> f32 {
     let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
     let h = _mm_add_ss(h, _mm_shuffle_ps::<1>(h, h));
     _mm_cvtss_f32(h)
+}
+
+fn mul_acc(a: &[f32], b: &[f32], y: &mut [f32]) {
+    let n = y.len().min(a.len()).min(b.len());
+    let n8 = n / 8 * 8;
+    unsafe { mul_acc_k(a.as_ptr(), b.as_ptr(), y.as_mut_ptr(), n8) };
+    for i in n8..n {
+        y[i] = a[i].mul_add(b[i], y[i]);
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mul_acc_k(a: *const f32, b: *const f32, y: *mut f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        _mm256_storeu_ps(y.add(i), _mm256_fmadd_ps(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i)), _mm256_loadu_ps(y.add(i))));
+        i += 8;
+    }
+}
+
+#[inline(always)]
+unsafe fn hsum8(v: __m256) -> f32 {
+    let h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    let h = _mm_add_ss(h, _mm_shuffle_ps::<1>(h, h));
+    _mm_cvtss_f32(h)
+}
+
+fn layer_norm(x: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {
+    let n = out.len();
+    assert!(x.len() >= n && gamma.len() >= n && beta.len() >= n, "layer_norm: shapes");
+    if n % 8 != 0 {
+        return (voxasr_core::kernels::PORTABLE.layer_norm)(x, gamma, beta, eps, out);
+    }
+    unsafe { layer_norm_k(x.as_ptr(), gamma.as_ptr(), beta.as_ptr(), eps, out.as_mut_ptr(), n) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn layer_norm_k(x: *const f32, g: *const f32, b: *const f32, eps: f32, out: *mut f32, n: usize) {
+    let mut s = _mm256_setzero_ps();
+    let mut i = 0;
+    while i < n {
+        s = _mm256_add_ps(s, _mm256_loadu_ps(x.add(i)));
+        i += 8;
+    }
+    let mean = hsum8(s) / n as f32;
+    let mv = _mm256_set1_ps(mean);
+    let mut v = _mm256_setzero_ps();
+    i = 0;
+    while i < n {
+        let d = _mm256_sub_ps(_mm256_loadu_ps(x.add(i)), mv);
+        v = _mm256_add_ps(v, _mm256_mul_ps(d, d));
+        i += 8;
+    }
+    let var = hsum8(v) / n as f32;
+    let inv = _mm256_set1_ps(1.0 / (var + eps).sqrt());
+    i = 0;
+    while i < n {
+        let d = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x.add(i)), mv), inv);
+        _mm256_storeu_ps(out.add(i), _mm256_add_ps(_mm256_mul_ps(d, _mm256_loadu_ps(g.add(i))), _mm256_loadu_ps(b.add(i))));
+        i += 8;
+    }
 }

@@ -68,6 +68,10 @@ pub struct KernelSet {
     pub bn_silu: fn(y: &mut [f32], scale: &[f32], shift: &[f32]),
     /// `x = exp(x - m)`; returns the sum.
     pub exp_sum: fn(x: &mut [f32], m: f32) -> f32,
+    /// `y += a * b`, lane by lane.
+    pub mul_acc: fn(a: &[f32], b: &[f32], y: &mut [f32]),
+    /// One row: `out = (x - mean) / sqrt(var + eps) * gamma + beta`.
+    pub layer_norm: fn(x: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]),
 }
 
 /// The portable reference set.
@@ -88,6 +92,8 @@ pub static PORTABLE: KernelSet = KernelSet {
     glu: glu_ref,
     bn_silu: bn_silu_ref,
     exp_sum: exp_sum_ref,
+    mul_acc: mul_acc_ref,
+    layer_norm: layer_norm_ref,
 };
 
 /// e^x for f32, accurate to a few ulp over the range that matters here.
@@ -366,6 +372,33 @@ fn bn_silu_ref(y: &mut [f32], scale: &[f32], shift: &[f32]) {
     }
 }
 
+fn mul_acc_ref(a: &[f32], b: &[f32], y: &mut [f32]) {
+    let n = y.len().min(a.len()).min(b.len());
+    for i in 0..n {
+        y[i] = v8::fmadd(a[i], b[i], y[i]);
+    }
+}
+
+fn layer_norm_ref(x: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {
+    let cols = out.len();
+    assert!(x.len() >= cols && gamma.len() >= cols && beta.len() >= cols, "layer_norm: shapes");
+    let mut mean = 0.0f32;
+    for &v in &x[..cols] {
+        mean += v;
+    }
+    mean /= cols as f32;
+    let mut var = 0.0f32;
+    for &v in &x[..cols] {
+        let d = v - mean;
+        var += d * d;
+    }
+    var /= cols as f32;
+    let inv = 1.0 / (var + eps).sqrt();
+    for c in 0..cols {
+        out[c] = (x[c] - mean) * inv * gamma[c] + beta[c];
+    }
+}
+
 fn exp_sum_ref(x: &mut [f32], m: f32) -> f32 {
     let mut total = 0.0f32;
     for v in x.iter_mut() {
@@ -386,34 +419,31 @@ pub fn panel_count(n: usize) -> usize {
 
 /// Panel `p` of a row-major `[n][k]` f32 matrix, into `out` (`[k][16]`).
 pub fn pack_panel_f32(w: &[f32], n: usize, k: usize, p: usize, out: &mut [f32]) {
-    for l in 0..PANEL {
-        let r = p * PANEL + l;
-        if r < n {
-            let row = &w[r * k..(r + 1) * k];
-            for c in 0..k {
-                out[c * PANEL + l] = row[c];
-            }
-        } else {
-            for c in 0..k {
-                out[c * PANEL + l] = 0.0;
-            }
+    let r0 = p * PANEL;
+    let live = n.saturating_sub(r0).min(PANEL);
+    let mut rows: [&[f32]; PANEL] = [&[]; PANEL];
+    for (l, row) in rows.iter_mut().enumerate().take(live) {
+        *row = &w[(r0 + l) * k..(r0 + l + 1) * k];
+    }
+    for (c, cell) in out[..k * PANEL].chunks_exact_mut(PANEL).enumerate() {
+        for l in 0..PANEL {
+            cell[l] = if l < live { rows[l][c] } else { 0.0 };
         }
     }
 }
 
-/// Panel `p` of a row-major `[n][k]` binary16 matrix given as bytes, into `out` (`[k][16]`).
+/// Panel `p` of a row-major `[n][k]` binary16 matrix given as bytes, into
+/// `out` (`[k][16]`). Writes run contiguously; reads walk the 16 rows.
 pub fn pack_panel_f16(bytes: &[u8], n: usize, k: usize, p: usize, out: &mut [u16]) {
-    for l in 0..PANEL {
-        let r = p * PANEL + l;
-        if r < n {
-            let row = &bytes[2 * r * k..2 * (r + 1) * k];
-            for c in 0..k {
-                out[c * PANEL + l] = (row[2 * c] as u16) | ((row[2 * c + 1] as u16) << 8);
-            }
-        } else {
-            for c in 0..k {
-                out[c * PANEL + l] = 0;
-            }
+    let r0 = p * PANEL;
+    let live = n.saturating_sub(r0).min(PANEL);
+    let mut rows: [&[u8]; PANEL] = [&[]; PANEL];
+    for (l, row) in rows.iter_mut().enumerate().take(live) {
+        *row = &bytes[2 * (r0 + l) * k..2 * (r0 + l + 1) * k];
+    }
+    for (c, cell) in out[..k * PANEL].chunks_exact_mut(PANEL).enumerate() {
+        for l in 0..PANEL {
+            cell[l] = if l < live { (rows[l][2 * c] as u16) | ((rows[l][2 * c + 1] as u16) << 8) } else { 0 };
         }
     }
 }

@@ -24,11 +24,18 @@ pub struct PackedF32 {
 
 impl PackedF32 {
     pub fn new(w: &[f32], n: usize, k: usize) -> PackedF32 {
+        PackedF32::new_on(w, n, k, &crate::par::Serial)
+    }
+
+    /// As `new`, packing the panels on `par`.
+    pub fn new_on(w: &[f32], n: usize, k: usize, par: &dyn Parallel) -> PackedF32 {
         let np = kernels::panel_count(n);
         let mut data = vec![0.0f32; np * k * PANEL];
-        for p in 0..np {
-            kernels::pack_panel_f32(w, n, k, p, &mut data[p * k * PANEL..(p + 1) * k * PANEL]);
-        }
+        crate::par::rows_mut(par, &mut data, k * PANEL, np, par.threads(), &|first, chunk| {
+            for (i, panel) in chunk.chunks_mut(k * PANEL).enumerate() {
+                kernels::pack_panel_f32(w, n, k, first + i, panel);
+            }
+        });
         PackedF32 { n, k, np, data }
     }
 
@@ -50,7 +57,7 @@ pub struct Lstm {
 }
 
 impl Lstm {
-    pub fn new(wx: &[f32], wh: &[f32], bias: Vec<f32>, input: usize, hidden: usize) -> Lstm {
+    pub fn new(wx: &[f32], wh: &[f32], bias: Vec<f32>, input: usize, hidden: usize, par: &dyn Parallel) -> Lstm {
         let k = input + hidden;
         let mut w = vec![0.0f32; 4 * hidden * k];
         let mut r = 0;
@@ -67,7 +74,7 @@ impl Lstm {
             }
             r += 1;
         }
-        Lstm { w: PackedF32::new(&w, 4 * hidden, k), bias }
+        Lstm { w: PackedF32::new_on(&w, 4 * hidden, k, par), bias }
     }
 }
 

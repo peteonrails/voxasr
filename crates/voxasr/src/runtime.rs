@@ -240,12 +240,15 @@ impl Runtime {
                 if trace {
                     eprintln!("load: map and parse {:.1} ms", ms(tl));
                 }
-                let mut loader = CpuLoader::new(self.par.clone());
-                let def = parakeet::load(&g, &src, &mut loader, true).map_err(Error::Model)?;
+                let mut loader = CpuLoader::new(self.par.clone()).with_advise(crate::source::advise_hugepages);
+                let def = parakeet::load_on(&g, &src, &mut loader, true, self.par.as_ref()).map_err(Error::Model)?;
                 if trace {
                     eprintln!("load: weights packed {:.1} ms", ms(tl));
                 }
-                (Backend::Cpu(loader.finish()), def, format!("cpu ({})", self.ks.name), info(&g, src.len()))
+                // Unmapping 1.2 GB of populated pages takes tens of ms: do it
+                // off the caller's path.
+                let _ = std::thread::Builder::new().name(String::from("voxasr-unmap")).spawn(move || drop(src));
+                (Backend::Cpu(loader.finish()), def, format!("cpu ({})", self.ks.name), info(&g, g.file_len as u64))
             }
             Selected::Vulkan(desc) => {
                 // Only the header is read on the host; the tensor data goes
@@ -289,6 +292,9 @@ impl Runtime {
         .map_err(Error::Model)?;
         // The CPU path always keeps the host head: it decodes there.
         let host_decoder = host_decoder || matches!(backend, Backend::Cpu(_));
+        if trace {
+            eprintln!("load: frontend {:.1} ms", ms(tl));
+        }
         Ok(Arc::new(Model { device, info, def, frontend, backend, ks: self.ks, par: self.par.clone(), host_decoder }))
     }
 }

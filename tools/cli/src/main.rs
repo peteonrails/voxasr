@@ -364,7 +364,11 @@ fn main() {
     }
     let t0 = Instant::now();
     let mut model = rt.load(&files[0], &choice).unwrap_or_else(|e| die(e));
+    let t_loaded = ms(t0);
     let mut session = model.session().unwrap_or_else(|e| die(e));
+    if std::env::var("VOXASR_LOAD_TRACE").is_ok() {
+        eprintln!("load: returned {:.1} ms, session {:.1} ms", t_loaded, ms(t0));
+    }
     eprintln!("voxasr: device {}, {} CPU threads, model loaded in {:.0} ms", model.device, rt.threads(), ms(t0));
     for f in &files[1..] {
         let pcm = read_wav(f);

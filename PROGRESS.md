@@ -57,8 +57,50 @@ Per-pass GPU time (hello16k, T=61 encoder frames): ~33 ms, of which GEMM
 - **Split-K on the GPU** when a GEMM has fewer than ~320 workgroups: at T=61
   a 1024x1024 projection has only 16 64x64 tiles. 146 us -> 45 us.
 
+### More performance work (twin)
+
+- LSTM: input and recurrent weights interleaved per gate row at load, one
+  GEMV over [x; h] per layer (half the thread regions per predictor step).
+- Fast `exp` (range reduction + degree-6 polynomial, < 4e-7 relative error,
+  unit-tested) for SiLU, sigmoid, tanh and softmax on the CPU. Rattle's
+  `f32::exp` goes through f64 with a correctness proof and would cost
+  ~16 million slow calls per encoder pass.
+- Relative positions computed once per planned capacity; a clip copies the
+  middle rows.
+- Attention: scores by groups of 8 lanes with `subgroupClusteredAdd`, and the
+  score array in shared memory shrunk to 1024 entries for T <= 1024 (a
+  second pipeline handles up to 6144). Shared-memory size was limiting
+  occupancy: 160 us -> 50 us per layer at T=61.
+- GEMM v3: BK=32, 16-byte vector loads of A and of F16 B (8 halves), next
+  K slice prefetched into registers. Same speed as v2 at T=61; the GEMM is
+  latency-bound at this size (~2.5-4 TFLOPS).
+
+Vulkan, RX 7800 XT, best of 5 (reference in parentheses):
+speech_hello 21-25 ms (42.8), speech_long 37-39 ms (51.2), hello16k
+45-48 ms (47.9).
+
+### NVIDIA (GTX 1660 Ti on the build server, Docker `rc-120-vulkan` image,
+NVIDIA ICD json written by hand since the container toolkit didn't mount one)
+
+- Detected as `vulkan:0 NVIDIA GeForce GTX 1660 Ti [discrete, 6390 MiB]`,
+  chosen by auto.
+- `--selftest`: all 15 op checks pass (max rel err 1.4e-7 .. 2.1e-6).
+- Transcripts identical to the reference on all three fixtures.
+- Times (i9-9900KF host, shared): speech_hello 64 ms, speech_long 109 ms,
+  hello16k 131 ms (GPU encode ~45-54 ms; the CPU decode loop on that host
+  is slower, 50-70 ms). CPU backend there: 144 / 275 / 297 ms.
+- The reference tool couldn't run there (built on this Zen 5 host, SIGILL
+  on the i9), so no transcribe.cpp timing on NVIDIA.
+
+### Proved part
+
+`extents/` is a plain-Rattle crate (`src/lib.rt`, `#[total]`, contracts):
+`fits(len, rows, cols)` ensures `result ≡ true → rows * cols ≤ len`, and
+`gemm_fits` for both operands of a matmul. Every Vulkan dispatch asserts
+these before recording, since shaders index buffers by the shapes they
+are given and nothing on the GPU checks a bound.
+
 ### Next
 
-- Attention kernel with subgroup reductions (5.4 ms/pass now).
-- Decoder: fewer thread regions per step.
-- Rattle build: compile with Bazel once `rattle/build/rattle` exists.
+- Rattle build: compile with Bazel once `rattle/build/rattle` exists
+  (trying the bootstrap's stage-2 compiler meanwhile).

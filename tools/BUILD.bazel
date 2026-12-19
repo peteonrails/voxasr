@@ -9,3 +9,13 @@ genrule(
     executable = True,
     visibility = ["//visibility:public"],
 )
+
+# The stage-2 compiler (full, unoptimized), copied to tools/rattle-stage2.
+genrule(
+    name = "stage2",
+    srcs = ["rattle-stage2"],
+    outs = ["rattle2"],
+    cmd = "cp $< $@",
+    executable = True,
+    visibility = ["//visibility:public"],
+)

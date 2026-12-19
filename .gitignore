@@ -5,3 +5,4 @@ bazel-*
 *.log
 voxvk/lib/
 tools/rattle-stage1
+tools/rattle-stage2

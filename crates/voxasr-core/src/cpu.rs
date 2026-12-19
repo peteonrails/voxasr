@@ -253,7 +253,9 @@ impl WeightSink for CpuLoader {
             return Err(EngineError::Failed(String::from("weight_q8_0: size mismatch")));
         }
         let row_bytes = cols / 32 * 34;
-        if !packs(rows, cols) {
+        // Q8_0 products quantize their activations (as ggml does for every
+        // Q8_0 product), so even small Q8_0 matrices stay 8-bit and packed.
+        if std::env::var("VOXASR_Q8_SMALL_F32").is_ok() && !packs(rows, cols) {
             let mut scratch = Vec::new();
             let bytes = concat_range(parts, 0, total, &mut scratch).to_vec();
             let mut v = Vec::with_capacity(rows * cols);

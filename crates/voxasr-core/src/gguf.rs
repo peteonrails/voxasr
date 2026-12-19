@@ -603,3 +603,33 @@ mod tests {
         assert!(e.contains("outside"), "{}", e);
     }
 }
+
+/// A 64-bit identity for a model file, for tying saved state to the model
+/// that made it: FNV-1a over the header (metadata and tensor table, so the
+/// architecture, shapes and types) and 64 samples of 4 KiB spread over the
+/// tensor data (so files that differ only in their values differ too).
+/// Reads 256 KiB at most.
+pub fn model_id(g: &Gguf, src: &dyn TensorSource) -> Result<u64, String> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: &[u8]| {
+        for &x in b {
+            h ^= x as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let mut head = vec![0u8; g.data_start];
+    src.read_at(0, &mut head)?;
+    eat(&head);
+    let data = (g.file_len - g.data_start) as u64;
+    let mut buf = vec![0u8; 4096];
+    let samples = 64u64;
+    let mut i = 0;
+    while i < samples && data > 0 {
+        let len = (buf.len() as u64).min(data) as usize;
+        let off = g.data_start as u64 + (data - len as u64) * i / (samples - 1);
+        src.read_at(off, &mut buf[..len])?;
+        eat(&buf[..len]);
+        i += 1;
+    }
+    Ok(h)
+}

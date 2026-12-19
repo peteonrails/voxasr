@@ -500,7 +500,15 @@ RTTM directly at no collar.
   euqef, fuzfh; within 0.11 at no collar on luobn, tnjoh, tvtoe.
 - The <= 4-speaker files outside 0.1: aepyx +0.43, zoomhard +0.20,
   tiido +0.17. The gap is threshold noise (see the numerics section): our
-  own backends spread as much on the same files (table below).
+  own backends spread as much on the same files, and the reference falls
+  inside that spread every time (DER vs truth, mode B, whole file):
+
+  | file | transcribe-cpp | AVX-512 | AVX2 | portable | Vulkan | our spread |
+  |---|---|---|---|---|---|---|
+  | aepyx | 3.69 | 4.12 | 4.12 | 4.12 | 3.63 | 0.49 |
+  | tiido | 5.30 | 5.47 | 5.23 | 5.25 | 5.36 | 0.24 |
+  | zoomhard | 10.70 | 10.90 | 11.79 | 10.64 | 10.58 | 1.21 |
+  | ES2004c | 18.28 | 18.38 | 18.25 | - | 18.32 | 0.13 |
 - More than 4 speakers is past the model's capacity; which voices fold
   into which slot is chaotic, so a small numeric difference can move whole
   speakers (cadba -9.3, xtzoq +8.6). Both directions occur and the mean is

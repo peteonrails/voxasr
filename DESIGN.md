@@ -211,7 +211,8 @@ Turn { t0_ms, t1_ms, slot, p, open }   slot 0.. in order of first speech
   (e.g. a line's dominant slot).
 - **What mode A leaves pending.** A feed commits through the last whole
   80 ms frame that has its 80 ms of right context and 16 ms of STFT window
-  after it, so `committed_ms` trails the audio fed by 96-176 ms, plus any
+  after it, so `committed_ms` trails the audio fed by about 90-170 ms (160 ms
+  for 30 s feeds), plus any
   remainder shorter than `min_chunk_ms` (use 0 to commit every whole frame
   that can be). The rest is committed by the next feed or by `flush`.
 - **Slots.** The cache keeps each speaker's voice between chunks, so slot k

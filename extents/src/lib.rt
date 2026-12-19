@@ -28,3 +28,15 @@ pub fn gemm_fits(x_len: usize, out_len: usize, m: usize, k: usize, n: usize) -> 
     }
     fits(out_len, m, n)
 }
+
+/// Whether the byte range `[start, start + len)` lies inside a file of
+/// `file_len` bytes. The GGUF reader accepts a tensor only if this holds.
+#[total]
+pub fn range_fits(file_len: u64, start: u64, len: u64) -> bool
+    ensures { result ≡ true → start + len ≤ file_len }
+{
+    if start > file_len {
+        return false;
+    }
+    len <= file_len - start
+}

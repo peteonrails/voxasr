@@ -13,3 +13,10 @@ pub fn gemm_fits(x_len: usize, out_len: usize, m: usize, k: usize, n: usize) -> 
     }
     fits(out_len, m, n)
 }
+
+pub fn range_fits(file_len: u64, start: u64, len: u64) -> bool {
+    if start > file_len {
+        return false;
+    }
+    len <= file_len - start
+}

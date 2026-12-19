@@ -9,7 +9,7 @@ pub mod vkffi;
 
 /// The proved shape checks (crate `extents`).
 pub mod extents {
-    pub use ::extents::{fits, gemm_fits};
+    pub use ::extents::{fits, gemm_fits, range_fits};
 }
 
 pub mod api;

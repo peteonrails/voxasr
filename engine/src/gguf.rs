@@ -232,7 +232,7 @@ pub fn parse(data: Vec<u8>) -> Result<Gguf, String> {
                 Some(s) => s,
                 None => return Err(format!("gguf: tensor {} offset overflows", name)),
             };
-            if start > file_len || nbytes > file_len - start {
+            if !crate::extents::range_fits(file_len, start, nbytes) {
                 return Err(format!("gguf: tensor {} lies outside the file", name));
             }
             infos.push(TensorInfo { name, dims, dtype, start: start as usize, nbytes: nbytes as usize });

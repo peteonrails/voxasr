@@ -166,14 +166,30 @@ a non-blank token. This avoids a GPU round trip per step.
 
 ## 3. What Rattle proves and what is trusted
 
-- Trusted: the Vulkan layer (`voxvk`, Rust + ash), the SPIR-V shaders, the
-  Vulkan driver, and the `extern "C"` contracts that the engine takes as
-  axioms. The C ABI is deliberately narrow: device enumeration, buffers,
-  upload/download, dispatch by kernel id with push constants, submit.
-- Proved memory safe by the compiler: all engine code in the Rust dialect
-  (it uses no `unsafe`), including the CPU kernels.
-- Proved functionally (plain Rattle with contracts): see PROGRESS.md for
-  which modules made it.
+Built with the bootstrapped compiler (`rattle/build/rattle`, 2026-12-18).
+
+- **Proved functionally** (plain Rattle, `extents/src/lib.rt`, `#[total]`):
+  `fits(len, rows, cols)` ensures `result ≡ true → rows * cols ≤ len`;
+  `gemm_fits` gives both operand bounds of a matmul; `range_fits` ensures
+  `result ≡ true → start + len ≤ file_len`. The default tactic proves all
+  three; breaking `fits`'s body makes the build refuse it (checked). Every
+  Vulkan dispatch asserts these before recording, and the GGUF reader
+  accepts a tensor only through `range_fits`.
+- **Proved memory safe**: the whole engine crate (`//engine:voxasr`, Rust
+  dialect, no `unsafe`) builds as a proved library: a theorem and typing
+  check, with the voxvk imports as hypotheses. That covers the CPU kernels,
+  the threading (scoped threads, `RwLock`, `Barrier`), the GGUF/WAV
+  parsers, the decoder and the Vulkan backend's host side.
+- **Conditional verdict for the program**: `//cli:voxasr_cli` is built with
+  `axioms = ["voxasr::vkffi::*"]` at O3. Rattle prints the verdict "the
+  program's MIR keeps main's contract if these axioms hold" and lists the
+  15 `vx_*` imports in `voxasr_cli.verdict.axioms`.
+- **Trusted**: voxvk (Rust + ash, ~600 lines, `unsafe` throughout), the
+  SPIR-V shaders (their indexing must stay within the shapes the host
+  passes), the Vulkan loader and driver, the image's Rust std and libc,
+  Rattle's front end and the backend/link as its threat model says. The
+  import contracts are only signatures plus "safe at any arguments" and
+  "touches only the slices it is given".
 
 ## 4. Decisions log
 

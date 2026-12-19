@@ -100,7 +100,57 @@ NVIDIA ICD json written by hand since the container toolkit didn't mount one)
 these before recording, since shaders index buffers by the shapes they
 are given and nothing on the GPU checks a bound.
 
+### Rattle build (23:00)
+
+- The bootstrap's stage-1 compiler lacks the `bodies` step, so Bazel can't
+  use it. The stage-2 compiler (full, unoptimized) worked through a
+  `--@rattle//bazel:rattle=//tools:stage2` genrule; the final compiler
+  (finished 23:01) is now the default.
+- **Rattle accepted every engine file on the first try** (the code was
+  written to avoid known gaps: no `str::replace`, no hot `f32::exp`,
+  no `unsafe`). Errors hit, all outside the Rust code:
+  - `error: the crate name 'voxasr-cli' isn't an identifier` -> target
+    renamed `voxasr_cli`.
+  - link error `undefined reference to vx_kernel_times`: a stale
+    libvoxvk.so (run ./build-voxvk.sh after changing voxvk).
+  - stage-1 compiler: `error: the bootstrap compiler doesn't have this step`.
+- Proofs: `extents` proved by `auto` with no hand-written proof; breaking a
+  body gives `fits has goals that its tactic doesn't prove ... result =
+  leb args.rows args.len`. The engine crate proves memory-safe with
+  `proved` on. The CLI gets a conditional verdict over the 15 voxvk imports.
+- The Rattle O3 code uses AVX2 (`vfmadd231ps ymm`, 101 sites), no AVX-512:
+  the backend targets x86-64-v3.
+- Verdict binary without `o3` was 2.5-5x slower on the CPU path; with
+  `o3 = True` it matches the unproved O3 build.
+
+Rattle binary (`bazel-bin/cli/voxasr_cli`, verdict, O3), all transcripts
+identical to the reference on CPU and Vulkan; selftest passes; `--compare`
+CPU vs GPU max rel err 1.2e-6 / 4.3e-4 / 1.7e-6.
+
+Timings at the same moment as the reference (load average ~24-30 from
+other agents' Rattle builds; 8 threads; best of 3):
+
+| | speech_hello | speech_long | hello16k |
+|---|---|---|---|
+| transcribe.cpp CPU | 51-56 ms | 103-113 ms | 107-110 ms |
+| voxasr (Rattle) CPU | 123-141 ms | 219-242 ms | 220-235 ms |
+| transcribe.cpp Vulkan | 22-31 ms | 47 ms | 52-53 ms |
+| voxasr (Rattle) Vulkan | 34-35 ms | 54-60 ms | 51-57 ms |
+
+On a quieter machine an hour earlier, the twin measured Vulkan 21/37/45 ms
+and CPU 77/153/150 ms against the reference's 43/51/48 and 52/94-144/
+106-120 ms. The CPU gap under load comes from a thread spawn per op
+(58 us each, more when the machine is busy) and 8-wide FMAs where ggml uses
+AVX-512.
+
 ### Next
 
-- Rattle build: compile with Bazel once `rattle/build/rattle` exists
-  (trying the bootstrap's stage-2 compiler meanwhile).
+- A persistent CPU worker pool that stays in safe code (barrier-phased
+  workers owning output row ranges), to drop the per-op spawns.
+- GPU GEMM for small M (T < 100): latency-bound at ~3 TFLOPS.
+- Decode loop on the GPU, or fused joint + argmax, for slower host CPUs
+  (the i9 server spent 50-70 ms there).
+- Long audio: chunking beyond 6144 encoder frames (~8 min).
+- Q8_0 weights: one more GEMM variant per backend.
+- More plain-Rattle contracts: the WAV parser's sample range, the
+  `Cursor::take` bound in the GGUF reader.

@@ -24,6 +24,7 @@ pub mod kernels;
 pub mod mel;
 pub mod ops;
 pub mod parakeet;
+pub mod selftest;
 pub mod tdt;
 pub mod vk;
 pub mod wav;

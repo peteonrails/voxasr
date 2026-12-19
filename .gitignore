@@ -3,3 +3,4 @@ reftool/target/
 reftool/build.log
 bazel-*
 *.log
+voxvk/lib/

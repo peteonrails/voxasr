@@ -2,6 +2,8 @@
 //!
 //!   voxasr [options] <model.gguf> <audio.wav>...   print each transcript
 //!   voxasr --list-devices                          show compute devices
+//!   voxasr --selftest [--device vulkan:N]          check every GPU op against the CPU op
+//!   voxasr --compare <model.gguf> <audio.wav>...   run CPU and GPU, compare encoder outputs
 //!
 //! Options:
 //!   --device auto|cpu|vulkan|vulkan:N   compute device (env VOXASR_DEVICE, default auto)
@@ -44,6 +46,75 @@ fn list_devices() {
     }
 }
 
+fn selftest(choice: &device::Choice) {
+    let index = match device::select(choice) {
+        Ok(device::Selected::Vulkan(i, name)) => {
+            println!("selftest: cpu (reference) vs vulkan:{} ({})", i, name);
+            i
+        }
+        _ => {
+            eprintln!("voxasr: --selftest needs a Vulkan device");
+            std::process::exit(1);
+        }
+    };
+    let mut cpu = voxasr::cpu::CpuOps::new(8);
+    let mut gpu = match voxasr::vk::VkOps::new(index) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("voxasr: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let results = voxasr::selftest::compare(&mut cpu, &mut gpu);
+    let mut worst = 0.0f32;
+    for (name, err) in &results {
+        let ok = *err < 1e-3;
+        println!("  {:<24} max rel err {:.2e}  {}", name, err, if ok { "ok" } else { "FAIL" });
+        if !(*err < worst) {
+            worst = *err;
+        }
+    }
+    if !(worst < 1e-3) {
+        std::process::exit(1);
+    }
+}
+
+fn compare(files: &[String], threads: usize) {
+    let mut cpu = Engine::load(&files[0], &device::Choice::Cpu, threads).unwrap_or_else(|e| {
+        eprintln!("voxasr: {}", e);
+        std::process::exit(1)
+    });
+    let mut gpu = Engine::load(&files[0], &device::Choice::Vulkan(None), threads).unwrap_or_else(|e| {
+        eprintln!("voxasr: {}", e);
+        std::process::exit(1)
+    });
+    println!("compare: {} vs {}", cpu.device, gpu.device);
+    let mut bad = false;
+    for f in &files[1..] {
+        let bytes = std::fs::read(f).unwrap();
+        let pcm = voxasr::wav::parse(&bytes).unwrap();
+        let a = cpu.transcribe(&pcm).unwrap();
+        let b = gpu.transcribe(&pcm).unwrap();
+        let pa = cpu.last_projection();
+        let pb = gpu.last_projection();
+        let mut mx = 0.0f32;
+        let mut md = 0.0f32;
+        for i in 0..pa.len() {
+            mx = mx.max(pa[i].abs());
+            md = md.max((pa[i] - pb[i]).abs());
+        }
+        let same = a.text == b.text;
+        bad |= !same || !(md / mx < 1e-2);
+        println!("  {}: joint input max rel err {:.2e}, transcripts {}", f, md / mx, if same { "identical" } else { "DIFFER" });
+        if !same {
+            println!("    cpu: {}\n    gpu: {}", a.text, b.text);
+        }
+    }
+    if bad {
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut device_s = match std::env::var("VOXASR_DEVICE") {
@@ -57,12 +128,17 @@ fn main() {
     let mut repeat = 1;
     let mut timings = false;
     let mut files: Vec<String> = Vec::new();
+    let mut mode = 0;
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--list-devices" {
             list_devices();
             return;
+        } else if a == "--selftest" {
+            mode = 1;
+        } else if a == "--compare" {
+            mode = 2;
         } else if a == "--device" && i + 1 < args.len() {
             device_s = args[i + 1].clone();
             i += 1;
@@ -81,9 +157,6 @@ fn main() {
         }
         i += 1;
     }
-    if files.len() < 2 {
-        usage();
-    }
     let choice = match device::parse_choice(&device_s) {
         Ok(c) => c,
         Err(e) => {
@@ -91,6 +164,17 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if mode == 1 {
+        selftest(&choice);
+        return;
+    }
+    if files.len() < 2 {
+        usage();
+    }
+    if mode == 2 {
+        compare(&files, threads);
+        return;
+    }
     let t0 = Instant::now();
     let mut engine = match Engine::load(&files[0], &choice, threads) {
         Ok(e) => e,

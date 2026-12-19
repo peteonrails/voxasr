@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "voxasr-cli",
+    cc_deps = [],
+    o3 = True,
+    proved = False,
+    deps = [
+        "//engine:voxasr",
+        "@rattle//library/std",
+    ],
+)

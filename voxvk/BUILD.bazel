@@ -1,0 +1,16 @@
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# libvoxvk.so is built by cargo (./build-voxvk.sh): Rust + ash, SPIR-V
+# embedded. As a shared object it exports only the vx_* C functions, so
+# its copy of Rust's std can't clash with the image's.
+cc_import(
+    name = "voxvk_so",
+    shared_library = "lib/libvoxvk.so",
+)
+
+cc_library(
+    name = "voxvk",
+    visibility = ["//visibility:public"],
+    deps = [":voxvk_so"],
+)

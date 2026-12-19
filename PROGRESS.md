@@ -445,3 +445,28 @@ Flipped = frames whose binarized slots differ from the reference RTTM's.
   Q8_0 activation quantization turns last-bit differences (summation order in
   layer norms and softmax) into whole quantization steps, and our own kernel
   sets differ from each other by as much as from the reference.
+
+### Turn reports, Vulkan invariance, presets
+
+- Turns follow voxtype's `TurnSource` seam: a turn running at `committed_ms`
+  is reported with `open` and `t1_ms = committed_ms`, and again by later
+  updates with the same slot and start (latest wins). Snapshot version 2.
+- Vulkan: 7 s and 1 s feeds give probabilities bit-identical to one
+  whole-file feed; feed half, snapshot, restore in a new process, finish:
+  bit-identical. A Vulkan snapshot restores on the CPU (the state is plain
+  host data; the continuation then has CPU numerics).
+- `crates/voxasr/tests/diarize.rs` checks slice and snapshot invariance,
+  refusal of a snapshot from other settings, and mode A's commit lag
+  (<= 170 ms per 30 s feed) on real audio when the model is present.
+- Presets `very_high` and `low` run on CPU and Vulkan (tts3: same three
+  speakers).
+
+### Speed (bench/diar.sh, TS3003a 25 min, steady state, median of 3, interleaved under the bench lock)
+
+| round (load) | transcribe-cpp CPU 8 thr | voxasr CPU 8 thr (AVX-512) |
+|---|---|---|
+| 1 (52) | 42.8x | 82.7x |
+| 2 (25) | 43.7x | 97.8x |
+
+The machine ran a local llama-server (~8 cores) and other agents' work
+throughout; E3's quiet-machine reference figure was 78x.

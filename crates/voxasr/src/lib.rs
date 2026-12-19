@@ -7,7 +7,7 @@
 //! The portable core is `voxasr_core` (re-exported as `core`); the kernels
 //! are in `voxasr_x86` and `voxasr_vk`.
 pub use voxasr_core as core;
-pub use voxasr_core::{conformer, cpu, gguf, kernels, mel, ops, par, parakeet, selftest, tdt, wav};
+pub use voxasr_core::{conformer, cpu, ecapa, gguf, kernels, mel, ops, par, parakeet, selftest, tdt, wav};
 pub use voxasr_vk as vk;
 
 pub mod device;
@@ -15,6 +15,6 @@ pub mod pool;
 pub mod runtime;
 pub mod source;
 
-pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Error, KernelChoice, Model, ModelInfo, Runtime, RuntimeOptions, Session, Timings, Transcript};
+pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Embedder, Error, KernelChoice, Model, ModelInfo, Runtime, RuntimeOptions, Session, Timings, Transcript};
 pub use voxasr_core::ops::EngineError;
 pub use voxasr_x86::{detect as cpu_features, Features as CpuFeatures};

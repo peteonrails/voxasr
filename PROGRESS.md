@@ -352,3 +352,105 @@ Q8_0 near-ties: activation quantization amplifies last-bit differences
 24 layers), so the margin between portable and AVX-512 differs by up to
 0.09 logits. `hello16k` at Q8_0 flipped "Rattle"/"rattle" between kernel
 sets until the quantizer matched ggml's (`127/amax`, ties to even).
+
+## 2026-12-19: phase 1, native ECAPA-TDNN speaker embedder (branch `p1/ecapa`)
+
+Research files outside the repo: venv `~/Work/voxasr-research/venv-ecapa`
+(Python 3.12, torch 2.11 CPU, speechbrain 1.1.2, onnxruntime), scripts in
+`~/Work/voxasr-research/ecapa-scripts`, downloads in `ecapa-dl/`, clip list
+and embeddings in `ecapa-work/`.
+
+### Which checkpoint voxtype's ONNX is
+
+`~/.local/share/voxtype/models/ecapa_tdnn.onnx` (84,028,639 bytes, opset 18,
+exported by PyTorch 2.9.0): input `audio [B, N]` raw 16 kHz, output
+`embedding [1, 1, 192]`. 20,854,727 parameters in 232 initializers.
+
+- All 200 weight tensors of SpeechBrain `speechbrain/spkrec-ecapa-voxceleb`
+  `embedding_model.ckpt` (ECAPA_TDNN, channels [1024]*4 + [3072], kernels
+  [5,3,3,3,1], dilations [1,2,3,4,1], attention 128, lin_neurons 192) are in
+  the ONNX under `embedding_model.*`, **bit-identical**. The 31 missing ckpt
+  entries are BatchNorm `num_batches_tracked` counters. No other weights.
+- The graph is Fbank (STFT n_fft 400, hop 160, Hamming, center + constant
+  pad 200, power, 80 triangular mel filters, 10 log10(clamp 1e-10), top_db
+  80) -> sentence mean normalisation (no std) -> embedding_model. It ends at
+  `fc` (transpose): **no `mean_var_norm_emb`, no L2 normalisation**, so the
+  output is the raw embedding (norms ~200-280).
+- SpeechBrain's own `EncoderClassifier.encode_batch` against the ONNX on 40
+  clips: cosine 1.000000 (min), max abs difference ~0.01 on norms ~250.
+
+So the ONNX is spkrec-ecapa-voxceleb, and the parity gate is against that
+checkpoint.
+
+Clips: `ecapa-work/clips.txt`, 306 RTTM speaker turns of 1-8 s (seeded
+random): 150 from the 6 AMI meetings, 156 from the 21 VoxConverse files,
+1017 s in all.
+
+### Converter (`tools/convert/ecapa_spkrec_to_gguf.py`)
+
+SpeechBrain checkpoint `speechbrain/spkrec-ecapa-voxceleb` at HF revision
+`0f99f2d0ebe89ac095bcc5903c4dd8f72b367286` (`embedding_model.ckpt` sha256
+`0575cb64...0126a2`). Keys and tensor names follow the `ecapa_tdnn` schema
+as the published langid GGUFs have it (`stt.frontend.*`,
+`stt.ecapa_tdnn.*`; `blk.N.conv.weight` as `[k][out][in]`, BatchNorm as
+`bn.scale`/`bn.shift`, MFA and ASP-TDNN weights split by input block,
+`asp_bn` folded into `fc`), no `cls.*` and no label keys; our own keys are
+`voxasr.role = speaker_embedding`, `voxasr.embedding.model_id`
+(`repo@commit`) and `voxasr.embedding.checkpoint_sha256`.
+
+| File | Bytes | Types |
+|---|---|---|
+| `spkrec-ecapa-voxceleb-F32.gguf` | 83,095,808 | all F32 |
+| `spkrec-ecapa-voxceleb-F16.gguf` | 41,677,056 | matrices F16, vectors F32 |
+| `spkrec-ecapa-voxceleb-Q8_0.gguf` | 24,719,616 | 1x1 layers Q8_0 (19), dilated convs and `fc` F16, vectors F32 |
+
+The filterbank the converter writes equals the ONNX export's bit for bit
+(max abs difference 0.0); the periodic Hamming window differs from the
+export's constant by 2e-7 (f64 vs f32 cosines).
+
+A float64 numpy forward pass straight from the GGUF
+(`ecapa-scripts/ref_gguf_numpy.py`) matched the ONNX at cosine 1.000000 on
+20 clips (F32) before any Rust existed.
+
+**Q8_0 on `fc` fails; everything else is fine.** First Q8_0 file (every
+linear layer Q8_0): min cosine 0.914 against the ONNX. One group at a time
+(numpy, 20 clips): tdnn1/2 0.99993, SE 0.99994, MFA 0.99999, ASP TDNN
+0.999998, ASP attention 0.999997, **fc 0.915**. Folding `asp_bn` into `fc`
+scales its input columns by |gamma/sqrt(var)| = 3e-6 .. 449 (median 3.8 on
+the mean half, 135 on the std half), so folded column maxima span 3e-8 ..
+525 and a Q8_0 block of 32 columns keeps only its largest. The converter
+keeps `fc.weight` at F16 in Q8_0 files.
+
+### Native embedder
+
+`crates/voxasr-core/src/ecapa.rs` (model + forward on host buffers),
+`CpuOps::matmul_host` (products on host slices, BatchNorm fused as a
+post-affine), `Model::embedder() -> Embedder` with `embed` and
+`embed_ranges`, CLI `voxasr embed`. The STFT is one product (frames times
+windowed cos/sin rows, [402][400]); dilated convs gather reflect-padded
+rows `[T][k * C_in]` and run one product; the ASP mean/std terms are one
+constant bias per clip.
+
+### Parity gate (306 clips, 1-8 s, 1012 s of AMI + VoxConverse)
+
+Cosine against the ONNX (`ecapa-work/onnx_emb.npy`), AVX-512, 8 threads:
+
+| Model | min | p1 | median | mean | < 0.995 |
+|---|---|---|---|---|---|
+| F32 | 0.999999 | 1.000000 | 1.000000 | 1.000000 | 0 |
+| F16 | 0.999998 | 0.999999 | 1.000000 | 1.000000 | 0 |
+| Q8_0 | 0.997856 | 0.999627 | 0.999923 | 0.999899 | 0 |
+
+Q8_0 against native F32: min 0.997831, median 0.999923 (gate 0.995: pass).
+The worst clip in every column is the same 1.08 s AMI turn (ES2004c
+8956320-8973600). AVX2 and portable kernel sets on 60 clips (F16): min
+0.999998. **Parity passes: the thresholds and enrolled profiles carry
+over.** The embedding is SpeechBrain's raw output; `Embedder.normalize`
+(default true) L2-normalises it, `--raw` / `normalize = false` gives the
+ONNX's vectors (norms ~200-280). voxtype's centroid update is a running
+mean of raw vectors, so normalised inputs weight each window equally
+instead of by its norm: keep `normalize = false` for a drop-in swap.
+
+Parakeet transcripts after the `cpu.rs` change (row-split of narrow
+products): identical to main's binary on speech_long, hello16k and long30,
+F16 and Q8_0, AVX-512 and AVX2.

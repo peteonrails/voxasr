@@ -30,6 +30,7 @@
 
 pub mod conformer;
 pub mod cpu;
+pub mod ecapa;
 pub mod extents;
 pub mod gguf;
 pub mod kernels;

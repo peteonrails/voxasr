@@ -9,6 +9,9 @@
 //!   voxasr --bench-ops [--device D]                time each op at encoder sizes
 //!   voxasr --reload N <model.gguf> <audio.wav>     load, transcribe and drop N times;
 //!                                                  report RSS, open files and VRAM
+//!   voxasr embed <model.gguf> <audio.wav> [--ranges S:E,...]
+//!   voxasr embed <model.gguf> --clips <list>       speaker embeddings (ECAPA-TDNN);
+//!                                                  see `voxasr embed --help`
 //!
 //! Options:
 //!   --device auto|cpu|vulkan|vulkan:N   compute device (env VOXASR_DEVICE, default auto)
@@ -31,6 +34,7 @@ use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript
 fn usage() -> ! {
     eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--fallback] <model.gguf> <audio.wav>...");
     eprintln!("       voxasr --list-devices | --inspect <model> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
+    eprintln!("       voxasr embed <model.gguf> <wav> [--ranges S:E,...]   (see voxasr embed --help)");
     std::process::exit(2);
 }
 
@@ -268,8 +272,175 @@ fn model_path() -> String {
     MODEL_PATH.get().cloned().unwrap_or_default()
 }
 
+const EMBED_HELP: &str = "usage: voxasr embed <model.gguf> <audio.wav> [--ranges S:E,...] [options]
+       voxasr embed <model.gguf> <audio.wav> --ranges-file <file> [options]
+       voxasr embed <model.gguf> --clips <file> [options]
+
+Speaker embeddings from an ECAPA-TDNN speaker model (16 kHz mono WAV).
+One embedding per range, or for the whole file with no ranges.
+
+  --ranges S:E,...      ranges in seconds, e.g. 1.5:3.2,4:6.75
+  --ranges-file F       one range per line: start_sample end_sample
+  --clips F             one clip per line: wav start_sample end_sample
+  --raw                 the model's raw output (default: L2-normalised)
+  --out F               write the embeddings to F as little-endian f32,
+                        one row per range, instead of printing them
+  --threads N           CPU threads (env VOXASR_THREADS, default 8)
+  --kernels K           auto|portable|avx2|avx512 (env VOXASR_KERNELS)
+  --runs N              embed everything once, then N timed passes; print
+                        the median pass time and the real-time factor
+  --timings             print timings (and the per-op profile with
+                        VOXASR_PROFILE=1) to stderr
+
+Printed: one line per range, `<wav> <start> <end> <v0> <v1> ...`.";
+
+fn embed_main(args: &[String]) {
+    let mut threads: usize = std::env::var("VOXASR_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+    let mut kernels_s = std::env::var("VOXASR_KERNELS").unwrap_or_else(|_| String::from("auto"));
+    let (mut ranges_s, mut ranges_file, mut clips_file, mut out) = (None, None, None, None);
+    let (mut raw, mut timings, mut runs) = (false, false, 0usize);
+    let mut files: Vec<String> = Vec::new();
+    let bad = || -> ! {
+        eprintln!("{}", EMBED_HELP);
+        std::process::exit(2)
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let mut next = || -> String {
+            i += 1;
+            args.get(i).cloned().unwrap_or_else(|| bad())
+        };
+        match a {
+            "-h" | "--help" => {
+                println!("{}", EMBED_HELP);
+                return;
+            }
+            "--ranges" => ranges_s = Some(next()),
+            "--ranges-file" => ranges_file = Some(next()),
+            "--clips" => clips_file = Some(next()),
+            "--out" => out = Some(next()),
+            "--threads" => threads = next().parse().unwrap_or_else(|_| bad()),
+            "--kernels" => kernels_s = next(),
+            "--runs" => runs = next().parse().unwrap_or_else(|_| bad()),
+            "--raw" => raw = true,
+            "--timings" => timings = true,
+            _ if a.starts_with("--") => bad(),
+            _ => files.push(a.to_string()),
+        }
+        i += 1;
+    }
+    let want_files = if clips_file.is_some() { 1 } else { 2 };
+    if files.len() != want_files {
+        bad();
+    }
+    // (wav, start, end): end 0 means the whole file.
+    let mut jobs: Vec<(String, usize, usize)> = Vec::new();
+    let parse_line = |l: &str, n: usize| -> Vec<String> {
+        let f: Vec<String> = l.split_whitespace().map(String::from).collect();
+        if f.len() != n {
+            die(format!("bad line '{}' (expected {} fields)", l, n));
+        }
+        f
+    };
+    let samples = |s: &str| -> usize { s.parse().unwrap_or_else(|_| die(format!("bad sample index '{}'", s))) };
+    if let Some(cf) = &clips_file {
+        let text = std::fs::read_to_string(cf).unwrap_or_else(|e| die(format!("{}: {}", cf, e)));
+        for l in text.lines().filter(|l| !l.trim().is_empty()) {
+            let f = parse_line(l, 3);
+            jobs.push((f[0].clone(), samples(&f[1]), samples(&f[2])));
+        }
+    } else if let Some(rf) = &ranges_file {
+        let text = std::fs::read_to_string(rf).unwrap_or_else(|e| die(format!("{}: {}", rf, e)));
+        for l in text.lines().filter(|l| !l.trim().is_empty()) {
+            let f = parse_line(l, 2);
+            jobs.push((files[1].clone(), samples(&f[0]), samples(&f[1])));
+        }
+    } else if let Some(rs) = &ranges_s {
+        for r in rs.split(',') {
+            let (a, b) = r.split_once(':').unwrap_or_else(|| die(format!("bad range '{}' (want S:E in seconds)", r)));
+            let sec = |v: &str| -> usize {
+                let x: f64 = v.parse().unwrap_or_else(|_| die(format!("bad time '{}'", v)));
+                (x * 16000.0).round() as usize
+            };
+            jobs.push((files[1].clone(), sec(a), sec(b)));
+        }
+    } else {
+        jobs.push((files[1].clone(), 0, 0));
+    }
+    let kernels = voxasr::parse_kernels(&kernels_s).unwrap_or_else(|e| die(e));
+    let rt = Runtime::new(RuntimeOptions { threads, kernels }).unwrap_or_else(|e| die(e));
+    let t0 = Instant::now();
+    let model = rt.load(&files[0], &Choice::Cpu).unwrap_or_else(|e| die(e));
+    let mut emb = model.embedder().unwrap_or_else(|e| die(e));
+    emb.normalize = !raw;
+    let load_ms = ms(t0);
+    // Read every wav once.
+    let mut audio: Vec<(String, Vec<f32>)> = Vec::new();
+    for (w, _, _) in &jobs {
+        if !audio.iter().any(|(p, _)| p == w) {
+            audio.push((w.clone(), read_wav(w)));
+        }
+    }
+    let pcm_of = |w: &str| -> &Vec<f32> { &audio.iter().find(|(p, _)| p == w).unwrap_or_else(|| die("internal: wav")).1 };
+    let mut total_samples = 0usize;
+    for (w, a, b) in jobs.iter_mut() {
+        let n = pcm_of(w).len();
+        if *b == 0 && *a == 0 {
+            *b = n;
+        }
+        if *a >= *b || *b > n {
+            die(format!("{}: range {}..{} outside 0..{}", w, a, b, n));
+        }
+        total_samples += *b - *a;
+    }
+    let pass = |emb: &mut voxasr::Embedder| -> (Vec<Vec<f32>>, f64) {
+        let t = Instant::now();
+        let mut v = Vec::with_capacity(jobs.len());
+        for (w, a, b) in &jobs {
+            let pcm = pcm_of(w);
+            v.push(emb.embed(&pcm[*a..*b]).unwrap_or_else(|e| die(format!("{} {}..{}: {}", w, a, b, e))));
+        }
+        (v, ms(t))
+    };
+    let (vecs, first_ms) = pass(&mut emb);
+    let audio_s = total_samples as f64 / 16000.0;
+    if timings {
+        eprintln!("voxasr embed: {}, {} threads, load {:.1} ms, {} clips, {:.1} s audio, first pass {:.1} ms ({:.0}x real time)", model.device, rt.threads(), load_ms, jobs.len(), audio_s, first_ms, audio_s * 1000.0 / first_ms);
+    }
+    if runs > 0 {
+        let mut times = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            times.push(pass(&mut emb).1);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let med = times[times.len() / 2];
+        println!("embed\t{}\tclips\t{}\taudio_s\t{:.2}\tmedian_ms\t{:.2}\tmin_ms\t{:.2}\trtf\t{:.1}", model.device, jobs.len(), audio_s, med, times[0], audio_s * 1000.0 / med);
+    }
+    if timings {
+        eprint!("{}", emb.take_profile());
+    }
+    if let Some(path) = &out {
+        let mut bytes = Vec::with_capacity(vecs.len() * emb.dim() * 4);
+        for v in &vecs {
+            for x in v {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        std::fs::write(path, bytes).unwrap_or_else(|e| die(format!("{}: {}", path, e)));
+    } else if runs == 0 {
+        for ((w, a, b), v) in jobs.iter().zip(&vecs) {
+            let vals: Vec<String> = v.iter().map(|x| format!("{:.6e}", x)).collect();
+            println!("{} {} {} {}", w, a, b, vals.join(" "));
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "embed").unwrap_or(false) {
+        return embed_main(&args[2..]);
+    }
     let mut device_s = std::env::var("VOXASR_DEVICE").unwrap_or_else(|_| String::from("auto"));
     let mut threads: usize = std::env::var("VOXASR_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     let mut kernels_s = std::env::var("VOXASR_KERNELS").unwrap_or_else(|_| String::from("auto"));

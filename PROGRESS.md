@@ -261,3 +261,94 @@ Other changes in the move:
 
 Transcripts after the move, F16, all three fixtures: identical to the
 reference on CPU and Vulkan.
+
+## 2026-12-19: phase 0 (Model/Session split, CPU speed, Q8_0, parity)
+
+### Model, sessions, errors
+
+- `Runtime` (kernel set, persistent pool, devices) -> `Arc<Model>`
+  (immutable weights in `Arc<CpuWeights>` / `Arc<VkWeights>`, frontend
+  tables, model definition) -> `Session` (activation arenas, decode state).
+- `Ops` gained arenas (`arena_create`, `buffer`, `arena_free`; a re-plan
+  frees the old plan, which leaked before) and `flush`/`read` return
+  `EngineError { DeviceLost, OutOfDeviceMemory, Timeout, Unsupported,
+  Failed }`. Recording failures are kept and returned by the next flush.
+  Weights moved to a separate `WeightSink`.
+- Vulkan: `Instance` and `DeviceCtx` are `Arc`s (the last drop destroys
+  them; listings reuse a live instance through a `Weak`), buffers are RAII,
+  each session has its own `Stream` (command buffers, fence, staging).
+  Fence waits are finite: 20x the batch's expected time at the slowest rate
+  measured (a per-device-type prior first), at least 2 s; a timeout marks
+  the device lost. No panicking drop: a stream whose submission timed out
+  waits up to 2 s at drop, then leaks rather than free under the GPU.
+- `VOXASR_FAULT=device_lost@N|fence_timeout@N`. Results in the table below.
+
+### CPU
+
+- Kernel sets behind `KernelSet` (safe fn pointers): portable (core),
+  AVX2+FMA+F16C and AVX-512(+VNNI) (`voxasr-x86`, `#[target_feature]`
+  intrinsics, chosen by `is_x86_feature_detected!`; the binary is built for
+  the baseline). Shapes after transcribe-rt-asm's proved kernels: 16x16 fused
+  binary16 tile with 1 KB prefetch, 8x32 f32 block, 4-panel matvec.
+- Weights stay F16/Q8_0 in panels (no 2.4 GB F32 copy). Routing by T: fused
+  tiles up to 64 rows (16 on one thread), widened panel sets in k-slices of
+  256 above. Every kernel adds one ordered FMA chain per output, so a split
+  never changes a sum.
+- Persistent pool (`crates/voxasr/src/pool.rs`): atomic claim counter,
+  spin 1 ms then park; a gate word (job id, open bit, joiner count) so a job
+  waits only for workers that joined it. The first design made every worker
+  acknowledge every job; at a load average of ~300 a test took 12 minutes.
+- Attention: block products per head and row tile over the local window's
+  band (was per-row dot products).
+- Side ops (layer norm, GLU, BN+SiLU, softmax exp, the subsampling convs,
+  epilogues) go through the kernel set; the element-wise ones repeat the
+  scalar fast exp lane by lane and agree with it to the bit.
+- Load: contiguous-write panel packing, the decoder head packed on the pool,
+  huge-page advice, and the file unmapped in the background after
+  `MADV_DONTNEED` (a plain background munmap held the mm lock against the
+  next page fault for ~45 ms). ~200 ms at load ~15, vs the reference's
+  ~170-230 ms.
+- Memory: dropping a CPU model left 1.2 GB resident (glibc's dynamic mmap
+  threshold puts the weight buffers on the heap); the model now calls
+  `malloc_trim(0)` when it goes. `--reload 3`: 1.32 GB loaded, 8 MB after
+  each drop. Vulkan: 1313 MiB of process VRAM loaded, none after drop, the
+  render-node fd closed, RSS steady at ~22 MB (driver libraries).
+
+### Q8_0
+
+- CPU: activations quantized per row and 32-block as ggml's x86 quantizer
+  does (`d = amax/127` kept as f16, scale by `127/amax`, round half to
+  even), integer dot products (`vpdpbusd` with a `128 * sum(w)` correction;
+  `vpmaddubsw` with the sign moved onto the weights on AVX2).
+- Vulkan: weights repacked as int8 + f16 scales, dequantized in the GEMM
+  (small/tile/big) and GEMV shaders; activations quantized in a pass of
+  their own (`quant_q8`). Without that pass the Vulkan transcript of
+  `long30` differed from the reference's; the reference's CPU and Vulkan
+  Q8_0 transcripts agree with each other.
+
+### Parity with transcribe.cpp 0.5.2: two measured behaviours
+
+`long30` (34.9 s) did not match on any backend, F16 or Q8_0, while every
+other fixture did. Probing the reference as a black box on prefixes of
+`long30` (10, 20, 25, 28, 30, 32 s):
+
+1. Not numerical noise: the first divergent decision had a 0.12 logit
+   margin. Rounding activations to f16 (as ggml's F16 matmul does), f32 mel
+   statistics and an f32 positional table changed nothing.
+2. Prefixes up to 20 s (T <= 251 encoder frames) matched, longer ones did
+   not: local attention. A +-256-frame window (NeMo's long-form setting
+   for Parakeet, `rel_pos_local_attn` [256, 256]) matched the full clip;
+   128, 192 and 300 did not.
+3. The remaining differences sat at the ends of the cut-off prefixes:
+   dropping the centered STFT's last frame (`n / hop` frames, not
+   `n / hop + 1`) made every prefix match.
+
+Both are now the defaults (`parakeet::DEFAULT_ATT_WINDOW`,
+`VOXASR_ATT_WINDOW=0` for full context). For dictation-length clips
+(<= 20.5 s) the window changes nothing.
+
+Q8_0 near-ties: activation quantization amplifies last-bit differences
+(a value tips across a rounding boundary and the change propagates through
+24 layers), so the margin between portable and AVX-512 differs by up to
+0.09 logits. `hello16k` at Q8_0 flipped "Rattle"/"rattle" between kernel
+sets until the quantizer matched ggml's (`127/amax`, ties to even).

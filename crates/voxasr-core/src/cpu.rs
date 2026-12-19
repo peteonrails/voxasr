@@ -28,32 +28,98 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Where a packed matrix lives in its arena.
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub chunk: usize,
+    pub off: usize,
+    pub len: usize,
+}
+
 /// A weight as the CPU keeps it.
 pub enum CpuMat {
     /// Row-major f32 (vectors and matrices only used by element-wise ops).
     Rows(Vec<f32>),
     /// f32 panels `[np][k][16]`.
-    F32 { n: usize, k: usize, np: usize, data: Vec<f32> },
+    F32 { n: usize, k: usize, np: usize, at: Span },
     /// binary16 panels `[np][k][16]`.
-    F16 { n: usize, k: usize, np: usize, data: Vec<u16> },
+    F16 { n: usize, k: usize, np: usize, at: Span },
     /// Q8 panels: `np` panels of `k / 32` blocks of `Q8_BLOCK_BYTES`.
-    Q8 { n: usize, k: usize, np: usize, data: Vec<u8> },
+    Q8 { n: usize, k: usize, np: usize, at: Span },
+}
+
+/// Bytes per arena chunk: above glibc's largest mmap threshold (32 MB), so
+/// every chunk is its own mapping and goes back to the system when freed,
+/// and large enough that most of it lies in whole 2 MB pages.
+const CHUNK_BYTES: usize = 64 << 20;
+
+/// Packed matrices of one element type, in large chunks, each matrix
+/// starting on a 64-byte boundary.
+pub struct Arena<T> {
+    chunks: Vec<Vec<T>>,
+    /// Elements used in the last chunk (from its aligned start).
+    used: usize,
+    /// Each chunk's first 64-byte aligned element.
+    start: Vec<usize>,
+}
+
+impl<T: Default + Clone> Arena<T> {
+    fn new() -> Arena<T> {
+        Arena { chunks: Vec::new(), used: 0, start: Vec::new() }
+    }
+
+    fn alloc(&mut self, len: usize, advise: Option<Advise>) -> Span {
+        let size = std::mem::size_of::<T>();
+        let align = 64 / size;
+        let room = match self.chunks.last() {
+            Some(c) => c.len() - self.start[self.chunks.len() - 1],
+            None => 0,
+        };
+        let at = (self.used + align - 1) / align * align;
+        if self.chunks.is_empty() || at + len > room {
+            let n = (CHUNK_BYTES / size).max(len) + align;
+            let v = vec![T::default(); n];
+            if let Some(a) = advise {
+                a(v.as_ptr() as usize, n * size);
+            }
+            let addr = v.as_ptr() as usize;
+            let first = ((64 - addr % 64) % 64) / size;
+            self.chunks.push(v);
+            self.start.push(first);
+            self.used = len;
+            return Span { chunk: self.chunks.len() - 1, off: first, len };
+        }
+        self.used = at + len;
+        let c = self.chunks.len() - 1;
+        Span { chunk: c, off: self.start[c] + at, len }
+    }
+
+    pub fn slice(&self, s: Span) -> &[T] {
+        &self.chunks[s.chunk][s.off..s.off + s.len]
+    }
+
+    fn slice_mut(&mut self, s: Span) -> &mut [T] {
+        &mut self.chunks[s.chunk][s.off..s.off + s.len]
+    }
 }
 
 pub struct CpuWeights {
     pub mats: Vec<CpuMat>,
+    pub f32s: Arena<f32>,
+    pub f16s: Arena<u16>,
+    pub q8s: Arena<u8>,
 }
 
 impl CpuWeights {
-    /// Resident bytes.
+    /// Resident bytes of the weights.
     pub fn bytes(&self) -> usize {
         let mut b = 0;
         for m in &self.mats {
             b += match m {
                 CpuMat::Rows(v) => v.len() * 4,
-                CpuMat::F32 { data, .. } => data.len() * 4,
-                CpuMat::F16 { data, .. } => data.len() * 2,
-                CpuMat::Q8 { data, .. } => data.len(),
+                CpuMat::F32 { at, .. } => at.len * 4,
+                CpuMat::F16 { at, .. } => at.len * 2,
+                CpuMat::Q8 { at, .. } => at.len,
             };
         }
         b
@@ -78,14 +144,14 @@ pub type Advise = fn(addr: usize, bytes: usize);
 
 /// Builds [`CpuWeights`].
 pub struct CpuLoader {
-    mats: Vec<CpuMat>,
+    w: CpuWeights,
     par: Arc<dyn Parallel>,
     advise: Option<Advise>,
 }
 
 impl CpuLoader {
     pub fn new(par: Arc<dyn Parallel>) -> CpuLoader {
-        CpuLoader { mats: Vec::new(), par, advise: None }
+        CpuLoader { w: CpuWeights { mats: Vec::new(), f32s: Arena::new(), f16s: Arena::new(), q8s: Arena::new() }, par, advise: None }
     }
 
     /// Call `advise` on every large buffer before its first write.
@@ -95,12 +161,12 @@ impl CpuLoader {
     }
 
     pub fn finish(self) -> Arc<CpuWeights> {
-        Arc::new(CpuWeights { mats: self.mats })
+        Arc::new(self.w)
     }
 
     fn push(&mut self, m: CpuMat, rows: usize, cols: usize, dtype: DType) -> Weight {
-        let id = self.mats.len() as u32;
-        self.mats.push(m);
+        let id = self.w.mats.len() as u32;
+        self.w.mats.push(m);
         Weight { id, rows, cols, dtype }
     }
 }
@@ -127,19 +193,17 @@ fn concat_range<'a>(parts: &[&'a [u8]], at: usize, len: usize, scratch: &'a mut 
     scratch
 }
 
-/// Pack `np` panels in parallel: `f(p, out_panel)`.
-fn pack_parallel<T: Send + Default + Clone>(par: &dyn Parallel, advise: Option<Advise>, np: usize, panel_len: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) -> Vec<T> {
-    let mut data = vec![T::default(); np * panel_len];
-    if let Some(a) = advise {
-        a(data.as_mut_ptr() as usize, data.len() * std::mem::size_of::<T>());
-    }
+/// Pack `np` panels into `arena` in parallel: `f(p, out_panel)`.
+fn pack_parallel<T: Send + Default + Clone>(arena: &mut Arena<T>, par: &dyn Parallel, advise: Option<Advise>, np: usize, panel_len: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) -> Span {
+    let at = arena.alloc(np * panel_len, advise);
+    let data = arena.slice_mut(at);
     let parts = par.threads().min(np).max(1);
-    rows_mut(par, &mut data, panel_len, np, parts, &|first, chunk| {
+    rows_mut(par, data, panel_len, np, parts, &|first, chunk| {
         for (i, panel) in chunk.chunks_mut(panel_len).enumerate() {
             f(first + i, panel);
         }
     });
-    data
+    at
 }
 
 impl WeightSink for CpuLoader {
@@ -158,7 +222,7 @@ impl WeightSink for CpuLoader {
             return Ok(self.push(CpuMat::Rows(v), rows, cols, DType::F32));
         }
         let np = kernels::panel_count(rows);
-        let data = pack_parallel(self.par.as_ref(), self.advise, np, cols * PANEL, &|p, out: &mut [u16]| {
+        let at = pack_parallel(&mut self.w.f16s, self.par.as_ref(), self.advise, np, cols * PANEL, &|p, out: &mut [u16]| {
             // The panel's rows, as one slice of bytes when they lie in one part.
             let r0 = (p * PANEL).min(rows);
             let r1 = ((p + 1) * PANEL).min(rows);
@@ -166,7 +230,7 @@ impl WeightSink for CpuLoader {
             let bytes = concat_range(parts, r0 * cols * 2, (r1 - r0) * cols * 2, &mut scratch);
             kernels::pack_panel_f16(bytes, r1 - r0, cols, 0, out);
         });
-        Ok(self.push(CpuMat::F16 { n: rows, k: cols, np, data }, rows, cols, DType::F16))
+        Ok(self.push(CpuMat::F16 { n: rows, k: cols, np, at }, rows, cols, DType::F16))
     }
 
     fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Result<Weight, EngineError> {
@@ -177,10 +241,10 @@ impl WeightSink for CpuLoader {
             return Ok(self.push(CpuMat::Rows(data.to_vec()), rows, cols, DType::F32));
         }
         let np = kernels::panel_count(rows);
-        let packed = pack_parallel(self.par.as_ref(), self.advise, np, cols * PANEL, &|p, out: &mut [f32]| {
+        let at = pack_parallel(&mut self.w.f32s, self.par.as_ref(), self.advise, np, cols * PANEL, &|p, out: &mut [f32]| {
             kernels::pack_panel_f32(data, rows, cols, p, out);
         });
-        Ok(self.push(CpuMat::F32 { n: rows, k: cols, np, data: packed }, rows, cols, DType::F32))
+        Ok(self.push(CpuMat::F32 { n: rows, k: cols, np, at }, rows, cols, DType::F32))
     }
 
     fn weight_q8_0(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
@@ -203,14 +267,14 @@ impl WeightSink for CpuLoader {
         }
         let np = kernels::panel_count(rows);
         let panel_len = cols / 32 * Q8_BLOCK_BYTES;
-        let data = pack_parallel(self.par.as_ref(), self.advise, np, panel_len, &|p, out: &mut [u8]| {
+        let at = pack_parallel(&mut self.w.q8s, self.par.as_ref(), self.advise, np, panel_len, &|p, out: &mut [u8]| {
             let r0 = (p * PANEL).min(rows);
             let r1 = ((p + 1) * PANEL).min(rows);
             let mut scratch = Vec::new();
             let bytes = concat_range(parts, r0 * row_bytes, (r1 - r0) * row_bytes, &mut scratch);
             kernels::pack_panel_q8(bytes, r1 - r0, cols, 0, out);
         });
-        Ok(self.push(CpuMat::Q8 { n: rows, k: cols, np, data }, rows, cols, DType::Q8_0))
+        Ok(self.push(CpuMat::Q8 { n: rows, k: cols, np, at }, rows, cols, DType::Q8_0))
     }
 }
 
@@ -234,6 +298,9 @@ impl Default for Tuning {
         Tuning { fused_rows: env("VOXASR_FUSED_ROWS", 64), kc: env("VOXASR_KC", 256) }
     }
 }
+
+/// Activation tiles up to this many floats are packed on the calling thread.
+const SERIAL_PACK: usize = 1 << 16;
 
 /// A CPU session.
 pub struct CpuOps {
@@ -351,9 +418,9 @@ impl CpuOps {
     fn product(&mut self, x: Buf, wid: u32, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
         let weights = self.weights.clone();
         let (n, k, np, w) = match &weights.mats[wid as usize] {
-            CpuMat::F16 { n, k, np, data } => (*n, *k, *np, Wsrc::F16(data)),
-            CpuMat::F32 { n, k, np, data } => (*n, *k, *np, Wsrc::F32(data)),
-            CpuMat::Q8 { n, k, np, data } => (*n, *k, *np, Wsrc::Q8(data)),
+            CpuMat::F16 { n, k, np, at } => (*n, *k, *np, Wsrc::F16(weights.f16s.slice(*at))),
+            CpuMat::F32 { n, k, np, at } => (*n, *k, *np, Wsrc::F32(weights.f32s.slice(*at))),
+            CpuMat::Q8 { n, k, np, at } => (*n, *k, *np, Wsrc::Q8(weights.q8s.slice(*at))),
             CpuMat::Rows(_) => unreachable!(),
         };
         let bias: Option<&[f32]> = bias.map(|b| weights.rows(b));
@@ -406,12 +473,19 @@ impl CpuOps {
                 }
                 _ => {
                     self.xpack.resize(ntiles * k * rows_per, 0.0);
-                    let tiles = Slots::new(&mut self.xpack[..], &vec![k * rows_per; ntiles]);
-                    par.run(ntiles, &|b| {
-                        if let Some(t) = tiles.take(b) {
+                    if ntiles * k * rows_per <= SERIAL_PACK {
+                        // Small: a pool round costs more than the copy.
+                        for (b, t) in self.xpack.chunks_mut(k * rows_per).enumerate() {
                             kernels::pack_rows(xs, m, k, rows_per, b, t);
                         }
-                    });
+                    } else {
+                        let tiles = Slots::new(&mut self.xpack[..], &vec![k * rows_per; ntiles]);
+                        par.run(ntiles, &|b| {
+                            if let Some(t) = tiles.take(b) {
+                                kernels::pack_rows(xs, m, k, rows_per, b, t);
+                            }
+                        });
+                    }
                 }
             }
             let xp: &[f32] = &self.xpack;
@@ -502,10 +576,12 @@ impl CpuOps {
                             }
                         }
                     }
-                    // Write the band, a row tile at a time.
-                    let cols = nu * unit * PANEL;
+                    // Write the band, a row tile at a time, each job starting
+                    // at its own tile so the jobs don't queue on one lock.
                     let c0 = u0 * unit * PANEL;
-                    for b in 0..ntiles {
+                    let first = j * ntiles / ranges.len();
+                    for bi in 0..ntiles {
+                        let b = (first + bi) % ntiles;
                         let rows = rows_per.min(m - b * rows_per);
                         let mut piece = pieces.lock(b);
                         let Some(piece) = piece.as_mut() else { continue };
@@ -518,7 +594,6 @@ impl CpuOps {
                             let t = &band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
                             epilogue(ks, t, unit * PANEL, rows, cs, w, n, bias, act, accumulate, piece);
                         }
-                        let _ = cols;
                     }
                 });
             });

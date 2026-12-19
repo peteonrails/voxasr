@@ -147,6 +147,9 @@ impl Default for RuntimeOptions {
 pub struct Runtime {
     threads: usize,
     par: Arc<dyn Parallel>,
+    /// Loading is a one-off burst: it packs weights on every core (up to 8)
+    /// whatever the sessions' thread count.
+    load_par: Arc<dyn Parallel>,
     ks: &'static KernelSet,
     /// The live Vulkan instance, if any: listings and loads reuse it, and
     /// it goes when the last device and listing using it do.
@@ -173,7 +176,10 @@ impl Runtime {
             opts.threads
         };
         let ks = pick_kernels(opts.kernels).map_err(Error::Device)?;
-        Ok(Runtime { threads, par: Arc::new(Pool::new(threads)), ks, instance: Mutex::new(Weak::new()) })
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        let par: Arc<dyn Parallel> = Arc::new(Pool::new(threads));
+        let load_par: Arc<dyn Parallel> = if cores > threads { Arc::new(voxasr_core::par::Scoped(cores)) } else { par.clone() };
+        Ok(Runtime { threads, par, load_par, ks, instance: Mutex::new(Weak::new()) })
     }
 
     pub fn threads(&self) -> usize {
@@ -240,8 +246,8 @@ impl Runtime {
                 if trace {
                     eprintln!("load: map and parse {:.1} ms", ms(tl));
                 }
-                let mut loader = CpuLoader::new(self.par.clone()).with_advise(crate::source::advise_hugepages);
-                let def = parakeet::load_on(&g, &src, &mut loader, true, self.par.as_ref()).map_err(Error::Model)?;
+                let mut loader = CpuLoader::new(self.load_par.clone()).with_advise(crate::source::advise_hugepages);
+                let def = parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?;
                 if trace {
                     eprintln!("load: weights packed {:.1} ms", ms(tl));
                 }

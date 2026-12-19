@@ -2,3 +2,4 @@ target/
 tools/reftool/target/
 *.log
 bench/parity/
+target-next/

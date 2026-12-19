@@ -9,6 +9,7 @@
 //!   voxasr --bench-ops [--device D]                time each op at encoder sizes
 //!   voxasr --reload N <model.gguf> <audio.wav>     load, transcribe and drop N times;
 //!                                                  report RSS, open files and VRAM
+//!   voxasr diarize [options] <model.gguf> <wav>    speaker turns (Sortformer); see diarize.rs
 //!
 //! Options:
 //!   --device auto|cpu|vulkan|vulkan:N   compute device (env VOXASR_DEVICE, default auto)
@@ -21,6 +22,8 @@
 //!
 //! Fault injection: VOXASR_FAULT=device_lost@N or fence_timeout@N fails the
 //! Nth GPU submission.
+
+mod diarize;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -270,6 +273,9 @@ fn model_path() -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 && args[1] == "diarize" {
+        return diarize::main(&args[2..]);
+    }
     let mut device_s = std::env::var("VOXASR_DEVICE").unwrap_or_else(|_| String::from("auto"));
     let mut threads: usize = std::env::var("VOXASR_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     let mut kernels_s = std::env::var("VOXASR_KERNELS").unwrap_or_else(|_| String::from("auto"));

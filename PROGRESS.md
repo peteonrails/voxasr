@@ -432,3 +432,133 @@ Steady medians, interleaved:
   hardware Pete provides.
 - Quiet-machine CPU benchmark to settle the 8-thread small-T rows (ties in
   round 1) and the decoder's frame window (A/B inconclusive under load).
+
+## 2026-12-19: phase 1, native Sortformer diarizer (branch p1/sortformer)
+
+Model: `diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf` (sha256 a5dacdc6...),
+the file E0-E4 used. Reference: transcribe-cpp 0.5.2's DIARIZE role as a
+black box, through `~/Work/voxasr-research/diar-eval` (CPU, 8 threads, whole
+file, default preset); its RTTMs for the parity corpus are in
+`diar-eval/out/p1ref/`. Machine load was 35-60 all afternoon (other agents).
+
+### Design
+
+- `conformer.rs`: `Encoder::run` = `subsample()` + `layers()`, because the
+  speaker cache holds subsampled (pre-encode) frames. Linear-layer and
+  depthwise biases are optional (Sortformer's NEST encoder has them, Parakeet
+  doesn't); the encoder loader moved to `load.rs`.
+- `sortformer.rs`: the model (17 conformer blocks with xscaling and full
+  attention, 512->192 projection, 18 post-LN Transformer blocks, ReLU, fc1,
+  ReLU, 4-way head, sigmoid) and `StreamState` (speaker cache, FIFO, silence
+  profile; NeMo's synchronous `streaming_update` and AOSC compression,
+  translated, see PROVENANCE.md). The AOSC constants and `xscaling: true`
+  come from the model's own `model_config.yaml`; the GGUF has only the
+  geometry (chunk 188, cache 188, FIFO 0, update 188).
+- `diarize.rs`: the stream. Pre-emphasized PCM tail plus mel frames computed
+  as their windows fill (the frontend is unnormalized, so frames equal the
+  batch ones); chunks cut on NeMo's `streaming_feat_loader` grid (mode B)
+  or, in mode A, the remainder of each feed (less the 80 ms right context) as
+  a short chunk when it is at least `min_chunk` frames. Each chunk: pre-encode
+  on the device, read back; `[cache | FIFO | chunk] * sqrt(512)` uploaded;
+  layers, Transformer, head; probabilities read back; host-side update.
+  Turns: a slot is active while p > 0.5; a turn still open at the end of an
+  update is cut at `committed_ms` and continues from there in the next.
+  Snapshot: magic `VXSF`, version 1, model id (FNV-1a of the GGUF header plus
+  64 samples of 4 KiB of tensor data), the config, PCM tail, pending mel,
+  cache, FIFO, silence profile, open turns. 1.14 MB in mode B mid-file,
+  0.4 MB in mode A.
+- Ops added (portable, AVX2, AVX-512, Vulkan, with selftest cases): plain
+  multi-head `attention` with NeMo's future-key mask (head width 24: values
+  padded to whole panels), `Act::Sigmoid` in every matmul epilogue, and
+  `activate` (element-wise act; the head's input ReLU).
+- Facade: `Model` is a family enum (Parakeet | Sortformer); `Model::diarizer`
+  gives a `DiarizeStream` (feed, flush, reset, snapshot, restore,
+  committed_ms, samples_fed). CLI: `voxasr diarize`.
+
+### First results
+
+- First run: segmentation identical to the reference on tts3, humans2 and
+  mix4 (every turn, start and duration), with xscaling on, full attention and
+  plain p > 0.5 binarization (the frontend's `n / hop` frame count, as for
+  Parakeet).
+- zoomhard: same three slots and turns; 15 frames of 4500 flip near the
+  threshold (DER 0.58 against the reference at no collar). Chunks 0 and 1
+  match exactly; the flips start in chunk 2, which has 29 frames within 0.02
+  of the threshold. Our own kernel sets disagree with each other by as much
+  (portable vs AVX-512: 26 flipped frames, up to 0.012 in chunk 0 before any
+  cache effect): Q8_0 activation quantization turns last-bit differences into
+  whole quantization steps. Against the ground truth the reference scores
+  10.70 and our sets 10.58-11.79 (Vulkan picks S2 instead of S4 for the
+  pitched voice at an ambiguous chunk start; same segmentation otherwise).
+  Tried and dropped: never updating the mean silence embedding (54 flips).
+- Slice invariance (mode B): 30 s, 7 s, 1 s and 333 ms feeds give
+  bit-identical probabilities and RTTMs to one whole-file feed (mix4,
+  zoomhard).
+- Snapshot invariance: zoomhard, 7 s feeds, stop at 180 s (B) or 182 s (A,
+  on a feed boundary), snapshot, restore in a new process, finish:
+  probabilities bit-identical to the continuous run in both modes; the RTTMs
+  are identical once the pieces of the turn that spans the process boundary
+  are merged.
+- Positions: each layer's projected relative positions depend only on the
+  sequence length, so a stream projects the table for its longest sequence
+  once and every chunk reads the middle rows (bit-identical).
+
+### Numerics against the reference (flipped 80 ms frames, mode B, CPU AVX-512)
+
+Flipped = frames whose binarized slots differ from the reference RTTM's.
+
+| variant | humans2 | mix4 | zoomhard | IS1009a (14 min) | TS3003a (25 min) |
+|---|---|---|---|---|---|
+| base (as shipped) | 0 | 0 | 15 | 80 | 64 |
+| activations rounded to F16 before F16 products (ggml's CPU F16 matmul) | 0 | 0 | 22 | 86 | 38 |
+| ggml-style Q8 rounding of the subsampling output layer's input, (channel, freq) blocks | 0 | 0 | 446 | - | - |
+| small Q8_0 matrices (the 4x192 head) kept Q8 with quantized activations | 1 (an extra 0.1 s label) | - | 36 | - | - |
+
+- Base matches the reference exactly through chunk 13 of IS1009a and chunk 8
+  of TS3003a, then drifts by 0.3-0.8% of frames; the flipped frames sit near
+  the threshold (median margin 0.004 on zoomhard).
+- So the reference keeps the head and the subsampling output layer at
+  higher precision than Q8 x Q8 (as voxasr does: small matrices and the
+  reordered output layer are F32). F16 rounding is within the noise either
+  way and is not used.
+- Conclusion: the residual is threshold noise, not a modelling difference.
+  Q8_0 activation quantization turns last-bit differences (summation order in
+  layer norms and softmax) into whole quantization steps, and our own kernel
+  sets differ from each other by as much as from the reference.
+
+### Turn reports, Vulkan invariance, presets
+
+- Turns follow voxtype's `TurnSource` seam: a turn running at `committed_ms`
+  is reported with `open` and `t1_ms = committed_ms`, and again by later
+  updates with the same slot and start (latest wins). Snapshot version 2.
+- Vulkan: 7 s and 1 s feeds give probabilities bit-identical to one
+  whole-file feed; feed half, snapshot, restore in a new process, finish:
+  bit-identical. A Vulkan snapshot restores on the CPU (the state is plain
+  host data; the continuation then has CPU numerics).
+- `crates/voxasr/tests/diarize.rs` checks slice and snapshot invariance,
+  refusal of a snapshot from other settings, and mode A's commit lag
+  (<= 170 ms per 30 s feed) on real audio when the model is present.
+- Presets `very_high` and `low` run on CPU and Vulkan (tts3: same three
+  speakers).
+
+### Speed (bench/diar.sh, TS3003a 25 min, steady state, median of 3, interleaved under the bench lock)
+
+| round (load) | transcribe-cpp CPU 8 thr | voxasr CPU 8 thr (AVX-512) |
+|---|---|---|
+| 1 (52) | 42.8x | 82.7x |
+| 2 (25) | 43.7x | 97.8x |
+
+| round (load) | transcribe-cpp Vulkan | voxasr Vulkan (RX 7800 XT) |
+|---|---|---|
+| 1 (160) | 308.8x | 477.9x |
+| 2 (101) | 244.6x | 405.2x |
+
+The machine ran a local llama-server (~8 cores, and the GPU at times) and
+other agents' work throughout; E3's quiet-machine reference figures were 78x
+(CPU) and 417x (Vulkan). The Vulkan rounds ran on 18d1f26's kernels.
+
+- Vulkan relative attention for 64-wide heads now uses the flash kernel
+  (body shared with the 128-wide one, 16 query rows per workgroup): 260 ->
+  96 ms of GPU time on zoomhard; the diarizer 320-389x -> 454-493x
+  (interleaved A/B, same lock). GPU time is then GEMMs (Q8) 35%, Q8
+  activation quantization 15%, plain attention 20%.

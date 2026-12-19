@@ -1,0 +1,228 @@
+//! Loading helpers shared by the model definitions: GGUF tensors into a
+//! [`WeightSink`] with their shapes checked, and the FastConformer encoder
+//! (subsampling plus conformer blocks) under the `enc.*` tensor names that
+//! the Parakeet and Sortformer GGUFs share.
+
+use crate::conformer::{ConformerLayer, Encoder, Norm, Subsampler};
+use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q8_0};
+use crate::ops::{DType, Weight, WeightSink};
+
+pub fn dtype_of(t: u32) -> Option<DType> {
+    match t {
+        TYPE_F16 => Some(DType::F16),
+        TYPE_F32 => Some(DType::F32),
+        TYPE_Q8_0 => Some(DType::Q8_0),
+        _ => None,
+    }
+}
+
+/// A matrix weight from tensors `idx` stacked by rows (all the same type):
+/// a view of the bulk-loaded file when the backend has one and the tensors
+/// are adjacent, else uploaded from the source (borrowed when it is mapped).
+pub fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, idx: &[usize], rows: usize, cols: usize) -> Result<Weight, String> {
+    let ty = g.tensors[idx[0]].dtype;
+    let same = idx.iter().all(|&i| g.tensors[i].dtype == ty);
+    let adjacent = idx.windows(2).all(|p| g.tensors[p[0]].start + g.tensors[p[0]].nbytes == g.tensors[p[1]].start);
+    let dtype = dtype_of(ty);
+    if same && adjacent && ty != TYPE_F32 {
+        if let Some(dt) = dtype {
+            if let Some(w) = ops.weight_in_file(g.tensors[idx[0]].start, rows, cols, dt) {
+                return Ok(w);
+            }
+        }
+    }
+    if same && (ty == TYPE_F16 || ty == TYPE_Q8_0) {
+        let mut owned: Vec<Vec<u8>> = Vec::new();
+        let mut borrowed: Vec<&[u8]> = Vec::new();
+        let all_borrowed = idx.iter().all(|&i| src.bytes(g.tensors[i].start as u64, g.tensors[i].nbytes).is_some());
+        if all_borrowed {
+            for &i in idx {
+                if let Some(b) = src.bytes(g.tensors[i].start as u64, g.tensors[i].nbytes) {
+                    borrowed.push(b);
+                }
+            }
+        } else {
+            for &i in idx {
+                owned.push(g.tensor_vec(src, i)?);
+            }
+            for o in &owned {
+                borrowed.push(o);
+            }
+        }
+        let r = if ty == TYPE_F16 { ops.weight_f16(&borrowed, rows, cols) } else { ops.weight_q8_0(&borrowed, rows, cols) };
+        return r.map_err(|e| format!("{}: {}", name, e));
+    }
+    if dtype.is_none() {
+        return Err(format!("{}: unsupported type {}", name, ty));
+    }
+    let mut all: Vec<f32> = Vec::with_capacity(rows * cols);
+    for &i in idx {
+        all.extend_from_slice(&gguf::to_f32(g, src, i)?);
+    }
+    ops.weight_f32(&all, rows, cols).map_err(|e| format!("{}: {}", name, e))
+}
+
+pub fn mat(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, dims: &[u64], rows: usize, cols: usize) -> Result<Weight, String> {
+    let i = g.expect(name, dims)?;
+    mat_from(g, src, ops, name, &[i], rows, cols)
+}
+
+pub fn vecw(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, n: usize) -> Result<Weight, String> {
+    let i = g.expect(name, &[n as u64])?;
+    let v = gguf::to_f32(g, src, i)?;
+    ops.weight_f32(&v, 1, n).map_err(|e| format!("{}: {}", name, e))
+}
+
+pub fn host(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Vec<f32>, String> {
+    let i = g.expect(name, dims)?;
+    gguf::to_f32(g, src, i)
+}
+
+pub fn norm(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, prefix: &str, d: usize) -> Result<Norm, String> {
+    Ok(Norm {
+        gamma: vecw(g, src, ops, &format!("{}.weight", prefix), d)?,
+        beta: vecw(g, src, ops, &format!("{}.bias", prefix), d)?,
+    })
+}
+
+pub fn key_usize(g: &Gguf, k: &str) -> Result<usize, String> {
+    Ok(g.get_u64(k)? as usize)
+}
+
+/// Hyperparameters of a FastConformer encoder, from the model's GGUF keys.
+pub struct EncoderShape {
+    pub n_layers: usize,
+    pub d: usize,
+    pub heads: usize,
+    pub d_ff: usize,
+    pub kconv: usize,
+    pub channels: usize,
+    pub n_mels: usize,
+    pub att_window: usize,
+    /// The linear layers and the depthwise conv carry biases.
+    pub use_bias: bool,
+}
+
+fn opt_vec(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, n: usize, on: bool) -> Result<Option<Weight>, String> {
+    if on {
+        Ok(Some(vecw(g, src, ops, name, n)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The subsampling and conformer blocks under `enc.*`, every shape checked.
+pub fn encoder(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, s: &EncoderShape) -> Result<Encoder, String> {
+    let (d, c, n_mels, heads, d_ff, kconv) = (s.d, s.channels, s.n_mels, s.heads, s.d_ff, s.kconv);
+    if heads == 0 || d % heads != 0 || kconv % 2 != 1 {
+        return Err(String::from("bad encoder hyperparameters"));
+    }
+    let d64 = d as u64;
+    let c64 = c as u64;
+    // Subsampling.
+    let f3 = crate::ops::s2_len(crate::ops::s2_len(crate::ops::s2_len(n_mels)));
+    let out_in = c * f3;
+    let out_w = {
+        // Reorder input columns from (channel, freq) to (freq, channel).
+        let src = host(g, src, "enc.pre_encode.out.weight", &[out_in as u64, d64])?;
+        let mut dst = vec![0.0f32; src.len()];
+        let mut o = 0;
+        while o < d {
+            let mut ch = 0;
+            while ch < c {
+                let mut f = 0;
+                while f < f3 {
+                    dst[o * out_in + f * c + ch] = src[o * out_in + ch * f3 + f];
+                    f += 1;
+                }
+                ch += 1;
+            }
+            o += 1;
+        }
+        ops.weight_f32(&dst, d, out_in).map_err(|e| format!("enc.pre_encode.out.weight: {}", e))?
+    };
+    let sub = Subsampler {
+        channels: c,
+        conv0_w: mat(g, src, ops, "enc.pre_encode.conv.0.weight", &[3, 3, 1, c64], c, 9)?,
+        conv0_b: vecw(g, src, ops, "enc.pre_encode.conv.0.bias", c)?,
+        dw1_w: mat(g, src, ops, "enc.pre_encode.conv.2.weight", &[3, 3, 1, c64], c, 9)?,
+        dw1_b: vecw(g, src, ops, "enc.pre_encode.conv.2.bias", c)?,
+        pw1_w: mat(g, src, ops, "enc.pre_encode.conv.3.weight", &[1, 1, c64, c64], c, c)?,
+        pw1_b: vecw(g, src, ops, "enc.pre_encode.conv.3.bias", c)?,
+        dw2_w: mat(g, src, ops, "enc.pre_encode.conv.5.weight", &[3, 3, 1, c64], c, 9)?,
+        dw2_b: vecw(g, src, ops, "enc.pre_encode.conv.5.bias", c)?,
+        pw2_w: mat(g, src, ops, "enc.pre_encode.conv.6.weight", &[1, 1, c64, c64], c, c)?,
+        pw2_b: vecw(g, src, ops, "enc.pre_encode.conv.6.bias", c)?,
+        out_w,
+        out_b: vecw(g, src, ops, "enc.pre_encode.out.bias", d)?,
+    };
+
+    let dk = d / heads;
+    let b = s.use_bias;
+    let mut layers: Vec<ConformerLayer> = Vec::with_capacity(s.n_layers);
+    let mut li = 0;
+    while li < s.n_layers {
+        let p = format!("enc.blocks.{}", li);
+        let qi = g.expect(&format!("{}.attn.linear_q.weight", p), &[d64, d64])?;
+        let ki = g.expect(&format!("{}.attn.linear_k.weight", p), &[d64, d64])?;
+        let vi = g.expect(&format!("{}.attn.linear_v.weight", p), &[d64, d64])?;
+        let qkv = mat_from(g, src, ops, &format!("{}.attn.qkv", p), &[qi, ki, vi], 3 * d, d)?;
+        let qkv_b = if b {
+            let mut all = host(g, src, &format!("{}.attn.linear_q.bias", p), &[d64])?;
+            all.extend_from_slice(&host(g, src, &format!("{}.attn.linear_k.bias", p), &[d64])?);
+            all.extend_from_slice(&host(g, src, &format!("{}.attn.linear_v.bias", p), &[d64])?);
+            Some(ops.weight_f32(&all, 1, 3 * d).map_err(|e| format!("{}.attn.qkv bias: {}", p, e))?)
+        } else {
+            None
+        };
+        // Fold BatchNorm (eval mode) into a per-channel scale and shift; the
+        // depthwise conv's bias, when there is one, goes into the shift:
+        // BN(conv(x) + b) = conv(x) * scale + (b * scale + shift).
+        let bw = host(g, src, &format!("{}.conv.bn.weight", p), &[d64])?;
+        let bb = host(g, src, &format!("{}.conv.bn.bias", p), &[d64])?;
+        let bm = host(g, src, &format!("{}.conv.bn.running_mean", p), &[d64])?;
+        let bv = host(g, src, &format!("{}.conv.bn.running_var", p), &[d64])?;
+        let dwb = if b { host(g, src, &format!("{}.conv.depthwise.bias", p), &[d64])? } else { vec![0.0f32; d] };
+        let mut scale = vec![0.0f32; d];
+        let mut shift = vec![0.0f32; d];
+        let mut j = 0;
+        while j < d {
+            let s = bw[j] / (bv[j] + 1e-5).sqrt();
+            scale[j] = s;
+            shift[j] = bb[j] - bm[j] * s + dwb[j] * s;
+            j += 1;
+        }
+        let layer = ConformerLayer {
+            norm_ff1: norm(g, src, ops, &format!("{}.norm_ff1", p), d)?,
+            ff1_up: mat(g, src, ops, &format!("{}.ff1.linear1.weight", p), &[d64, d_ff as u64], d_ff, d)?,
+            ff1_up_b: opt_vec(g, src, ops, &format!("{}.ff1.linear1.bias", p), d_ff, b)?,
+            ff1_down: mat(g, src, ops, &format!("{}.ff1.linear2.weight", p), &[d_ff as u64, d64], d, d_ff)?,
+            ff1_down_b: opt_vec(g, src, ops, &format!("{}.ff1.linear2.bias", p), d, b)?,
+            norm_attn: norm(g, src, ops, &format!("{}.norm_attn", p), d)?,
+            qkv,
+            qkv_b,
+            out: mat(g, src, ops, &format!("{}.attn.linear_out.weight", p), &[d64, d64], d, d)?,
+            out_b: opt_vec(g, src, ops, &format!("{}.attn.linear_out.bias", p), d, b)?,
+            pos: mat(g, src, ops, &format!("{}.attn.linear_pos.weight", p), &[d64, d64], d, d)?,
+            bias_u: mat(g, src, ops, &format!("{}.attn.pos_bias_u", p), &[dk as u64, heads as u64], heads, dk)?,
+            bias_v: mat(g, src, ops, &format!("{}.attn.pos_bias_v", p), &[dk as u64, heads as u64], heads, dk)?,
+            norm_conv: norm(g, src, ops, &format!("{}.norm_conv", p), d)?,
+            pw1: mat(g, src, ops, &format!("{}.conv.pointwise1.weight", p), &[1, d64, 2 * d64], 2 * d, d)?,
+            pw1_b: opt_vec(g, src, ops, &format!("{}.conv.pointwise1.bias", p), 2 * d, b)?,
+            dw: mat(g, src, ops, &format!("{}.conv.depthwise.weight", p), &[kconv as u64, 1, d64], d, kconv)?,
+            bn_scale: ops.weight_f32(&scale, 1, d)?,
+            bn_shift: ops.weight_f32(&shift, 1, d)?,
+            pw2: mat(g, src, ops, &format!("{}.conv.pointwise2.weight", p), &[1, d64, d64], d, d)?,
+            pw2_b: opt_vec(g, src, ops, &format!("{}.conv.pointwise2.bias", p), d, b)?,
+            norm_ff2: norm(g, src, ops, &format!("{}.norm_ff2", p), d)?,
+            ff2_up: mat(g, src, ops, &format!("{}.ff2.linear1.weight", p), &[d64, d_ff as u64], d_ff, d)?,
+            ff2_up_b: opt_vec(g, src, ops, &format!("{}.ff2.linear1.bias", p), d_ff, b)?,
+            ff2_down: mat(g, src, ops, &format!("{}.ff2.linear2.weight", p), &[d_ff as u64, d64], d, d_ff)?,
+            ff2_down_b: opt_vec(g, src, ops, &format!("{}.ff2.linear2.bias", p), d, b)?,
+            norm_out: norm(g, src, ops, &format!("{}.norm_out", p), d)?,
+        };
+        layers.push(layer);
+        li += 1;
+    }
+    Ok(Encoder { att_window: s.att_window, d_model: d, heads, d_ff, n_mels, sub, layers })
+}

@@ -46,6 +46,11 @@ const K_GEMM_SMALL64_Q8: u32 = 22;
 const K_GEMM_BIG4_Q8: u32 = 23;
 pub const K_GEMV_Q8: u32 = 24;
 const K_QUANT_Q8: u32 = 25;
+const K_ATTENTION_PLAIN: u32 = 26;
+const K_ACT: u32 = 27;
+const K_ATTENTION_FLASH64: u32 = 28;
+/// Longest sequence the plain attention kernel takes (its score array).
+const ATT_PLAIN_MAX_T: usize = 1024;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -423,6 +428,7 @@ impl Ops for VkOps {
             Act::None => 0,
             Act::Relu => 2,
             Act::Silu => 4,
+            Act::Sigmoid => 6,
         };
         // Q8_0: the activations are quantized first, as ggml does (on the
         // CPU and in its Vulkan integer-dot paths), and the GEMM reads those.
@@ -645,10 +651,53 @@ impl Ops for VkOps {
         let macs = (3 * t * span * d) as f64;
         if dk == 128 && t >= FLASH_T {
             self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1, macs);
+        } else if dk == 64 && t >= FLASH_T {
+            self.dispatch(K_ATTENTION_FLASH64, &p, ceil_div(t, 16), heads as u32, 1, macs);
         } else {
             let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
             self.dispatch(kernel, &p, t as u32, heads as u32, 1, macs);
         }
+    }
+
+    fn attention(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, future: Option<usize>) {
+        use voxasr_core::extents::fits;
+        let d = heads * dk;
+        if t == 0 || t > ATT_PLAIN_MAX_T || dk > 256 {
+            self.keep(Err(EngineError::Unsupported(format!("plain attention over {} frames (at most {}), head width {}", t, ATT_PLAIN_MAX_T, dk))));
+            return;
+        }
+        if !(fits(qkv.len, t, 3 * d) && fits(out.len, t, d)) {
+            self.keep(Err(EngineError::Failed(String::from("attention: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(9);
+        push_addr(&mut p, self.baddr(qkv));
+        push_addr(&mut p, self.baddr(out));
+        p.push(t as u32);
+        p.push(heads as u32);
+        p.push(dk as u32);
+        p.push(future.is_some() as u32);
+        p.push(future.unwrap_or(0).min(u32::MAX as usize) as u32);
+        self.dispatch(K_ATTENTION_PLAIN, &p, t as u32, heads as u32, 1, (2 * t * t * d) as f64);
+    }
+
+    fn activate(&mut self, x: Buf, out: Buf, n: usize, act: Act) {
+        if x.len < n || out.len < n {
+            self.keep(Err(EngineError::Failed(String::from("activate: bad shape"))));
+            return;
+        }
+        let a: u32 = match act {
+            Act::None => 0,
+            Act::Relu => 1,
+            Act::Silu => 2,
+            Act::Sigmoid => 3,
+        };
+        let mut p: Vec<u32> = Vec::with_capacity(6);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(n as u32);
+        p.push(a);
+        self.dispatch(K_ACT, &p, ceil_div(n, 256), 1, 1, n as f64);
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {

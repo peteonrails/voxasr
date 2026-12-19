@@ -336,6 +336,7 @@ pub fn act_ref(v: f32, act: Act) -> f32 {
             }
         }
         Act::Silu => silu(v),
+        Act::Sigmoid => sigmoid(v),
     }
 }
 

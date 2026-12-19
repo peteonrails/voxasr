@@ -1,0 +1,75 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+// Plain multi-head self-attention (no positions), one workgroup per (query
+// row i, head h): score_j = q_i . k_j / sqrt(dk) over keys j < hi, where
+// hi = T, or min(T, i + future + 1) when the mask flag is set; out_i =
+// softmax(score) . V. Scores: 16 groups of 8 lanes, one key per group at a
+// time, a clustered subgroup sum per dot product; the weighted sum of V has
+// one thread per output dimension.
+const uint MAXT = 1024u;
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uvec2 qkv; uvec2 o; uint t; uint heads; uint dk; uint masked; uint future; } p;
+
+shared float sc[MAXT];
+shared float qs[256];
+shared float red[128];
+
+void main() {
+    uint i = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint d = p.heads * p.dk;
+    uint stride = 3u * d;
+    FBuf QKV = FBuf(p.qkv);
+    for (uint e = tid; e < p.dk; e += 128u) qs[e] = QKV.v[i * stride + h * p.dk + e];
+    barrier();
+    uint hi = p.masked != 0u ? min(p.t, i + p.future + 1u) : p.t;
+    float scale = inversesqrt(float(p.dk));
+    uint lane = tid & 7u;
+    uint group = tid >> 3u;
+    uint rounds = (hi + 15u) / 16u;
+    for (uint r = 0u; r < rounds; r++) {
+        uint j = r * 16u + group;
+        float s = 0.0;
+        if (j < hi) {
+            uint kb = j * stride + d + h * p.dk;
+            for (uint e = lane; e < p.dk; e += 8u) s = fma(qs[e], QKV.v[kb + e], s);
+        }
+        s = subgroupClusteredAdd(s, 8u);
+        if (lane == 0u && j < hi) sc[j] = s * scale;
+    }
+    barrier();
+    float mx = -1e30;
+    for (uint j = tid; j < hi; j += 128u) mx = max(mx, sc[j]);
+    red[tid] = mx;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+        barrier();
+    }
+    mx = red[0];
+    barrier();
+    float total = 0.0;
+    for (uint j = tid; j < hi; j += 128u) {
+        float e = exp(sc[j] - mx);
+        sc[j] = e;
+        total += e;
+    }
+    red[tid] = total;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float inv = 1.0 / red[0];
+    FBuf O = FBuf(p.o);
+    for (uint e = tid; e < p.dk; e += 128u) {
+        float acc = 0.0;
+        uint vb = 2u * d + h * p.dk + e;
+        for (uint j = 0u; j < hi; j++) acc = fma(sc[j], QKV.v[j * stride + vb], acc);
+        O.v[i * d + h * p.dk + e] = acc * inv;
+    }
+}

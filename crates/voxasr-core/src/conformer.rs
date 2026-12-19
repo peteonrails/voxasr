@@ -13,27 +13,39 @@ pub struct Norm {
     pub beta: Weight,
 }
 
+/// One conformer block. The linear layers' biases are optional: Parakeet's
+/// encoder has none (`use_bias = false`), Sortformer's NEST encoder has
+/// them all. A depthwise-conv bias is folded into `bn_shift` at load.
 pub struct ConformerLayer {
     pub norm_ff1: Norm,
     pub ff1_up: Weight,
+    pub ff1_up_b: Option<Weight>,
     pub ff1_down: Weight,
+    pub ff1_down_b: Option<Weight>,
     pub norm_attn: Norm,
     /// q, k and v projections stacked: [3d][d].
     pub qkv: Weight,
+    /// Their biases stacked: [3d].
+    pub qkv_b: Option<Weight>,
     pub out: Weight,
+    pub out_b: Option<Weight>,
     pub pos: Weight,
     pub bias_u: Weight,
     pub bias_v: Weight,
     pub norm_conv: Norm,
     pub pw1: Weight,
+    pub pw1_b: Option<Weight>,
     pub dw: Weight,
     /// BatchNorm folded at load: y = x * bn_scale + bn_shift.
     pub bn_scale: Weight,
     pub bn_shift: Weight,
     pub pw2: Weight,
+    pub pw2_b: Option<Weight>,
     pub norm_ff2: Norm,
     pub ff2_up: Weight,
+    pub ff2_up_b: Option<Weight>,
     pub ff2_down: Weight,
+    pub ff2_down_b: Option<Weight>,
     pub norm_out: Norm,
 }
 
@@ -90,6 +102,15 @@ pub struct Plan {
     pub cv: Buf,
 }
 
+/// Relative positions for `layers_with`.
+#[derive(Clone, Copy)]
+pub enum Positions<'a> {
+    /// The sinusoid table for this T (rows T-1 .. -(T-1)), projected per layer.
+    Table(Buf),
+    /// Each layer's projected table for `cap_t` frames (`project_positions`).
+    Projected(&'a [Buf], usize),
+}
+
 pub fn encoder_len(n_mel: usize) -> usize {
     s2_len(s2_len(s2_len(n_mel)))
 }
@@ -115,13 +136,21 @@ pub fn rel_positions(t: usize, d: usize, out: &mut [f32]) {
 impl Encoder {
     /// Buffers for clips up to `cap_mel` frames, in a new arena of `ops`.
     pub fn plan(&self, ops: &mut dyn Ops, cap_mel: usize) -> Result<Plan, EngineError> {
+        self.plan_with(ops, cap_mel, encoder_len(cap_mel))
+    }
+
+    /// Buffers for subsampling up to `cap_mel` frames and for running the
+    /// layers over up to `cap_t` frames (which may be more than `cap_mel`
+    /// subsamples to: a streaming model prepends cached frames).
+    pub fn plan_with(&self, ops: &mut dyn Ops, cap_mel: usize, cap_t: usize) -> Result<Plan, EngineError> {
         let c = self.sub.channels;
         let f1 = s2_len(self.n_mels);
         let f2 = s2_len(f1);
         let f3 = s2_len(f2);
         let t1 = s2_len(cap_mel);
         let t2 = s2_len(t1);
-        let t = s2_len(t2);
+        let t3 = s2_len(t2);
+        let t = if cap_t > t3 { cap_t } else { t3 };
         let d = self.d_model;
         let mut wide = self.d_ff;
         if 3 * d > wide {
@@ -136,8 +165,8 @@ impl Encoder {
                 s1: ops.buffer(a, t1 * f1 * c)?,
                 s2a: ops.buffer(a, t2 * f2 * c)?,
                 s2b: ops.buffer(a, t2 * f2 * c)?,
-                s3a: ops.buffer(a, t * f3 * c)?,
-                s3b: ops.buffer(a, t * f3 * c)?,
+                s3a: ops.buffer(a, t3 * f3 * c)?,
+                s3b: ops.buffer(a, t3 * f3 * c)?,
                 x: ops.buffer(a, t * d)?,
                 x2: ops.buffer(a, t * d)?,
                 h: ops.buffer(a, t * d)?,
@@ -156,10 +185,18 @@ impl Encoder {
     }
 
     /// Queue the encoder for `n_mel` frames already written to `plan.mel`.
-    /// `pos` holds the relative positions for this T (rows T-1 .. -(T-1)).
-    /// Returns T and the buffer that holds the result, [T][d]. `pos` must hold the
-    /// relative positions for T (see `rel_positions`) in `plan.pos_in`.
+    /// `pos` must hold the relative positions for this T (rows T-1 ..
+    /// -(T-1), see `rel_positions`). Returns T and the buffer that holds the
+    /// result, [T][d].
     pub fn run(&self, ops: &mut dyn Ops, plan: &Plan, pos: Buf, n_mel: usize) -> (usize, Buf) {
+        let t = self.subsample(ops, plan, n_mel);
+        let out = self.layers(ops, plan, pos, t);
+        (t, out)
+    }
+
+    /// Queue the subsampling (NeMo's `pre_encode`) of the `n_mel` frames in
+    /// `plan.mel` into `plan.x`, [T][d]. Returns T.
+    pub fn subsample(&self, ops: &mut dyn Ops, plan: &Plan, n_mel: usize) -> usize {
         let s = &self.sub;
         let c = s.channels;
         let f0 = self.n_mels;
@@ -168,14 +205,36 @@ impl Encoder {
         let t1 = s2_len(n_mel);
         let t2 = s2_len(t1);
         let t = s2_len(t2);
-        let d = self.d_model;
         ops.conv2d_s2_relu(plan.mel, plan.s1, n_mel, f0, &s.conv0_w, &s.conv0_b);
         ops.dwconv2d_s2(plan.s1, plan.s2a, t1, f1, c, &s.dw1_w, &s.dw1_b);
         ops.matmul(plan.s2a, &s.pw1_w, Some(&s.pw1_b), plan.s2b, t2 * f2, Act::Relu, 0.0);
         ops.dwconv2d_s2(plan.s2b, plan.s3a, t2, f2, c, &s.dw2_w, &s.dw2_b);
         ops.matmul(plan.s3a, &s.pw2_w, Some(&s.pw2_b), plan.s3b, t * s2_len(f2), Act::Relu, 0.0);
         ops.matmul(plan.s3b, &s.out_w, Some(&s.out_b), plan.x, t, Act::None, 0.0);
+        t
+    }
 
+    /// Queue the conformer layers over the `t` frames in `plan.x`, [T][d].
+    /// Returns the buffer that holds the result (`plan.x` or `plan.x2`).
+    pub fn layers(&self, ops: &mut dyn Ops, plan: &Plan, pos: Buf, t: usize) -> Buf {
+        self.layers_with(ops, plan, Positions::Table(pos), t)
+    }
+
+    /// Project the relative positions for `cap_t` frames (rows `cap_t - 1`
+    /// .. `-(cap_t - 1)` of `pos`) through every layer's position weights
+    /// into `out[layer]`, each [2 cap_t - 1][d]. The projection is row by
+    /// row, so a sequence of `t <= cap_t` frames reads the middle rows
+    /// (see `Positions::Projected`).
+    pub fn project_positions(&self, ops: &mut dyn Ops, pos: Buf, cap_t: usize, out: &[Buf]) {
+        for (l, o) in self.layers.iter().zip(out.iter()) {
+            ops.matmul(pos, &l.pos, None, *o, 2 * cap_t - 1, Act::None, 0.0);
+        }
+    }
+
+    /// As `layers`, with the positions given either as the table (projected
+    /// per layer here) or already projected for `cap_t` frames.
+    pub fn layers_with(&self, ops: &mut dyn Ops, plan: &Plan, pos: Positions, t: usize) -> Buf {
+        let d = self.d_model;
         let dk = d / self.heads;
         let eps = 1e-5;
         let mut cur = plan.x;
@@ -185,24 +244,30 @@ impl Encoder {
             let l = &self.layers[li];
             // Macaron feed-forward 1.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_ff1.gamma, &l.norm_ff1.beta, eps);
-            ops.matmul(plan.h, &l.ff1_up, None, plan.big, t, Act::Silu, 0.0);
-            ops.matmul(plan.big, &l.ff1_down, None, cur, t, Act::None, 0.5);
+            ops.matmul(plan.h, &l.ff1_up, l.ff1_up_b.as_ref(), plan.big, t, Act::Silu, 0.0);
+            ops.matmul(plan.big, &l.ff1_down, l.ff1_down_b.as_ref(), cur, t, Act::None, 0.5);
             // Self-attention with relative positions.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_attn.gamma, &l.norm_attn.beta, eps);
-            ops.matmul(plan.h, &l.qkv, None, plan.big, t, Act::None, 0.0);
-            ops.matmul(pos, &l.pos, None, plan.pos_p, 2 * t - 1, Act::None, 0.0);
-            ops.rel_attention(plan.big, plan.pos_p, &l.bias_u, &l.bias_v, plan.att, t, self.heads, dk, self.att_window);
-            ops.matmul(plan.att, &l.out, None, cur, t, Act::None, 1.0);
+            ops.matmul(plan.h, &l.qkv, l.qkv_b.as_ref(), plan.big, t, Act::None, 0.0);
+            let pos_p = match pos {
+                Positions::Table(table) => {
+                    ops.matmul(table, &l.pos, None, plan.pos_p, 2 * t - 1, Act::None, 0.0);
+                    plan.pos_p
+                }
+                Positions::Projected(per_layer, cap_t) => per_layer[li].view((cap_t - t) * d),
+            };
+            ops.rel_attention(plan.big, pos_p, &l.bias_u, &l.bias_v, plan.att, t, self.heads, dk, self.att_window);
+            ops.matmul(plan.att, &l.out, l.out_b.as_ref(), cur, t, Act::None, 1.0);
             // Convolution module.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_conv.gamma, &l.norm_conv.beta, eps);
-            ops.matmul(plan.h, &l.pw1, None, plan.big, t, Act::None, 0.0);
+            ops.matmul(plan.h, &l.pw1, l.pw1_b.as_ref(), plan.big, t, Act::None, 0.0);
             ops.glu(plan.big, plan.glu, t, d);
             ops.dwconv1d_bn_silu(plan.glu, plan.cv, t, d, &l.dw, &l.bn_scale, &l.bn_shift);
-            ops.matmul(plan.cv, &l.pw2, None, cur, t, Act::None, 1.0);
+            ops.matmul(plan.cv, &l.pw2, l.pw2_b.as_ref(), cur, t, Act::None, 1.0);
             // Macaron feed-forward 2.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_ff2.gamma, &l.norm_ff2.beta, eps);
-            ops.matmul(plan.h, &l.ff2_up, None, plan.big, t, Act::Silu, 0.0);
-            ops.matmul(plan.big, &l.ff2_down, None, cur, t, Act::None, 0.5);
+            ops.matmul(plan.h, &l.ff2_up, l.ff2_up_b.as_ref(), plan.big, t, Act::Silu, 0.0);
+            ops.matmul(plan.big, &l.ff2_down, l.ff2_down_b.as_ref(), cur, t, Act::None, 0.5);
             // Output norm into the other residual buffer, which becomes current.
             ops.layer_norm(cur, other, t, d, &l.norm_out.gamma, &l.norm_out.beta, eps);
             let tmp = cur;
@@ -210,6 +275,7 @@ impl Encoder {
             other = tmp;
             li += 1;
         }
-        (t, cur)
+        cur
     }
 }
+

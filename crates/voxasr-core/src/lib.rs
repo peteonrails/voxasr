@@ -29,15 +29,18 @@
 )]
 
 pub mod conformer;
+pub mod diarize;
 pub mod cpu;
 pub mod extents;
 pub mod gguf;
 pub mod kernels;
+pub mod load;
 pub mod mel;
 pub mod ops;
 pub mod par;
 pub mod parakeet;
 pub mod selftest;
+pub mod sortformer;
 pub mod tdt;
 pub mod v8;
 pub mod wav;

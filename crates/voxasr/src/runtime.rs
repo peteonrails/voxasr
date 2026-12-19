@@ -30,6 +30,7 @@ use voxasr_core::mel::{Frontend, MelConfig};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
 use voxasr_core::parakeet::{self, Parakeet};
+use voxasr_core::sortformer::{self, Sortformer};
 use voxasr_core::tdt::DecodeState;
 use voxasr_vk::ctx::{DeviceCtx, Instance};
 use voxasr_vk::vk::{VkLoader, VkOps, VkWeights};
@@ -239,7 +240,7 @@ impl Runtime {
         let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
         let tl = Instant::now();
         let selected = self.select(choice)?;
-        let (backend, def, device, info) = match selected {
+        let (backend, def, device, info, model_id) = match selected {
             Selected::Cpu => {
                 let src = MmapSource::open(path).map_err(Error::Model)?;
                 let g = gguf::read_header(&src).map_err(Error::Model)?;
@@ -247,14 +248,18 @@ impl Runtime {
                     eprintln!("load: map and parse {:.1} ms", ms(tl));
                 }
                 let mut loader = CpuLoader::new(self.load_par.clone()).with_advise(crate::source::advise_hugepages);
-                let def = parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?;
+                let def = match arch(&g)? {
+                    Arch::Parakeet => Def::Parakeet(parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
+                    Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                };
+                let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
                 if trace {
                     eprintln!("load: weights packed {:.1} ms", ms(tl));
                 }
                 // Unmapping 1.2 GB of populated pages takes tens of ms: do it
                 // off the caller's path.
                 let _ = std::thread::Builder::new().name(String::from("voxasr-unmap")).spawn(move || drop(src));
-                (Backend::Cpu(loader.finish()), def, format!("cpu ({})", self.ks.name), info(&g, g.file_len as u64))
+                (Backend::Cpu(loader.finish()), def, format!("cpu ({})", self.ks.name), info(&g, g.file_len as u64), id)
             }
             Selected::Vulkan(desc) => {
                 // Only the header is read on the host; the tensor data goes
@@ -271,29 +276,44 @@ impl Runtime {
                 if trace {
                     eprintln!("load: bulk weights {:.1} ms", ms(tl));
                 }
-                let def = parakeet::load(&g, &src, &mut loader, host_decoder).map_err(Error::Model)?;
-                let dec = VkTdtWeights::load(&g, &src, &mut loader).map_err(Error::Model)?;
+                let (def, dec) = match arch(&g)? {
+                    Arch::Parakeet => {
+                        let def = parakeet::load(&g, &src, &mut loader, host_decoder).map_err(Error::Model)?;
+                        let dec = VkTdtWeights::load(&g, &src, &mut loader).map_err(Error::Model)?;
+                        (Def::Parakeet(def), Some(dec))
+                    }
+                    Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                };
+                let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
                 if trace {
                     eprintln!("load: model weights {:.1} ms", ms(tl));
                 }
                 let weights = loader.finish();
-                (Backend::Vk { ctx, weights, dec }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()))
+                (Backend::Vk { ctx, weights, dec }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()), id)
             }
         };
         let mut def = def;
         // Local attention: VOXASR_ATT_WINDOW frames (0 = full context).
         if let Some(w) = std::env::var("VOXASR_ATT_WINDOW").ok().and_then(|v| v.parse().ok()) {
-            def.encoder.att_window = w;
+            match &mut def {
+                Def::Parakeet(p) => p.encoder.att_window = w,
+                Def::Sortformer(s) => s.encoder.att_window = w,
+            }
         }
+        let mel = match &def {
+            Def::Parakeet(p) => &p.mel,
+            Def::Sortformer(s) => &s.mel,
+        };
         let frontend = Frontend::new(MelConfig {
-            sample_rate: def.mel.sample_rate,
-            n_fft: def.mel.n_fft,
-            win_length: def.mel.win_length,
-            hop: def.mel.hop,
-            n_mels: def.mel.n_mels,
-            f_min: def.mel.f_min,
-            f_max: def.mel.f_max,
-            preemph: def.mel.preemph,
+            sample_rate: mel.sample_rate,
+            n_fft: mel.n_fft,
+            win_length: mel.win_length,
+            hop: mel.hop,
+            n_mels: mel.n_mels,
+            f_min: mel.f_min,
+            f_max: mel.f_max,
+            preemph: mel.preemph,
+            normalize: mel.normalize,
         })
         .map_err(Error::Model)?;
         // The CPU path always keeps the host head: it decodes there.
@@ -301,7 +321,7 @@ impl Runtime {
         if trace {
             eprintln!("load: frontend {:.1} ms", ms(tl));
         }
-        Ok(Arc::new(Model { device, info, def, frontend, backend, ks: self.ks, par: self.par.clone(), host_decoder, _trim: Trim }))
+        Ok(Arc::new(Model { device, info, model_id, def, frontend, backend, ks: self.ks, par: self.par.clone(), host_decoder, _trim: Trim }))
     }
 }
 
@@ -327,7 +347,10 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
     }
     ModelInfo {
         architecture: g.get_str("general.architecture").unwrap_or("?").to_string(),
-        head: g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
+        head: match g.get_str("general.architecture") {
+            Ok("sortformer") => String::from("diarizer"),
+            _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
+        },
         tensors: g.tensors.len(),
         params,
         file_bytes,
@@ -341,20 +364,41 @@ fn host_decode_env() -> bool {
     std::env::var("VOXASR_HOST_DECODE").map(|v| v == "1").unwrap_or(false)
 }
 
-enum Backend {
+enum Arch {
+    Parakeet,
+    Sortformer,
+}
+
+fn arch(g: &Gguf) -> Result<Arch, Error> {
+    match g.get_str("general.architecture").map_err(Error::Model)? {
+        "parakeet" => Ok(Arch::Parakeet),
+        "sortformer" => Ok(Arch::Sortformer),
+        a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
+    }
+}
+
+/// A model definition, by family.
+pub(crate) enum Def {
+    Parakeet(Parakeet),
+    Sortformer(Sortformer),
+}
+
+pub(crate) enum Backend {
     Cpu(Arc<CpuWeights>),
-    Vk { ctx: Arc<DeviceCtx>, weights: Arc<VkWeights>, dec: VkTdtWeights },
+    Vk { ctx: Arc<DeviceCtx>, weights: Arc<VkWeights>, dec: Option<VkTdtWeights> },
 }
 
 pub struct Model {
     /// "cpu (avx512)" or "vulkan:0 (name)".
     pub device: String,
     pub info: ModelInfo,
-    def: Parakeet,
-    frontend: Frontend,
-    backend: Backend,
-    ks: &'static KernelSet,
-    par: Arc<dyn Parallel>,
+    /// Identity of the model file (`gguf::model_id`), for saved state.
+    pub model_id: u64,
+    pub(crate) def: Def,
+    pub(crate) frontend: Frontend,
+    pub(crate) backend: Backend,
+    pub(crate) ks: &'static KernelSet,
+    pub(crate) par: Arc<dyn Parallel>,
     host_decoder: bool,
     // Last, so it runs after the weights above are freed.
     _trim: Trim,
@@ -391,20 +435,37 @@ impl Model {
     }
 
     pub fn sample_rate(&self) -> usize {
-        self.def.mel.sample_rate
+        self.frontend.cfg.sample_rate
     }
 
-    /// A new session on this model.
+    /// Whether the model transcribes (`session`) or diarizes (`diarizer`).
+    pub fn is_diarizer(&self) -> bool {
+        matches!(self.def, Def::Sortformer(_))
+    }
+
+    /// The Parakeet definition; sessions exist only on Parakeet models.
+    fn parakeet(&self) -> &Parakeet {
+        match &self.def {
+            Def::Parakeet(p) => p,
+            Def::Sortformer(_) => unreachable!("a transcription session on a diarizer"),
+        }
+    }
+
+    /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
+        if !matches!(self.def, Def::Parakeet(_)) {
+            return Err(Error::Model(String::from("this model diarizes; use Model::diarizer")));
+        }
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
             Backend::Vk { ctx, weights, dec } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
+                let Some(dec) = dec else { return Err(Error::Model(String::from("no decoder weights"))) };
                 let st = VkTdtState::new(dec, &mut v)?;
                 SessionOps::Vk(v, st)
             }
         };
-        let state = self.def.head.state();
+        let state = self.parakeet().head.state();
         Ok(Session {
             ops,
             model: self.clone(),
@@ -458,7 +519,7 @@ impl Session {
     /// Size every buffer for clips up to `seconds` long. Cheap to call again
     /// with the same or a shorter length.
     pub fn prepare(&mut self, seconds: f64) -> Result<(), Error> {
-        let samples = (seconds * (self.model.def.mel.sample_rate as f64)) as usize;
+        let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
         let n_mel = self.model.frontend.n_frames(samples);
         self.ensure(n_mel)
     }
@@ -477,7 +538,7 @@ impl Session {
         // Grow by a margin so a slightly longer clip doesn't re-plan.
         let cap = n_mel + n_mel / 4 + 64;
         let model = self.model.clone();
-        let m = &model.def;
+        let m = model.parakeet();
         let t = encoder_len(cap);
         let jh = m.head.joint_hidden;
         let n_mels = m.mel.n_mels;
@@ -512,7 +573,7 @@ impl Session {
     pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
         let t0 = Instant::now();
         let model = self.model.clone();
-        let m = &model.def;
+        let m = model.parakeet();
         let n_mel = model.frontend.n_frames(pcm.len());
         if n_mel < 9 {
             return Err(Error::Audio(String::from("audio too short")));
@@ -553,7 +614,7 @@ impl Session {
             // The encoder batch is still open: the first decoder window joins
             // it, so the whole encoder plus the first step is one submit.
             match (&mut self.ops, &model.backend) {
-                (SessionOps::Vk(v, st), Backend::Vk { dec, .. }) => {
+                (SessionOps::Vk(v, st), Backend::Vk { dec: Some(dec), .. }) => {
                     let mut src = st.source(dec, v, enc_proj, t);
                     let h = &m.head;
                     let tokens = voxasr_core::tdt::greedy(&mut src, t, h.blank, &h.durations, h.max_symbols);

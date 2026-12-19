@@ -271,6 +271,11 @@ impl Runtime {
                 (Backend::Vk { ctx, weights, dec }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()))
             }
         };
+        let mut def = def;
+        // Local attention: VOXASR_ATT_WINDOW frames (0 = full context).
+        if let Some(w) = std::env::var("VOXASR_ATT_WINDOW").ok().and_then(|v| v.parse().ok()) {
+            def.encoder.att_window = w;
+        }
         let frontend = Frontend::new(MelConfig {
             sample_rate: def.mel.sample_rate,
             n_fft: def.mel.n_fft,
@@ -492,7 +497,7 @@ impl Session {
         let d = m.encoder.d_model;
         let t = encoder_len(n_mel);
         let jh = m.head.joint_hidden;
-        let cap_t = (self.pos_table.len() / d + 1) / 2;
+        let cap_t = (self.pos_table.len() / d).div_ceil(2);
         let (plan, enc_proj) = match (&self.plan, self.enc_proj) {
             (Some(p), Some(e)) => (p, e),
             _ => return Err(Error::Engine(EngineError::Failed(String::from("no plan")))),

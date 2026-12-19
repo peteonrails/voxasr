@@ -208,7 +208,8 @@ impl TdtHead {
 
     /// Greedy TDT decoding over `t` frames of `enc_proj` ([t][joint_hidden]).
     pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, ks: &KernelSet, par: &dyn Parallel) -> Vec<usize> {
-        let mut src = CpuJoint { head: self, s, enc_proj, ks, par };
+        let trace = std::env::var("VOXASR_TRACE_DECODE").map(|v| v == "1").unwrap_or(false);
+        let mut src = CpuJoint { head: self, s, enc_proj, ks, par, trace };
         greedy(&mut src, t, self.blank, &self.durations, self.max_symbols)
     }
 }
@@ -271,6 +272,7 @@ pub struct CpuJoint<'a> {
     enc_proj: &'a [f32],
     ks: &'a KernelSet,
     par: &'a dyn Parallel,
+    trace: bool,
 }
 
 impl<'a> JointSource for CpuJoint<'a> {
@@ -320,6 +322,15 @@ impl<'a> JointSource for CpuJoint<'a> {
                 bd = j;
             }
             j += 1;
+        }
+        if self.trace {
+            let mut second = if best == 0 { 1 } else { 0 };
+            for j in 0..n_tok {
+                if j != best && l[j] > l[second] {
+                    second = j;
+                }
+            }
+            eprintln!("decode t={} tok={} second={} margin={:.4}", t, best, second, l[best] - l[second]);
         }
         (best, bd)
     }

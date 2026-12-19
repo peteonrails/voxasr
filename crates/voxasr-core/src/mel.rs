@@ -162,8 +162,13 @@ impl Frontend {
     }
 
     /// Number of feature frames for `n_samples` of audio (centered STFT).
+    ///
+    /// The centered STFT has `n / hop + 1` frames; the last one, which only
+    /// reaches into the padding past the audio, is dropped, as
+    /// transcribe.cpp 0.5.2 does (measured: transcripts of audio cut mid-word
+    /// match only without it).
     pub fn n_frames(&self, n_samples: usize) -> usize {
-        n_samples / self.cfg.hop + 1
+        n_samples / self.cfg.hop
     }
 
     fn fft(&self, re: &mut [f64], im: &mut [f64]) {

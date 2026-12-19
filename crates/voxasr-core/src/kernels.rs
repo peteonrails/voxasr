@@ -468,7 +468,7 @@ pub fn pack_rows(x: &[f32], t: usize, k: usize, rows: usize, b: usize, out: &mut
 
 /// Rows `b * rows ..` of `x` (`[t][k]`) quantized as ggml's Q8_0 does it:
 /// per row and block of 32, `d = max|x| / 127` (rounded to binary16) and
-/// `q = round(x / d)`. Writes `q` (int8 bits) as `[k / 32][rows][32]` and
+/// `q = round_ties_even(x * 127 / max|x|)`. Writes `q` (int8 bits) as `[k / 32][rows][32]` and
 /// `d` as `[k / 32][rows]`; zero rows past `t`.
 pub fn quantize_rows_q8(x: &[f32], t: usize, k: usize, rows: usize, b: usize, q: &mut [u8], d: &mut [f32]) {
     let nb = k / 32;
@@ -491,10 +491,12 @@ pub fn quantize_rows_q8(x: &[f32], t: usize, k: usize, rows: usize, b: usize, q:
                     amax = a;
                 }
             }
+            // ggml's x86 quantizer: d = amax / 127, scale by 127 / amax,
+            // round half to even.
             let dd = amax / 127.0;
-            let id = if dd != 0.0 { 1.0 / dd } else { 0.0 };
+            let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
             for i in 0..32 {
-                let v = (src[i] * id).round() as i32;
+                let v = (src[i] * id).round_ties_even() as i32;
                 qo[i] = v.clamp(-127, 127) as i8 as u8;
             }
             d[blk * rows + j] = f16_to_f32(f32_to_f16(dd));

@@ -39,13 +39,20 @@ const K_ATTENTION_FLASH: u32 = 16;
 const FLASH_T: usize = 128;
 const K_GEMM_BIG4: u32 = 17;
 const K_GEMM_BIG8: u32 = 18;
+const K_GEMM_Q8: u32 = 19;
+const K_GEMM_SMALL16_Q8: u32 = 20;
+const K_GEMM_SMALL32_Q8: u32 = 21;
+const K_GEMM_SMALL64_Q8: u32 = 22;
+const K_GEMM_BIG4_Q8: u32 = 23;
+pub const K_GEMV_Q8: u32 = 24;
+const K_QUANT_Q8: u32 = 25;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
 const CHUNK_BYTES: u64 = 64 << 20;
 pub const ATT_MAX_T: usize = 6144;
 /// Whether matmul takes Q8_0 weights.
-pub const Q8_MATMUL: bool = false;
+pub const Q8_MATMUL: bool = true;
 /// Bytes at the end of a session's staging buffer kept for the decoder.
 pub const DECODE_STAGING: u64 = 64 << 10;
 
@@ -147,7 +154,7 @@ fn repack_q8(parts: &[&[u8]], rows: usize, cols: usize) -> Vec<u8> {
     let mut out = vec![0u8; rows * cols + nb * 2];
     let mut b = 0;
     for part in parts {
-        for blk in part.chunks_exact(34) {
+        for blk in part.as_chunks::<34>().0 {
             out[b * 32..b * 32 + 32].copy_from_slice(&blk[2..34]);
             out[rows * cols + 2 * b] = blk[0];
             out[rows * cols + 2 * b + 1] = blk[1];
@@ -160,7 +167,7 @@ fn repack_q8(parts: &[&[u8]], rows: usize, cols: usize) -> Vec<u8> {
 impl WeightSink for VkLoader {
     fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
         let total: usize = parts.iter().map(|p| p.len()).sum();
-        if cols % 2 != 0 || total != rows * cols * 2 {
+        if !cols.is_multiple_of(2) || total != rows * cols * 2 {
             return Err(EngineError::Failed(String::from("weight_f16: size mismatch")));
         }
         self.upload(parts, rows, cols, DType::F16)
@@ -175,7 +182,7 @@ impl WeightSink for VkLoader {
 
     fn weight_q8_0(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
         let total: usize = parts.iter().map(|p| p.len()).sum();
-        if cols % 32 != 0 || total != rows * cols / 32 * 34 {
+        if !cols.is_multiple_of(32) || total != rows * cols / 32 * 34 {
             return Err(EngineError::Failed(String::from("weight_q8_0: size mismatch")));
         }
         let packed = repack_q8(parts, rows, cols);
@@ -193,7 +200,7 @@ impl WeightSink for VkLoader {
         if file_offset < start || !voxasr_core::extents::range_fits(len as u64, (file_offset - start) as u64, (rows * cols * 2) as u64) {
             return None;
         }
-        if cols % 8 != 0 || (file_offset - start) % 16 != 0 {
+        if !cols.is_multiple_of(8) || !(file_offset - start).is_multiple_of(16) {
             return None;
         }
         let id = self.addrs.len() as u32;
@@ -213,6 +220,8 @@ pub struct VkOps {
     arenas: Vec<Vec<u32>>,
     /// Split-K partials.
     scratch: Option<Buffer>,
+    /// Quantized activations for Q8_0 products.
+    qscratch: Option<Buffer>,
     /// The first failure while recording, returned by the next flush or read.
     error: Option<EngineError>,
     pub gpu_ns: i64,
@@ -231,6 +240,7 @@ impl VkOps {
             bufs: Vec::new(),
             arenas: Vec::new(),
             scratch: None,
+            qscratch: None,
             error: None,
             gpu_ns: 0,
             dispatches: 0,
@@ -282,6 +292,15 @@ impl VkOps {
 
     pub fn waddr(&self, w: &Weight) -> u64 {
         self.weights.addr(w)
+    }
+
+    /// Where a Q8_0 weight's scales start (after its int8 values), else 0.
+    pub fn wscale(&self, w: &Weight) -> u64 {
+        if w.dtype == DType::Q8_0 {
+            self.weights.addr(w) + (w.rows * w.cols) as u64
+        } else {
+            0
+        }
     }
 
     pub fn baddr(&self, b: Buf) -> u64 {
@@ -396,12 +415,8 @@ impl Ops for VkOps {
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
         let n = w.rows;
         let k = w.cols;
-        if !voxasr_core::extents::gemm_fits(x.len, out.len, m, k, n) || m == 0 || k % 8 != 0 {
+        if !voxasr_core::extents::gemm_fits(x.len, out.len, m, k, n) || m == 0 || !k.is_multiple_of(8) {
             self.keep(Err(EngineError::Failed(format!("matmul: bad shape m={} k={} n={}", m, k, n))));
-            return;
-        }
-        if w.dtype == DType::Q8_0 {
-            self.keep(Err(EngineError::Unsupported(String::from("Q8_0 matmul on Vulkan"))));
             return;
         }
         let mut flags: u32 = match act {
@@ -409,8 +424,37 @@ impl Ops for VkOps {
             Act::Relu => 2,
             Act::Silu => 4,
         };
+        // Q8_0: the activations are quantized first, as ggml does (on the
+        // CPU and in its Vulkan integer-dot paths), and the GEMM reads those.
+        let mut xaddr = self.baddr(x);
+        if w.dtype == DType::Q8_0 {
+            let need = (m * k * 4) as u64;
+            if self.qscratch.as_ref().map(|s| s.size < need).unwrap_or(true) {
+                if self.stream.recording() {
+                    if let Err(e) = self.flush() {
+                        self.keep(Err(e));
+                        return;
+                    }
+                }
+                match self.ctx.buffer(need, false) {
+                    Ok(b) => self.qscratch = Some(b),
+                    Err(e) => {
+                        self.keep(Err(e));
+                        return;
+                    }
+                }
+            }
+            let qa = self.qscratch.as_ref().map(|s| s.addr).unwrap_or(0);
+            let mut q: Vec<u32> = Vec::with_capacity(6);
+            push_addr(&mut q, xaddr);
+            push_addr(&mut q, qa);
+            q.push(m as u32);
+            q.push(k as u32);
+            self.dispatch(K_QUANT_Q8, &q, ceil_div(m * k / 32, 256), 1, 1, (m * k) as f64);
+            xaddr = qa;
+        }
         let mut p: Vec<u32> = Vec::with_capacity(17);
-        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, xaddr);
         push_addr(&mut p, self.waddr(w));
         push_addr(&mut p, self.baddr(out));
         match bias {
@@ -423,9 +467,11 @@ impl Ops for VkOps {
         if accumulate != 0.0 {
             flags |= 8;
         }
-        let small = w.dtype == DType::F16 && m <= SMALL_M;
-        let big = w.dtype == DType::F16 && m >= self.big_m;
-        let big_tn = self.big_tn;
+        let q8 = w.dtype == DType::Q8_0;
+        let small = (w.dtype == DType::F16 || q8) && m <= SMALL_M;
+        let big = (w.dtype == DType::F16 || q8) && m >= self.big_m;
+        // The Q8_0 large-M kernel exists for TN = 4 only.
+        let big_tn = if q8 { 4 } else { self.big_tn };
         let (col_tile, row_tile, k_quantum) = if small {
             (64, m, 128)
         } else if big {
@@ -476,21 +522,36 @@ impl Ops for VkOps {
         p.push(n as u32);
         p.push(kchunk as u32);
         p.push(accumulate.to_bits());
+        // bscale: an 8-byte aligned uvec2 after alpha.
+        p.push(0);
+        let sa = self.wscale(w);
+        push_addr(&mut p, sa);
         let macs = (m * n * k) as f64;
         if big {
-            let kernel = if big_tn == 8 { K_GEMM_BIG8 } else { K_GEMM_BIG4 };
+            let kernel = if q8 {
+                K_GEMM_BIG4_Q8
+            } else if big_tn == 8 {
+                K_GEMM_BIG8
+            } else {
+                K_GEMM_BIG4
+            };
             self.dispatch(kernel, &p, ceil_div(n, 16 * big_tn), ceil_div(m, 128), splits as u32, macs);
         } else if small {
-            let kernel = if m <= 16 {
-                K_GEMM_SMALL16
-            } else if m <= 32 {
-                K_GEMM_SMALL32
-            } else {
-                K_GEMM_SMALL64
+            let kernel = match (m <= 16, m <= 32, q8) {
+                (true, _, false) => K_GEMM_SMALL16,
+                (false, true, false) => K_GEMM_SMALL32,
+                (false, false, false) => K_GEMM_SMALL64,
+                (true, _, true) => K_GEMM_SMALL16_Q8,
+                (false, true, true) => K_GEMM_SMALL32_Q8,
+                (false, false, true) => K_GEMM_SMALL64_Q8,
             };
             self.dispatch(kernel, &p, ceil_div(n, 64), 1, splits as u32, macs);
         } else {
-            let kernel = if w.dtype == DType::F16 { K_GEMM_F16 } else { K_GEMM_F32 };
+            let kernel = match w.dtype {
+                DType::F16 => K_GEMM_F16,
+                DType::Q8_0 => K_GEMM_Q8,
+                DType::F32 => K_GEMM_F32,
+            };
             self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32, macs);
         }
         if splits > 1 {
@@ -559,7 +620,7 @@ impl Ops for VkOps {
         self.dispatch(K_DWCONV1D, &p, ceil_div(t * c, 256), 1, 1, (t * c * w.cols) as f64);
     }
 
-    fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize) {
+    fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, window: usize) {
         use voxasr_core::extents::fits;
         let d = heads * dk;
         if t == 0 || t > ATT_MAX_T || dk > 256 {
@@ -579,7 +640,9 @@ impl Ops for VkOps {
         p.push(t as u32);
         p.push(heads as u32);
         p.push(dk as u32);
-        let macs = (3 * t * t * d) as f64;
+        p.push(window as u32);
+        let span = if window > 0 { (2 * window + 1).min(t) } else { t };
+        let macs = (3 * t * span * d) as f64;
         if dk == 128 && t >= FLASH_T {
             self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1, macs);
         } else {

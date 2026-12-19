@@ -6,7 +6,14 @@
 //! checks that the OS saves the wide registers) confirms the processor runs
 //! it. Release check: zmm instructions appear only in `avx512`.
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+// The kernels index fixed-size register arrays by row; the fast exp's
+// constants are deliberate.
+#![allow(clippy::needless_range_loop, clippy::approx_constant, clippy::manual_is_multiple_of)]
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 
 use voxasr_core::kernels::KernelSet;
 
@@ -34,6 +41,16 @@ pub fn detect() -> Features {
 /// The kernel sets this processor can run, best first (the portable set,
 /// in `voxasr_core::kernels::PORTABLE`, is not listed).
 pub fn kernel_sets() -> Vec<&'static KernelSet> {
-    let v: Vec<&'static KernelSet> = Vec::new();
+    let mut v: Vec<&'static KernelSet> = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = detect();
+        if f.avx512 {
+            v.push(if f.avx512_vnni { &avx512::SET } else { &avx512::SET_NO_VNNI });
+        }
+        if f.avx2_fma_f16c {
+            v.push(&avx2::SET);
+        }
+    }
     v
 }

@@ -9,6 +9,13 @@ use crate::mel::MelConfig;
 use crate::ops::{DType, Weight, WeightSink};
 use crate::tdt::{Lstm, PackedF32, TdtHead};
 
+/// Local attention for full-context Parakeet models: keys within 256
+/// encoder frames (20.5 s) of each query. NeMo's long-form setting for these
+/// models (`rel_pos_local_attn` with context [256, 256]); it changes nothing
+/// up to 257 frames, and it is what transcribe.cpp 0.5.2's transcripts
+/// show on longer clips (measured, see PROVENANCE.md).
+pub const DEFAULT_ATT_WINDOW: usize = 256;
+
 pub struct Parakeet {
     pub encoder: Encoder,
     pub joint_enc_w: Weight,
@@ -288,7 +295,7 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_hea
         return Err(String::from("vocabulary size does not match the predictor"));
     }
     Ok(Parakeet {
-        encoder: Encoder { d_model: d, heads, d_ff, n_mels, sub, layers },
+        encoder: Encoder { att_window: DEFAULT_ATT_WINDOW, d_model: d, heads, d_ff, n_mels, sub, layers },
         joint_enc_w,
         joint_enc_b,
         head,
@@ -334,8 +341,5 @@ pub fn detokenize(vocab: &[String], tokens: &[usize]) -> String {
         trimmed.push(out[i]);
         i += 1;
     }
-    match String::from_utf8(trimmed) {
-        Ok(s) => s,
-        Err(_) => String::new(),
-    }
+    String::from_utf8(trimmed).unwrap_or_default()
 }

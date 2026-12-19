@@ -1,0 +1,45 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#define B_Q8 1
+#include "common.glsl"
+// gemv_f16 for Q8_0 weights: y[b][n] = act(sum_k W[n][k] * x[b][k] + bias[n])
+// for b < B (B <= 8), W int8 [N][K] with one f16 scale per 32 (at `scale`).
+// 8 lanes per row walk K four values at a time, so each step of the eight
+// lanes is one block of 32 and one scale.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 w; uvec2 x; uvec2 y; uvec2 bias; uint N; uint K; uint B; uint flags; uvec2 scale; } p;
+shared float xs[5120];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    FBuf X = FBuf(p.x);
+    for (uint i = tid; i < p.B * p.K; i += 256u) xs[i] = X.v[i];
+    barrier();
+    uint n = gl_WorkGroupID.x * 32u + (tid >> 3u);
+    uint lane = tid & 7u;
+    float acc[8];
+    for (uint b = 0u; b < 8u; b++) acc[b] = 0.0;
+    if (n < p.N) {
+        UBuf W = UBuf(p.w);
+        for (uint k4 = lane; k4 < p.K / 4u; k4 += 8u) {
+            uint k = 4u * k4;
+            uint idx = n * p.K + k;
+            vec4 w = i8x4(W.v[idx >> 2u]) * q8_scale(p.scale, idx);
+            for (uint b = 0u; b < p.B; b++) {
+                uint at = b * p.K + k;
+                acc[b] = fma(w.x, xs[at], fma(w.y, xs[at + 1u], fma(w.z, xs[at + 2u], fma(w.w, xs[at + 3u], acc[b]))));
+            }
+        }
+    }
+    FBuf Y = FBuf(p.y);
+    for (uint b = 0u; b < 8u; b++) {
+        if (b >= p.B) break;
+        float s = subgroupClusteredAdd(acc[b], 8u);
+        if (lane == 0u && n < p.N) {
+            if ((p.flags & 1u) != 0u) s += FBuf(p.bias).v[n];
+            if ((p.flags & 2u) != 0u) s = max(s, 0.0);
+            Y.v[b * p.N + n] = s;
+        }
+    }
+}

@@ -106,7 +106,7 @@ fn worker(s: Arc<Shared>) {
         while s.epoch.load(Ordering::Acquire) == seen && !s.stop.load(Ordering::Acquire) {
             std::hint::spin_loop();
             spins = spins.wrapping_add(1);
-            if spins % 1024 == 0 && start.elapsed() >= s.spin {
+            if spins.is_multiple_of(1024) && start.elapsed() >= s.spin {
                 let mut g = match s.park.lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),

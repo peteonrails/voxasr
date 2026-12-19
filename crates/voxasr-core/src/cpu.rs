@@ -137,7 +137,7 @@ impl WeightSink for CpuLoader {
         if !packs(rows, cols) {
             let mut v = Vec::with_capacity(rows * cols);
             for part in parts {
-                for h in part.chunks_exact(2) {
+                for h in part.as_chunks::<2>().0 {
                     v.push(kernels::f16_to_f32((h[0] as u16) | ((h[1] as u16) << 8)));
                 }
             }
@@ -179,7 +179,7 @@ impl WeightSink for CpuLoader {
             let mut scratch = Vec::new();
             let bytes = concat_range(parts, 0, total, &mut scratch).to_vec();
             let mut v = Vec::with_capacity(rows * cols);
-            for blk in bytes.chunks_exact(34) {
+            for blk in bytes.as_chunks::<34>().0 {
                 let d = kernels::f16_to_f32((blk[0] as u16) | ((blk[1] as u16) << 8));
                 for &q in &blk[2..] {
                     v.push(d * (q as i8 as f32));
@@ -233,6 +233,8 @@ pub struct CpuOps {
     xpack: Vec<f32>,
     xq: Vec<u8>,
     xd: Vec<f32>,
+    /// Keys, positions and values packed per head for attention.
+    attn: Vec<f32>,
     profile: bool,
     prof_names: Vec<&'static str>,
     prof_ms: Vec<f64>,
@@ -251,6 +253,7 @@ impl CpuOps {
             xpack: Vec::new(),
             xq: Vec::new(),
             xd: Vec::new(),
+            attn: Vec::new(),
             profile: std::env::var("VOXASR_PROFILE").map(|v| v == "1").unwrap_or(false),
             prof_names: Vec::new(),
             prof_ms: Vec::new(),
@@ -705,22 +708,27 @@ impl Ops for CpuOps {
         self.note("dwconv1d_bn_silu", t0);
     }
 
-    fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize) {
+    fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, window: usize) {
         let t0 = self.clock();
         let d = heads * dk;
         let weights = self.weights.clone();
         let (uu, vv) = (weights.rows(u), weights.rows(v));
         let ks = self.ks;
         let par = self.par.clone();
-        let parts = self.parts(t, t * t * d);
         let mut o = self.take(out);
-        {
+        if dk % (PANEL * ks.block_panels) != 0 {
+            // Head widths the block kernel can't tile: one row at a time.
+            let parts = self.parts(t, t * t * d);
             let q = &self.bufs[qkv.id as usize][qkv.off..];
             let p = &self.bufs[pos.id as usize][pos.off..];
             rows_mut(par.as_ref(), &mut o[..t * d], d, t, parts, &|first, chunk| {
                 let rows = chunk.len() / d;
-                rel_attention_rows(ks, q, p, uu, vv, t, heads, dk, first, rows, chunk);
+                rel_attention_rows(ks, q, p, uu, vv, t, heads, dk, window, first, rows, chunk);
             });
+        } else {
+            let q = &self.bufs[qkv.id as usize][qkv.off..];
+            let p = &self.bufs[pos.id as usize][pos.off..];
+            rel_attention_blocks(ks, par.as_ref(), &mut self.attn, q, p, uu, vv, t, heads, dk, window, &mut o[..t * d]);
         }
         self.give(out, o);
         self.note("rel_attention", t0);
@@ -880,9 +888,193 @@ pub fn layer_norm_rows(x: &[f32], rows: usize, cols: usize, gamma: &[f32], beta:
     }
 }
 
+/// Panels of `n` rows of `src` (row `j` at `src[j * stride..][..width]`),
+/// `[np][width][16]`, zero rows past `n`: the layout `block_f32` reads.
+fn pack_strided(src: &[f32], stride: usize, n: usize, width: usize, np: usize, out: &mut [f32]) {
+    for p in 0..np {
+        let panel = &mut out[p * width * PANEL..(p + 1) * width * PANEL];
+        for l in 0..PANEL {
+            let j = p * PANEL + l;
+            if j < n {
+                let row = &src[j * stride..j * stride + width];
+                for e in 0..width {
+                    panel[e * PANEL + l] = row[e];
+                }
+            } else {
+                for e in 0..width {
+                    panel[e * PANEL + l] = 0.0;
+                }
+            }
+        }
+    }
+}
+
+/// Relative-position attention as block products, per head and block of
+/// query rows (the rows of `ks.block_rows`):
+/// - scores: (q + u) against the head's keys, packed as panels;
+/// - positions: (q + v) against the rows of `pos` the block needs, packed
+///   as panels, then shifted into place (`p[T-1-i+j]`, Transformer-XL's skew,
+///   as an index rather than a copy of the score matrix);
+/// - values: the softmax numerators against the head's values.
+///
+/// With a window, each block touches only the keys within `window` of its
+/// rows, so long clips cost O(T * window) rather than O(T^2).
+///
+/// Every score is `(qu . k + qv . p) * scale` and every output
+/// `(sum_j e_j v_j) / sum_j e_j`, as `rel_attention_rows` computes them; the
+/// dot products' summation order is the block kernel's.
+#[allow(clippy::too_many_arguments)]
+pub fn rel_attention_blocks(ks: &KernelSet, par: &dyn Parallel, pack: &mut Vec<f32>, qkv: &[f32], pos: &[f32], u: &[f32], vb: &[f32], t: usize, heads: usize, dk: usize, window: usize, out: &mut [f32]) {
+    let d = heads * dk;
+    let stride = 3 * d;
+    let r = ks.block_rows;
+    let bp = ks.block_panels;
+    let group = PANEL * bp;
+    let round = |n: usize| ((n + PANEL - 1) / PANEL + bp - 1) / bp * bp;
+    let np_k = round(t);
+    let np_p = round(2 * t - 1);
+    let np_v = dk / PANEL;
+    let per_head = np_k * dk * PANEL + np_p * dk * PANEL + np_v * t * PANEL;
+    pack.resize(heads * per_head, 0.0);
+    {
+        let slots = Slots::new(&mut pack[..], &vec![per_head; heads]);
+        par.run(heads, &|h| {
+            let Some(hp) = slots.take(h) else { return };
+            let (kp, rest) = hp.split_at_mut(np_k * dk * PANEL);
+            let (pp, vp) = rest.split_at_mut(np_p * dk * PANEL);
+            pack_strided(&qkv[d + h * dk..], stride, t, dk, np_k, kp);
+            pack_strided(&pos[h * dk..], d, 2 * t - 1, dk, np_p, pp);
+            // Value panels: panel q holds features 16q.. of every frame.
+            for q in 0..np_v {
+                let panel = &mut vp[q * t * PANEL..(q + 1) * t * PANEL];
+                for j in 0..t {
+                    let at = j * stride + 2 * d + h * dk + q * PANEL;
+                    panel[j * PANEL..(j + 1) * PANEL].copy_from_slice(&qkv[at..at + PANEL]);
+                }
+            }
+        });
+    }
+    let pack: &[f32] = pack;
+    let w = if window == 0 || window >= t { t } else { window };
+    let nqb = (t + r - 1) / r;
+    let scale = 1.0 / (dk as f32).sqrt();
+    let pieces = Slots::new(out, &vec![r * d; nqb]);
+    let tile = r * group;
+    par.run(heads * nqb, &|job| {
+        let h = job / nqb;
+        let qb = job % nqb;
+        let i0 = qb * r;
+        let rows = r.min(t - i0);
+        let i1 = i0 + rows - 1;
+        let hp = &pack[h * per_head..(h + 1) * per_head];
+        let kp = &hp[..np_k * dk * PANEL];
+        let pp = &hp[np_k * dk * PANEL..(np_k + np_p) * dk * PANEL];
+        let vp = &hp[(np_k + np_p) * dk * PANEL..];
+        // Keys the block's rows can see: [j_lo, j_hi), in whole panel groups.
+        let j_lo = i0.saturating_sub(w);
+        let j_hi = (i1 + w + 1).min(t);
+        let pk0 = j_lo / group * bp;
+        let pk1 = ((j_hi + group - 1) / group * bp).min(np_k);
+        // Position rows they need: m = T-1-i+j for those rows and keys.
+        let m_lo = t - 1 - i1 + j_lo;
+        let m_hi = t - 1 - i0 + (j_hi - 1);
+        let pp0 = m_lo / group * bp;
+        let pp1 = (m_hi / group * bp + bp).min(np_p);
+        SCRATCH.with(|sc| {
+            let mut sc = sc.borrow_mut();
+            let [buf, xb] = &mut *sc;
+            let sk = (pk1 - pk0) * PANEL;
+            let sp = (pp1 - pp0) * PANEL;
+            let nk = j_hi - j_lo;
+            xb.clear();
+            xb.resize(2 * dk * r + nk * r + nk + rows * dk + bp * nk * PANEL, 0.0);
+            let (xu, rest) = xb.split_at_mut(dk * r);
+            let (xv, rest) = rest.split_at_mut(dk * r);
+            let (xp, rest) = rest.split_at_mut(nk * r);
+            let (e, rest) = rest.split_at_mut(nk);
+            let (ov, vs) = rest.split_at_mut(rows * dk);
+            // Query blocks [dk][r]: q + u and q + v (zero past the last row).
+            for j in 0..rows {
+                let qrow = &qkv[(i0 + j) * stride + h * dk..(i0 + j) * stride + (h + 1) * dk];
+                for c in 0..dk {
+                    xu[c * r + j] = qrow[c] + u[h * dk + c];
+                    xv[c * r + j] = qrow[c] + vb[h * dk + c];
+                }
+            }
+            buf.clear();
+            buf.resize(r * sk + r * sp + tile, 0.0);
+            let (s_k, rest) = buf.split_at_mut(r * sk);
+            let (s_p, y) = rest.split_at_mut(r * sp);
+            for p in (pk0..pk1).step_by(bp) {
+                y.fill(0.0);
+                (ks.block_f32)(xu, &kp[p * dk * PANEL..(p + bp) * dk * PANEL], y);
+                let c0 = (p - pk0) * PANEL;
+                for j in 0..r {
+                    s_k[j * sk + c0..j * sk + c0 + group].copy_from_slice(&y[j * group..(j + 1) * group]);
+                }
+            }
+            for p in (pp0..pp1).step_by(bp) {
+                y.fill(0.0);
+                (ks.block_f32)(xv, &pp[p * dk * PANEL..(p + bp) * dk * PANEL], y);
+                let c0 = (p - pp0) * PANEL;
+                for j in 0..r {
+                    s_p[j * sp + c0..j * sp + c0 + group].copy_from_slice(&y[j * group..(j + 1) * group]);
+                }
+            }
+            // Softmax numerators per row over its own window, packed for the
+            // value product as [nk][r] (zero outside the row's window).
+            let mut inv = [0.0f32; 16];
+            xp.fill(0.0);
+            for j in 0..rows {
+                let i = i0 + j;
+                let lo = i.saturating_sub(w);
+                let hi = (i + w + 1).min(t);
+                let ek = &mut e[..hi - lo];
+                let mut mx = f32::NEG_INFINITY;
+                for (c, slot) in ek.iter_mut().enumerate() {
+                    let jj = lo + c;
+                    let v = (s_k[j * sk + jj - pk0 * PANEL] + s_p[j * sp + (t - 1 - i + jj) - pp0 * PANEL]) * scale;
+                    *slot = v;
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let total = (ks.exp_sum)(ek, mx);
+                inv[j] = 1.0 / total;
+                for (c, &v) in ek.iter().enumerate() {
+                    xp[(lo + c - j_lo) * r + j] = v;
+                }
+            }
+            // Values: y[r][16 bp] per group of value panels, into ov [rows][dk].
+            for q in (0..np_v).step_by(bp) {
+                // The groups' rows j_lo..j_hi, as bp consecutive panels.
+                for b in 0..bp {
+                    let src = &vp[(q + b) * t * PANEL + j_lo * PANEL..(q + b) * t * PANEL + j_hi * PANEL];
+                    vs[b * nk * PANEL..(b + 1) * nk * PANEL].copy_from_slice(src);
+                }
+                y.fill(0.0);
+                (ks.block_f32)(xp, &vs[..bp * nk * PANEL], y);
+                for j in 0..rows {
+                    let dst = &mut ov[j * dk + q * PANEL..j * dk + (q + bp) * PANEL];
+                    let src = &y[j * group..(j + 1) * group];
+                    for c in 0..group {
+                        dst[c] = src[c] * inv[j];
+                    }
+                }
+            }
+            let mut piece = pieces.lock(qb);
+            let Some(piece) = piece.as_mut() else { return };
+            for j in 0..rows {
+                piece[j * d + h * dk..j * d + (h + 1) * dk].copy_from_slice(&ov[j * dk..(j + 1) * dk]);
+            }
+        });
+    });
+}
+
 /// Relative-position attention for query rows `i0 .. i0 + rows` (see Ops::rel_attention).
 #[allow(clippy::too_many_arguments)]
-pub fn rel_attention_rows(ks: &KernelSet, qkv: &[f32], pos: &[f32], u: &[f32], vb: &[f32], t: usize, heads: usize, dk: usize, i0: usize, rows: usize, out: &mut [f32]) {
+pub fn rel_attention_rows(ks: &KernelSet, qkv: &[f32], pos: &[f32], u: &[f32], vb: &[f32], t: usize, heads: usize, dk: usize, window: usize, i0: usize, rows: usize, out: &mut [f32]) {
+    let w = if window == 0 || window >= t { t } else { window };
     let d = heads * dk;
     let stride = 3 * d;
     let scale = 1.0 / (dk as f32).sqrt();
@@ -898,8 +1090,9 @@ pub fn rel_attention_rows(ks: &KernelSet, qkv: &[f32], pos: &[f32], u: &[f32], v
                 qu[e] = q[e] + u[h * dk + e];
                 qv[e] = q[e] + vb[h * dk + e];
             }
+            let (lo, hi) = (i.saturating_sub(w), (i + w + 1).min(t));
             let mut mx = f32::NEG_INFINITY;
-            for j in 0..t {
+            for j in lo..hi {
                 let kb = j * stride + d + h * dk;
                 let pb = (t - 1 - i + j) * d + h * dk;
                 let s = ((ks.dot)(&qu, &qkv[kb..kb + dk]) + (ks.dot)(&qv, &pos[pb..pb + dk])) * scale;
@@ -908,15 +1101,45 @@ pub fn rel_attention_rows(ks: &KernelSet, qkv: &[f32], pos: &[f32], u: &[f32], v
                     mx = s;
                 }
             }
-            let total = (ks.exp_sum)(&mut sc, mx);
+            let total = (ks.exp_sum)(&mut sc[lo..hi], mx);
             acc.fill(0.0);
-            for j in 0..t {
+            for j in lo..hi {
                 let vbase = j * stride + 2 * d + h * dk;
                 (ks.axpy)(sc[j], &qkv[vbase..vbase + dk], &mut acc);
             }
             let inv = 1.0 / total;
             for e in 0..dk {
                 out[r * d + h * dk + e] = acc[e] * inv;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::PORTABLE;
+    use crate::par::Scoped;
+    use crate::selftest::{rel_err, Rng};
+
+    #[test]
+    fn attention_blocks_match_rows() {
+        let (heads, dk) = (4usize, 32usize);
+        let d = heads * dk;
+        for &t in [1usize, 2, 7, 13, 37, 70].iter() {
+            let mut rng = Rng::new(t as u64);
+            let qkv = rng.fill(t * 3 * d, 1.0);
+            let pos = rng.fill((2 * t - 1) * d, 1.0);
+            let u = rng.fill(d, 0.1);
+            let v = rng.fill(d, 0.1);
+            let mut a = vec![0.0f32; t * d];
+            let mut b = vec![0.0f32; t * d];
+            for &w in [0usize, 1, 5, 20].iter() {
+                rel_attention_rows(&PORTABLE, &qkv, &pos, &u, &v, t, heads, dk, w, 0, t, &mut a);
+                let mut pack = Vec::new();
+                rel_attention_blocks(&PORTABLE, &Scoped(3), &mut pack, &qkv, &pos, &u, &v, t, heads, dk, w, &mut b);
+                let e = rel_err(&a, &b);
+                assert!(e < 1e-5, "t={} window={} rel err {}", t, w, e);
             }
         }
     }

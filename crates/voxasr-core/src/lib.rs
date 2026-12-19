@@ -7,6 +7,26 @@
 //! implement, and the portable CPU backend whose kernels are the reference
 //! every other kernel set is checked against.
 #![forbid(unsafe_code)]
+// The core keeps Rattle's subset in view: explicit index loops, no iterator
+// adaptors in hot code, wide kernel signatures. These lints argue against
+// that style, not against correctness. The fast exp's ln 2 / log2(e)
+// constants are deliberate (the polynomial was fitted to them).
+#![allow(
+    clippy::needless_range_loop,
+    clippy::manual_div_ceil,
+    clippy::manual_is_multiple_of,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::int_plus_one,
+    clippy::manual_swap,
+    clippy::should_implement_trait,
+    clippy::len_without_is_empty,
+    clippy::manual_clamp,
+    clippy::assign_op_pattern,
+    clippy::approx_constant,
+    clippy::manual_memcpy,
+    clippy::unwrap_or_default
+)]
 
 pub mod conformer;
 pub mod cpu;

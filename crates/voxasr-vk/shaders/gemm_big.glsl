@@ -1,4 +1,4 @@
-// Large-M GEMM, B f16: C[m][n] (= or +=) act(sum_k A[m][k] * B[n][k] + bias[n]).
+// Large-M GEMM, B f16 (or Q8_0 with B_Q8): C[m][n] (= or +=) act(sum_k A[m][k] * B[n][k] + bias[n]).
 // 128 x (16*TN) output tile per workgroup, 256 threads as 16 x 16, each
 // owning 8 rows (8*ty..) and TN columns (TN*tx..): per k step it reads two
 // vec4 of A and TN/4 vec4 of B from shared memory for 8*TN FMAs. K goes 32
@@ -13,6 +13,7 @@ layout(push_constant) uniform P {
     uint M; uint N; uint K; uint flags;
     uint lda; uint ldb; uint ldc; uint kchunk;
     float alpha;
+    uvec2 bscale;   // Q8_0: the scales (B then holds the int8 values)
 } p;
 
 const uint BN = 16u * TN;
@@ -21,7 +22,15 @@ shared vec4 Bs[32][BN / 4u];
 
 // A: thread loads row tid >> 1, k 16 * (tid & 1) .. +16 (four vec4).
 // B: thread loads rows (tid >> 2) + 64 * r, k 8 * (tid & 3) .. +8, r < TN / 4.
-void load_tile(uint m0, uint n0, uint k0, uint kend, out vec4 a[4], out uvec4 b[TN / 4u]) {
+#ifdef B_Q8
+#define BRAW vec4
+#define NRAW (TN / 2u)
+#else
+#define BRAW uvec4
+#define NRAW (TN / 4u)
+#endif
+
+void load_tile(uint m0, uint n0, uint k0, uint kend, out vec4 a[4], out BRAW b[NRAW]) {
     uint tid = gl_LocalInvocationID.x;
     uint row = tid >> 1u;
     uint gk = k0 + 16u * (tid & 1u);
@@ -30,15 +39,24 @@ void load_tile(uint m0, uint n0, uint k0, uint kend, out vec4 a[4], out uvec4 b[
     for (uint q = 0u; q < 4u; q++) {
         a[q] = (gm < p.M && gk + 4u * q < kend) ? A.v[(gm * p.lda + gk + 4u * q) >> 2u] : vec4(0.0);
     }
-    U4Buf B = U4Buf(p.b);
     uint bk = k0 + 8u * (tid & 3u);
+#ifdef B_Q8
+    for (uint r = 0u; r < TN / 4u; r++) {
+        uint gn = n0 + (tid >> 2u) + 64u * r;
+        b[2u * r] = vec4(0.0);
+        b[2u * r + 1u] = vec4(0.0);
+        if (gn < p.N && bk < kend) load_q8(p.b, p.bscale, gn * p.ldb + bk, b[2u * r], b[2u * r + 1u]);
+    }
+#else
+    U4Buf B = U4Buf(p.b);
     for (uint r = 0u; r < TN / 4u; r++) {
         uint gn = n0 + (tid >> 2u) + 64u * r;
         b[r] = (gn < p.N && bk < kend) ? B.v[(gn * p.ldb + bk) >> 3u] : uvec4(0u);
     }
+#endif
 }
 
-void store_tile(vec4 a[4], uvec4 b[TN / 4u]) {
+void store_tile(vec4 a[4], BRAW b[NRAW]) {
     uint tid = gl_LocalInvocationID.x;
     uint row = tid >> 1u;
     uint kq = 16u * (tid & 1u);
@@ -46,6 +64,15 @@ void store_tile(vec4 a[4], uvec4 b[TN / 4u]) {
         for (uint e = 0u; e < 4u; e++) As[kq + 4u * q + e][row >> 2u][row & 3u] = a[q][e];
     }
     uint bk = 8u * (tid & 3u);
+#ifdef B_Q8
+    for (uint r = 0u; r < TN / 4u; r++) {
+        uint br = (tid >> 2u) + 64u * r;
+        for (uint e = 0u; e < 4u; e++) {
+            Bs[bk + e][br >> 2u][br & 3u] = b[2u * r][e];
+            Bs[bk + 4u + e][br >> 2u][br & 3u] = b[2u * r + 1u][e];
+        }
+    }
+#else
     for (uint r = 0u; r < TN / 4u; r++) {
         uint br = (tid >> 2u) + 64u * r;
         vec2 h0 = unpackHalf2x16(b[r].x);
@@ -61,6 +88,7 @@ void store_tile(vec4 a[4], uvec4 b[TN / 4u]) {
         Bs[bk + 6u][br >> 2u][br & 3u] = h3.x;
         Bs[bk + 7u][br >> 2u][br & 3u] = h3.y;
     }
+#endif
 }
 
 void main() {
@@ -76,7 +104,7 @@ void main() {
     uint kbeg = gl_WorkGroupID.z * p.kchunk;
     uint kend = min(p.K, kbeg + p.kchunk);
     vec4 a[4];
-    uvec4 b[TN / 4u];
+    BRAW b[NRAW];
     load_tile(m0, n0, kbeg, kend, a, b);
     for (uint k0 = kbeg; k0 < kend; k0 += 32u) {
         barrier();

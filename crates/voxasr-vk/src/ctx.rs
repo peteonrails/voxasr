@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use voxasr_core::ops::EngineError;
 
-pub const KERNEL_NAMES: [&str; 19] = [
+pub const KERNEL_NAMES: [&str; 26] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -45,9 +45,16 @@ pub const KERNEL_NAMES: [&str; 19] = [
     "attention_flash",
     "gemm_big4",
     "gemm_big8",
+    "gemm_q8",
+    "gemm_small16_q8",
+    "gemm_small32_q8",
+    "gemm_small64_q8",
+    "gemm_big4_q8",
+    "gemv_q8",
+    "quant_q8",
 ];
 
-const SPIRV: [&[u8]; 19] = [
+const SPIRV: [&[u8]; 26] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -67,6 +74,13 @@ const SPIRV: [&[u8]; 19] = [
     include_bytes!("../spv/attention_flash.spv"),
     include_bytes!("../spv/gemm_big4.spv"),
     include_bytes!("../spv/gemm_big8.spv"),
+    include_bytes!("../spv/gemm_q8.spv"),
+    include_bytes!("../spv/gemm_small16_q8.spv"),
+    include_bytes!("../spv/gemm_small32_q8.spv"),
+    include_bytes!("../spv/gemm_small64_q8.spv"),
+    include_bytes!("../spv/gemm_big4_q8.spv"),
+    include_bytes!("../spv/gemv_q8.spv"),
+    include_bytes!("../spv/quant_q8.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;

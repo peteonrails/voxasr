@@ -104,7 +104,24 @@ fn report(name: &str, reference: &Outputs, other: &Outputs) -> bool {
     for (case, err, tol) in selftest::compare(reference, other) {
         let pass = err <= tol;
         ok &= pass;
-        println!("  {:<28} max rel err {:.2e}  {}", case, err, if pass { "ok" } else { "FAIL" });
+        println!("  {:<34} max rel err {:.2e}  {}", case, err, if pass { "ok" } else { "FAIL" });
+    }
+    ok
+}
+
+/// The GPU quantizes activations for Q8_0 products in a pass of its own
+/// (division on the GPU may round its last bit differently, which can tip a
+/// value's rounding), so its Q8_0 output is checked against the reference's
+/// quantized product at a tighter bound than the case's own: within the
+/// quantization step of a rare tipped value.
+fn report_q8_dequantized(reference: &Outputs, gpu: &Outputs) -> bool {
+    let mut ok = true;
+    for (name, rv, _) in reference.iter().filter(|c| c.0.starts_with("matmul q8_0 m=")) {
+        let Some(g) = gpu.iter().find(|c| &c.0 == name) else { continue };
+        let err = selftest::rel_err(rv, &g.1);
+        let pass = err <= 1e-3;
+        ok &= pass;
+        println!("  {:<34} max rel err {:.2e}  {}", format!("{} (quantized)", name), err, if pass { "ok" } else { "FAIL" });
     }
     ok
 }
@@ -127,6 +144,7 @@ fn selftest_all(rt: &Runtime, choice: &Choice, threads: usize) {
             Ok(Selected::Vulkan(d)) => {
                 let out = gpu_outputs(rt, d.index).unwrap_or_else(|e| die(e));
                 ok &= report(&format!("vulkan:{} ({})", d.index, d.name), &reference, &out);
+                ok &= report_q8_dequantized(&reference, &out);
             }
             _ => {
                 if *choice != Choice::Auto {

@@ -1,0 +1,344 @@
+//! The AVX-512 kernel set (F, BW, VL, plus FMA and F16C; VNNI for Q8_0).
+//!
+//! Shapes follow the kernels proved in transcribe-rt-asm (reimplemented here
+//! as intrinsics): a 16x16 fused binary16 tile that widens weights in
+//! registers and prefetches 1 KB ahead in the weight stream, an 8x32 f32
+//! block (two panels), and a one-row matvec over four panels.
+//!
+//! Every function is a safe wrapper that checks shapes and then calls a
+//! `#[target_feature]` body. They are reachable only through
+//! `crate::kernel_sets`, which checks the processor first.
+
+use std::arch::x86_64::*;
+use voxasr_core::kernels::{KernelSet, PANEL, Q8_BLOCK_BYTES};
+use voxasr_core::ops::Act;
+
+pub(crate) static SET: KernelSet = KernelSet {
+    name: "avx512",
+    tile_rows: 16,
+    tile_f16,
+    block_rows: 8,
+    block_panels: 2,
+    block_f32,
+    matvec4_f32,
+    widen,
+    q8_rows: 8,
+    tile_q8,
+    dot,
+    axpy,
+    epilogue,
+    glu,
+    bn_silu,
+    exp_sum,
+};
+
+/// The VNNI-less variant differs only in `tile_q8`.
+pub(crate) static SET_NO_VNNI: KernelSet = KernelSet { name: "avx512", q8_rows: 2, tile_q8: crate::avx2::tile_q8_pub, ..SET };
+
+const PREFETCH_HALVES: usize = 512;
+
+fn tile_f16(x: &[f32], w: &[u16], y: &mut [f32]) {
+    assert!(w.len() % PANEL == 0 && x.len() == w.len() && y.len() == 16 * PANEL, "tile_f16: shapes");
+    unsafe { tile_f16_k(x.as_ptr(), w.as_ptr(), w.len() / PANEL, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,f16c,avx2")]
+unsafe fn tile_f16_k(x: *const f32, w: *const u16, k: usize, y: *mut f32) {
+    let mut acc = [_mm512_setzero_ps(); 16];
+    for j in 0..16 {
+        acc[j] = _mm512_loadu_ps(y.add(16 * j));
+    }
+    for c in 0..k {
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(c * PANEL + PREFETCH_HALVES) as *const i8);
+        let wv = _mm512_cvtph_ps(_mm256_loadu_si256(w.add(c * PANEL) as *const __m256i));
+        let xr = x.add(c * 16);
+        for j in 0..16 {
+            acc[j] = _mm512_fmadd_ps(_mm512_set1_ps(*xr.add(j)), wv, acc[j]);
+        }
+    }
+    for j in 0..16 {
+        _mm512_storeu_ps(y.add(16 * j), acc[j]);
+    }
+}
+
+fn block_f32(x: &[f32], w: &[f32], y: &mut [f32]) {
+    assert!(w.len() % (2 * PANEL) == 0 && x.len() * 4 == w.len() && y.len() == 8 * 2 * PANEL, "block_f32: shapes");
+    let k = x.len() / 8;
+    unsafe { block_f32_k(x.as_ptr(), w.as_ptr(), w.as_ptr().add(k * PANEL), k, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn block_f32_k(x: *const f32, w0: *const f32, w1: *const f32, k: usize, y: *mut f32) {
+    let mut a = [_mm512_setzero_ps(); 16];
+    for j in 0..8 {
+        a[2 * j] = _mm512_loadu_ps(y.add(32 * j));
+        a[2 * j + 1] = _mm512_loadu_ps(y.add(32 * j + 16));
+    }
+    for c in 0..k {
+        let v0 = _mm512_loadu_ps(w0.add(c * PANEL));
+        let v1 = _mm512_loadu_ps(w1.add(c * PANEL));
+        let xr = x.add(c * 8);
+        for j in 0..8 {
+            let s = _mm512_set1_ps(*xr.add(j));
+            a[2 * j] = _mm512_fmadd_ps(s, v0, a[2 * j]);
+            a[2 * j + 1] = _mm512_fmadd_ps(s, v1, a[2 * j + 1]);
+        }
+    }
+    for j in 0..8 {
+        _mm512_storeu_ps(y.add(32 * j), a[2 * j]);
+        _mm512_storeu_ps(y.add(32 * j + 16), a[2 * j + 1]);
+    }
+}
+
+fn matvec4_f32(x: &[f32], w: &[f32], y: &mut [f32]) {
+    assert!(w.len() == 4 * x.len() * PANEL && y.len() == 4 * PANEL, "matvec4: shapes");
+    unsafe { matvec4_k(x.as_ptr(), w.as_ptr(), x.len(), y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn matvec4_k(x: *const f32, w: *const f32, k: usize, y: *mut f32) {
+    let mut a = [_mm512_setzero_ps(); 4];
+    let ps = k * PANEL;
+    for c in 0..k {
+        let s = _mm512_set1_ps(*x.add(c));
+        for p in 0..4 {
+            a[p] = _mm512_fmadd_ps(s, _mm512_loadu_ps(w.add(p * ps + c * PANEL)), a[p]);
+        }
+    }
+    for p in 0..4 {
+        _mm512_storeu_ps(y.add(p * PANEL), a[p]);
+    }
+}
+
+fn widen(src: &[u16], dst: &mut [f32]) {
+    assert!(src.len() == dst.len(), "widen: lengths differ");
+    let n = src.len() / 16 * 16;
+    unsafe { widen_k(src.as_ptr(), dst.as_mut_ptr(), n) };
+    for i in n..src.len() {
+        dst[i] = voxasr_core::kernels::f16_to_f32(src[i]);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,avx2")]
+unsafe fn widen_k(src: *const u16, dst: *mut f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        _mm512_storeu_ps(dst.add(i), _mm512_cvtph_ps(_mm256_loadu_si256(src.add(i) as *const __m256i)));
+        i += 16;
+    }
+}
+
+fn tile_q8(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
+    assert!(w.len() % Q8_BLOCK_BYTES == 0, "tile_q8: shapes");
+    let nb = w.len() / Q8_BLOCK_BYTES;
+    assert!(xq.len() == nb * 8 * 32 && xd.len() == nb * 8 && y.len() == 8 * PANEL, "tile_q8: shapes");
+    unsafe { tile_q8_k(xq.as_ptr(), xd.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,avx2")]
+unsafe fn tile_q8_k(xq: *const u8, xd: *const f32, w: *const u8, nb: usize, y: *mut f32) {
+    let mut accf = [_mm512_setzero_ps(); 8];
+    for j in 0..8 {
+        accf[j] = _mm512_loadu_ps(y.add(16 * j));
+    }
+    // vpdpbusd multiplies unsigned by signed bytes: the activations are
+    // flipped to x + 128, and the block's 128 * sum(w) taken off again.
+    let flip = _mm512_set1_epi8(-128);
+    for b in 0..nb {
+        let blk = w.add(b * Q8_BLOCK_BYTES);
+        let sc = _mm512_loadu_ps(blk as *const f32);
+        let corr = _mm512_loadu_si512(blk.add(64) as *const __m512i);
+        let mut acc = [_mm512_setzero_si512(); 8];
+        for g in 0..8 {
+            let wv = _mm512_loadu_si512(blk.add(128 + g * 64) as *const __m512i);
+            for j in 0..8 {
+                let xb = _mm512_set1_epi32(std::ptr::read_unaligned(xq.add((b * 8 + j) * 32 + g * 4) as *const i32));
+                acc[j] = _mm512_dpbusd_epi32(acc[j], _mm512_xor_si512(xb, flip), wv);
+            }
+        }
+        for j in 0..8 {
+            let s = _mm512_cvtepi32_ps(_mm512_sub_epi32(acc[j], corr));
+            let d = _mm512_mul_ps(sc, _mm512_set1_ps(*xd.add(b * 8 + j)));
+            accf[j] = _mm512_fmadd_ps(s, d, accf[j]);
+        }
+    }
+    for j in 0..8 {
+        _mm512_storeu_ps(y.add(16 * j), accf[j]);
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    unsafe { dot_k(a.as_ptr(), b.as_ptr(), n) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn dot_k(a: *const f32, b: *const f32, n: usize) -> f32 {
+    let mut s0 = _mm512_setzero_ps();
+    let mut s1 = _mm512_setzero_ps();
+    let mut i = 0;
+    while i + 32 <= n {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a.add(i)), _mm512_loadu_ps(b.add(i)), s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a.add(i + 16)), _mm512_loadu_ps(b.add(i + 16)), s1);
+        i += 32;
+    }
+    if i + 16 <= n {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a.add(i)), _mm512_loadu_ps(b.add(i)), s0);
+        i += 16;
+    }
+    if i < n {
+        let m: __mmask16 = (1u32 << (n - i)) as u16 - 1;
+        s1 = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(m, a.add(i)), _mm512_maskz_loadu_ps(m, b.add(i)), s1);
+    }
+    _mm512_reduce_add_ps(_mm512_add_ps(s0, s1))
+}
+
+fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len().min(y.len());
+    unsafe { axpy_k(a, x.as_ptr(), y.as_mut_ptr(), n) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn axpy_k(a: f32, x: *const f32, y: *mut f32, n: usize) {
+    let av = _mm512_set1_ps(a);
+    let mut i = 0;
+    while i + 16 <= n {
+        _mm512_storeu_ps(y.add(i), _mm512_fmadd_ps(av, _mm512_loadu_ps(x.add(i)), _mm512_loadu_ps(y.add(i))));
+        i += 16;
+    }
+    if i < n {
+        let m: __mmask16 = (1u32 << (n - i)) as u16 - 1;
+        let r = _mm512_fmadd_ps(av, _mm512_maskz_loadu_ps(m, x.add(i)), _mm512_maskz_loadu_ps(m, y.add(i)));
+        _mm512_mask_storeu_ps(y.add(i), m, r);
+    }
+}
+
+// ------------------------------------------------------- element-wise, exact
+
+/// The scalar `kernels::exp`, lane by lane, with the same operations in the
+/// same order (no fusing), so it agrees with it to the bit.
+#[inline(always)]
+unsafe fn exp16(x: __m512) -> __m512 {
+    // min/max return their second operand on a NaN: x goes second, so a
+    // NaN stays NaN as in the scalar version.
+    let x = _mm512_max_ps(_mm512_set1_ps(-87.0), _mm512_min_ps(_mm512_set1_ps(88.0), x));
+    let t = _mm512_add_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.442_695)), _mm512_set1_ps(12_582_912.0));
+    let n = _mm512_sub_ps(t, _mm512_set1_ps(12_582_912.0));
+    let r = _mm512_sub_ps(_mm512_sub_ps(x, _mm512_mul_ps(n, _mm512_set1_ps(0.693_145_75))), _mm512_mul_ps(n, _mm512_set1_ps(1.428_606_8e-6)));
+    let c = |v: f32| _mm512_set1_ps(v);
+    let mut p = _mm512_add_ps(c(0.008_333_334), _mm512_mul_ps(r, c(0.001_388_888_9)));
+    p = _mm512_add_ps(c(0.041_666_668), _mm512_mul_ps(r, p));
+    p = _mm512_add_ps(c(0.166_666_67), _mm512_mul_ps(r, p));
+    p = _mm512_add_ps(c(0.5), _mm512_mul_ps(r, p));
+    p = _mm512_add_ps(c(1.0), _mm512_mul_ps(r, p));
+    p = _mm512_add_ps(c(1.0), _mm512_mul_ps(r, p));
+    let bits = _mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvttps_epi32(n), _mm512_set1_epi32(127)));
+    _mm512_mul_ps(p, _mm512_castsi512_ps(bits))
+}
+
+#[inline(always)]
+unsafe fn silu16(x: __m512) -> __m512 {
+    _mm512_div_ps(x, _mm512_add_ps(_mm512_set1_ps(1.0), exp16(_mm512_sub_ps(_mm512_setzero_ps(), x))))
+}
+
+#[inline(always)]
+unsafe fn sigmoid16(x: __m512) -> __m512 {
+    _mm512_div_ps(_mm512_set1_ps(1.0), _mm512_add_ps(_mm512_set1_ps(1.0), exp16(_mm512_sub_ps(_mm512_setzero_ps(), x))))
+}
+
+#[inline(always)]
+fn mask(n: usize) -> __mmask16 {
+    if n >= 16 {
+        0xffff
+    } else {
+        ((1u32 << n) - 1) as u16
+    }
+}
+
+fn epilogue(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &mut [f32]) {
+    let n = dst.len();
+    assert!(src.len() >= n && bias.map(|b| b.len() >= n).unwrap_or(true), "epilogue: shapes");
+    let a = match act {
+        Act::None => 0,
+        Act::Relu => 1,
+        Act::Silu => 2,
+    };
+    unsafe { epilogue_k(src.as_ptr(), bias.map(|b| b.as_ptr()).unwrap_or(std::ptr::null()), a, accumulate, dst.as_mut_ptr(), n) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn epilogue_k(src: *const f32, bias: *const f32, act: u32, accumulate: f32, dst: *mut f32, n: usize) {
+    let acc = _mm512_set1_ps(accumulate);
+    let mut i = 0;
+    while i < n {
+        let m = mask(n - i);
+        let mut v = _mm512_maskz_loadu_ps(m, src.add(i));
+        if !bias.is_null() {
+            v = _mm512_add_ps(v, _mm512_maskz_loadu_ps(m, bias.add(i)));
+        }
+        v = match act {
+            1 => _mm512_max_ps(v, _mm512_setzero_ps()),
+            2 => silu16(v),
+            _ => v,
+        };
+        if accumulate != 0.0 {
+            v = _mm512_add_ps(_mm512_maskz_loadu_ps(m, dst.add(i)), _mm512_mul_ps(acc, v));
+        }
+        _mm512_mask_storeu_ps(dst.add(i), m, v);
+        i += 16;
+    }
+}
+
+fn glu(a: &[f32], g: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    assert!(a.len() >= n && g.len() >= n, "glu: shapes");
+    unsafe { glu_k(a.as_ptr(), g.as_ptr(), out.as_mut_ptr(), n) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn glu_k(a: *const f32, g: *const f32, out: *mut f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        let m = mask(n - i);
+        let v = _mm512_mul_ps(_mm512_maskz_loadu_ps(m, a.add(i)), sigmoid16(_mm512_maskz_loadu_ps(m, g.add(i))));
+        _mm512_mask_storeu_ps(out.add(i), m, v);
+        i += 16;
+    }
+}
+
+fn bn_silu(y: &mut [f32], scale: &[f32], shift: &[f32]) {
+    let n = y.len();
+    assert!(scale.len() >= n && shift.len() >= n, "bn_silu: shapes");
+    unsafe { bn_silu_k(y.as_mut_ptr(), scale.as_ptr(), shift.as_ptr(), n) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn bn_silu_k(y: *mut f32, scale: *const f32, shift: *const f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        let m = mask(n - i);
+        let v = _mm512_add_ps(_mm512_mul_ps(_mm512_maskz_loadu_ps(m, y.add(i)), _mm512_maskz_loadu_ps(m, scale.add(i))), _mm512_maskz_loadu_ps(m, shift.add(i)));
+        _mm512_mask_storeu_ps(y.add(i), m, silu16(v));
+        i += 16;
+    }
+}
+
+fn exp_sum(x: &mut [f32], m: f32) -> f32 {
+    unsafe { exp_sum_k(x.as_mut_ptr(), x.len(), m) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn exp_sum_k(x: *mut f32, n: usize, mx: f32) -> f32 {
+    let mv = _mm512_set1_ps(mx);
+    let mut s = _mm512_setzero_ps();
+    let mut i = 0;
+    while i < n {
+        let m = mask(n - i);
+        let e = exp16(_mm512_sub_ps(_mm512_maskz_loadu_ps(m, x.add(i)), mv));
+        let e = _mm512_maskz_mov_ps(m, e);
+        _mm512_mask_storeu_ps(x.add(i), m, e);
+        s = _mm512_add_ps(s, e);
+        i += 16;
+    }
+    _mm512_reduce_add_ps(s)
+}

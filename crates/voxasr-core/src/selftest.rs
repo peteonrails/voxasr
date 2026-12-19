@@ -71,6 +71,8 @@ const D: usize = 1024;
 pub const F16_ROWS: [usize; 13] = [1, 2, 6, 13, 16, 17, 37, 60, 64, 65, 119, 130, 455];
 pub const Q8_ROWS: [usize; 6] = [1, 5, 13, 37, 64, 130];
 pub const ATT_LENS: [usize; 7] = [1, 2, 23, 60, 61, 130, 455];
+/// (length, window) pairs where the window cuts in.
+pub const ATT_WINDOWED: [(usize, usize); 3] = [(130, 1), (455, 64), (700, 256)];
 
 /// Weights with some binary16 zeros and subnormals mixed in.
 fn weight_values(rng: &mut Rng, n: usize, scale: f32) -> Vec<f32> {
@@ -111,10 +113,20 @@ pub fn build_weights(s: &mut dyn WeightSink, with_q8: bool) -> Result<TestWeight
     // 12, 13: subsampling conv kernel and bias.
     w.push(s.weight_f32(&rng.fill(256 * 9, 0.3), 256, 9)?);
     w.push(s.weight_f32(&rng.fill(256, 0.1), 1, 256)?);
-    // 14: Q8_0 matrix 1024 x 1024 (only if the sink takes Q8_0).
+    // 14: Q8_0 matrix 1024 x 1024 (only if the sink takes Q8_0), and 15:
+    // the same values dequantized, as f32.
+    let q = rng.fill(1024 * 1024, 0.05);
+    let qb = to_q8_0_bytes(&q);
+    let mut deq = Vec::with_capacity(q.len());
+    for blk in qb.chunks(34) {
+        let d = f16_to_f32((blk[0] as u16) | ((blk[1] as u16) << 8));
+        for &v in &blk[2..] {
+            deq.push(d * (v as i8 as f32));
+        }
+    }
     if with_q8 {
-        let q = rng.fill(1024 * 1024, 0.05);
-        w.push(s.weight_q8_0(&[&to_q8_0_bytes(&q)], 1024, 1024)?);
+        w.push(s.weight_q8_0(&[&qb], 1024, 1024)?);
+        w.push(s.weight_f32(&deq, 1024, 1024)?);
     }
     Ok(TestWeights { w })
 }
@@ -162,7 +174,9 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
     for &m in Q8_ROWS.iter() {
         // Drawn either way, so later cases see the same inputs on every backend.
         let x = rng.fill(m * 1024, 1.0);
-        if w.len() > 14 {
+        if w.len() > 15 {
+            let r = case(ops, &x, m * 1024, &mut |o, i, r| o.matmul(i, &w[15], None, r, m, Act::None, 0.0))?;
+            out.push((format!("matmul q8_0 dequantized m={}", m), r, 1e-3));
             let r = case(ops, &x, m * 1024, &mut |o, i, r| o.matmul(i, &w[14], None, r, m, Act::None, 0.0))?;
             // Backends that keep activations in f32 differ from the
             // reference's 8-bit activations by the quantization error.
@@ -177,7 +191,8 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
         let xd = rng.fill(t * D, 1.0);
         out.push((format!("dwconv1d_bn_silu t={}", t), case(ops, &xd, t * D, &mut |o, i, r| o.dwconv1d_bn_silu(i, r, t, D, &w[7], &w[8], &w[9]))?, 1e-3));
     }
-    for &t in ATT_LENS.iter() {
+    let cases: Vec<(usize, usize)> = ATT_LENS.iter().map(|&t| (t, 0)).chain(ATT_WINDOWED.iter().copied()).collect();
+    for (t, window) in cases {
         let qkv = rng.fill(t * 3 * D, 1.0);
         let pos = rng.fill((2 * t - 1) * D, 1.0);
         let a = ops.arena_create();
@@ -187,14 +202,15 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
             let o = ops.buffer(a, t * D)?;
             ops.write(q, &qkv)?;
             ops.write(p, &pos)?;
-            ops.rel_attention(q, p, &w[10], &w[11], o, t, 8, 128);
+            ops.rel_attention(q, p, &w[10], &w[11], o, t, 8, 128, window);
             ops.flush()?;
             let mut r = vec![0.0f32; t * D];
             ops.read(o, &mut r)?;
             Ok(r)
         })();
         ops.arena_free(a);
-        out.push((format!("rel_attention t={}", t), r?, 1e-3));
+        let name = if window > 0 { format!("rel_attention t={} window={}", t, window) } else { format!("rel_attention t={}", t) };
+        out.push((name, r?, 1e-3));
     }
     let c = 256;
     for &(ti, fi) in [(41usize, 128usize), (1, 128)].iter() {
@@ -266,7 +282,7 @@ pub fn bench(o: &mut dyn Ops, tw: &TestWeights, t: usize, reps: usize) -> Result
                 0 => o.matmul(x, &w[0], None, y, t, Act::Silu, 0.0),
                 1 => o.layer_norm(x, y, t, D, &w[5], &w[6], 1e-5),
                 2 => o.dwconv1d_bn_silu(x, y, t, D, &w[7], &w[8], &w[9]),
-                3 => o.rel_attention(qkv, pos, &w[10], &w[11], y, t, 8, 128),
+                3 => o.rel_attention(qkv, pos, &w[10], &w[11], y, t, 8, 128, 256),
                 _ => o.glu(x, y, t, D),
             }
         }

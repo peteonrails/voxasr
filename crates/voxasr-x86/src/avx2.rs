@@ -1,0 +1,373 @@
+//! The AVX2 + FMA + F16C kernel set (x86-64-v3 processors: Haswell, Zen 1
+//! on). Sixteen 256-bit registers set the shapes: a 6x16 fused binary16 tile
+//! (12 accumulators, two widened weight vectors, one broadcast), a 6x16 f32
+//! block, a one-row matvec over four panels, and a 2x16 Q8 tile that uses
+//! `vpmaddubsw` with the sign moved onto the weights.
+//!
+//! Safe wrappers check shapes and call `#[target_feature]` bodies; they are
+//! reachable only through `crate::kernel_sets`, which checks the processor.
+
+use std::arch::x86_64::*;
+use voxasr_core::kernels::{KernelSet, PANEL, Q8_BLOCK_BYTES};
+use voxasr_core::ops::Act;
+
+pub(crate) static SET: KernelSet = KernelSet {
+    name: "avx2",
+    tile_rows: 6,
+    tile_f16,
+    block_rows: 6,
+    block_panels: 1,
+    block_f32,
+    matvec4_f32,
+    widen,
+    q8_rows: 2,
+    tile_q8,
+    dot,
+    axpy,
+    epilogue,
+    glu,
+    bn_silu,
+    exp_sum,
+};
+
+pub(crate) fn tile_q8_pub(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
+    tile_q8(xq, xd, w, y)
+}
+
+fn tile_f16(x: &[f32], w: &[u16], y: &mut [f32]) {
+    assert!(w.len() % PANEL == 0 && x.len() * 16 == w.len() * 6 && y.len() == 6 * PANEL, "tile_f16: shapes");
+    unsafe { tile_f16_k(x.as_ptr(), w.as_ptr(), w.len() / PANEL, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn tile_f16_k(x: *const f32, w: *const u16, k: usize, y: *mut f32) {
+    let mut a = [_mm256_setzero_ps(); 12];
+    for j in 0..6 {
+        a[2 * j] = _mm256_loadu_ps(y.add(16 * j));
+        a[2 * j + 1] = _mm256_loadu_ps(y.add(16 * j + 8));
+    }
+    for c in 0..k {
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(c * PANEL + 512) as *const i8);
+        let w0 = _mm256_cvtph_ps(_mm_loadu_si128(w.add(c * PANEL) as *const __m128i));
+        let w1 = _mm256_cvtph_ps(_mm_loadu_si128(w.add(c * PANEL + 8) as *const __m128i));
+        let xr = x.add(c * 6);
+        for j in 0..6 {
+            let s = _mm256_set1_ps(*xr.add(j));
+            a[2 * j] = _mm256_fmadd_ps(s, w0, a[2 * j]);
+            a[2 * j + 1] = _mm256_fmadd_ps(s, w1, a[2 * j + 1]);
+        }
+    }
+    for j in 0..6 {
+        _mm256_storeu_ps(y.add(16 * j), a[2 * j]);
+        _mm256_storeu_ps(y.add(16 * j + 8), a[2 * j + 1]);
+    }
+}
+
+fn block_f32(x: &[f32], w: &[f32], y: &mut [f32]) {
+    assert!(w.len() % PANEL == 0 && x.len() * 16 == w.len() * 6 && y.len() == 6 * PANEL, "block_f32: shapes");
+    unsafe { block_f32_k(x.as_ptr(), w.as_ptr(), w.len() / PANEL, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn block_f32_k(x: *const f32, w: *const f32, k: usize, y: *mut f32) {
+    let mut a = [_mm256_setzero_ps(); 12];
+    for j in 0..6 {
+        a[2 * j] = _mm256_loadu_ps(y.add(16 * j));
+        a[2 * j + 1] = _mm256_loadu_ps(y.add(16 * j + 8));
+    }
+    for c in 0..k {
+        let w0 = _mm256_loadu_ps(w.add(c * PANEL));
+        let w1 = _mm256_loadu_ps(w.add(c * PANEL + 8));
+        let xr = x.add(c * 6);
+        for j in 0..6 {
+            let s = _mm256_set1_ps(*xr.add(j));
+            a[2 * j] = _mm256_fmadd_ps(s, w0, a[2 * j]);
+            a[2 * j + 1] = _mm256_fmadd_ps(s, w1, a[2 * j + 1]);
+        }
+    }
+    for j in 0..6 {
+        _mm256_storeu_ps(y.add(16 * j), a[2 * j]);
+        _mm256_storeu_ps(y.add(16 * j + 8), a[2 * j + 1]);
+    }
+}
+
+fn matvec4_f32(x: &[f32], w: &[f32], y: &mut [f32]) {
+    assert!(w.len() == 4 * x.len() * PANEL && y.len() == 4 * PANEL, "matvec4: shapes");
+    unsafe { matvec4_k(x.as_ptr(), w.as_ptr(), x.len(), y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matvec4_k(x: *const f32, w: *const f32, k: usize, y: *mut f32) {
+    let mut a = [_mm256_setzero_ps(); 8];
+    let ps = k * PANEL;
+    for c in 0..k {
+        let s = _mm256_set1_ps(*x.add(c));
+        for p in 0..4 {
+            a[2 * p] = _mm256_fmadd_ps(s, _mm256_loadu_ps(w.add(p * ps + c * PANEL)), a[2 * p]);
+            a[2 * p + 1] = _mm256_fmadd_ps(s, _mm256_loadu_ps(w.add(p * ps + c * PANEL + 8)), a[2 * p + 1]);
+        }
+    }
+    for p in 0..4 {
+        _mm256_storeu_ps(y.add(p * PANEL), a[2 * p]);
+        _mm256_storeu_ps(y.add(p * PANEL + 8), a[2 * p + 1]);
+    }
+}
+
+fn widen(src: &[u16], dst: &mut [f32]) {
+    assert!(src.len() == dst.len(), "widen: lengths differ");
+    let n = src.len() / 8 * 8;
+    unsafe { widen_k(src.as_ptr(), dst.as_mut_ptr(), n) };
+    for i in n..src.len() {
+        dst[i] = voxasr_core::kernels::f16_to_f32(src[i]);
+    }
+}
+
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn widen_k(src: *const u16, dst: *mut f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        _mm256_storeu_ps(dst.add(i), _mm256_cvtph_ps(_mm_loadu_si128(src.add(i) as *const __m128i)));
+        i += 8;
+    }
+}
+
+fn tile_q8(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
+    assert!(w.len() % Q8_BLOCK_BYTES == 0, "tile_q8: shapes");
+    let nb = w.len() / Q8_BLOCK_BYTES;
+    assert!(xq.len() == nb * 2 * 32 && xd.len() == nb * 2 && y.len() == 2 * PANEL, "tile_q8: shapes");
+    unsafe { tile_q8_k(xq.as_ptr(), xd.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile_q8_k(xq: *const u8, xd: *const f32, w: *const u8, nb: usize, y: *mut f32) {
+    let mut accf = [_mm256_setzero_ps(); 4];
+    for j in 0..2 {
+        accf[2 * j] = _mm256_loadu_ps(y.add(16 * j));
+        accf[2 * j + 1] = _mm256_loadu_ps(y.add(16 * j + 8));
+    }
+    let ones = _mm256_set1_epi16(1);
+    for b in 0..nb {
+        let blk = w.add(b * Q8_BLOCK_BYTES);
+        let sc0 = _mm256_loadu_ps(blk as *const f32);
+        let sc1 = _mm256_loadu_ps((blk as *const f32).add(8));
+        let mut acc = [_mm256_setzero_si256(); 4];
+        for g in 0..8 {
+            let w0 = _mm256_loadu_si256(blk.add(128 + g * 64) as *const __m256i);
+            let w1 = _mm256_loadu_si256(blk.add(128 + g * 64 + 32) as *const __m256i);
+            for j in 0..2 {
+                let xb = _mm256_set1_epi32(std::ptr::read_unaligned(xq.add((b * 2 + j) * 32 + g * 4) as *const i32));
+                // |x| times w with x's sign: products fit vpmaddubsw's i16 pairs.
+                let ax = _mm256_sign_epi8(xb, xb);
+                let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(w0, xb)), ones);
+                let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(w1, xb)), ones);
+                acc[2 * j] = _mm256_add_epi32(acc[2 * j], p0);
+                acc[2 * j + 1] = _mm256_add_epi32(acc[2 * j + 1], p1);
+            }
+        }
+        for j in 0..2 {
+            let d = _mm256_set1_ps(*xd.add(b * 2 + j));
+            accf[2 * j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[2 * j]), _mm256_mul_ps(sc0, d), accf[2 * j]);
+            accf[2 * j + 1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[2 * j + 1]), _mm256_mul_ps(sc1, d), accf[2 * j + 1]);
+        }
+    }
+    for j in 0..2 {
+        _mm256_storeu_ps(y.add(16 * j), accf[2 * j]);
+        _mm256_storeu_ps(y.add(16 * j + 8), accf[2 * j + 1]);
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    unsafe { dot_k(a.as_ptr(), b.as_ptr(), n) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_k(a: *const f32, b: *const f32, n: usize) -> f32 {
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i)), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a.add(i + 8)), _mm256_loadu_ps(b.add(i + 8)), s1);
+        i += 16;
+    }
+    if i + 8 <= n {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i)), s0);
+        i += 8;
+    }
+    let v = _mm256_add_ps(s0, s1);
+    let h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    let h = _mm_add_ss(h, _mm_shuffle_ps::<1>(h, h));
+    let mut s = _mm_cvtss_f32(h);
+    while i < n {
+        s += *a.add(i) * *b.add(i);
+        i += 1;
+    }
+    s
+}
+
+fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len().min(y.len());
+    unsafe { axpy_k(a, x.as_ptr(), y.as_mut_ptr(), n) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_k(a: f32, x: *const f32, y: *mut f32, n: usize) {
+    let av = _mm256_set1_ps(a);
+    let mut i = 0;
+    while i + 8 <= n {
+        _mm256_storeu_ps(y.add(i), _mm256_fmadd_ps(av, _mm256_loadu_ps(x.add(i)), _mm256_loadu_ps(y.add(i))));
+        i += 8;
+    }
+    while i < n {
+        *y.add(i) = a.mul_add(*x.add(i), *y.add(i));
+        i += 1;
+    }
+}
+
+// ------------------------------------------------------- element-wise, exact
+
+/// The scalar `kernels::exp`, lane by lane, with the same operations in the
+/// same order (no fusing), so it agrees with it to the bit.
+#[inline(always)]
+unsafe fn exp8(x: __m256) -> __m256 {
+    let c = |v: f32| _mm256_set1_ps(v);
+    // min/max return their second operand on a NaN: x goes second.
+    let x = _mm256_max_ps(c(-87.0), _mm256_min_ps(c(88.0), x));
+    let t = _mm256_add_ps(_mm256_mul_ps(x, c(1.442_695)), c(12_582_912.0));
+    let n = _mm256_sub_ps(t, c(12_582_912.0));
+    let r = _mm256_sub_ps(_mm256_sub_ps(x, _mm256_mul_ps(n, c(0.693_145_75))), _mm256_mul_ps(n, c(1.428_606_8e-6)));
+    let mut p = _mm256_add_ps(c(0.008_333_334), _mm256_mul_ps(r, c(0.001_388_888_9)));
+    p = _mm256_add_ps(c(0.041_666_668), _mm256_mul_ps(r, p));
+    p = _mm256_add_ps(c(0.166_666_67), _mm256_mul_ps(r, p));
+    p = _mm256_add_ps(c(0.5), _mm256_mul_ps(r, p));
+    p = _mm256_add_ps(c(1.0), _mm256_mul_ps(r, p));
+    p = _mm256_add_ps(c(1.0), _mm256_mul_ps(r, p));
+    let bits = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvttps_epi32(n), _mm256_set1_epi32(127)));
+    _mm256_mul_ps(p, _mm256_castsi256_ps(bits))
+}
+
+#[inline(always)]
+unsafe fn silu8(x: __m256) -> __m256 {
+    _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0), exp8(_mm256_sub_ps(_mm256_setzero_ps(), x))))
+}
+
+#[inline(always)]
+unsafe fn sigmoid8(x: __m256) -> __m256 {
+    _mm256_div_ps(_mm256_set1_ps(1.0), _mm256_add_ps(_mm256_set1_ps(1.0), exp8(_mm256_sub_ps(_mm256_setzero_ps(), x))))
+}
+
+fn epilogue(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &mut [f32]) {
+    let n = dst.len();
+    assert!(src.len() >= n && bias.map(|b| b.len() >= n).unwrap_or(true), "epilogue: shapes");
+    let a = match act {
+        Act::None => 0,
+        Act::Relu => 1,
+        Act::Silu => 2,
+    };
+    let n8 = n / 8 * 8;
+    unsafe { epilogue_k(src.as_ptr(), bias.map(|b| b.as_ptr()).unwrap_or(std::ptr::null()), a, accumulate, dst.as_mut_ptr(), n8) };
+    for i in n8..n {
+        let mut v = src[i];
+        if let Some(b) = bias {
+            v += b[i];
+        }
+        v = voxasr_core::kernels::act_ref(v, act);
+        if accumulate != 0.0 {
+            dst[i] += accumulate * v;
+        } else {
+            dst[i] = v;
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn epilogue_k(src: *const f32, bias: *const f32, act: u32, accumulate: f32, dst: *mut f32, n: usize) {
+    let acc = _mm256_set1_ps(accumulate);
+    let mut i = 0;
+    while i < n {
+        let mut v = _mm256_loadu_ps(src.add(i));
+        if !bias.is_null() {
+            v = _mm256_add_ps(v, _mm256_loadu_ps(bias.add(i)));
+        }
+        v = match act {
+            1 => _mm256_max_ps(v, _mm256_setzero_ps()),
+            2 => silu8(v),
+            _ => v,
+        };
+        if accumulate != 0.0 {
+            v = _mm256_add_ps(_mm256_loadu_ps(dst.add(i)), _mm256_mul_ps(acc, v));
+        }
+        _mm256_storeu_ps(dst.add(i), v);
+        i += 8;
+    }
+}
+
+fn glu(a: &[f32], g: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    assert!(a.len() >= n && g.len() >= n, "glu: shapes");
+    let n8 = n / 8 * 8;
+    unsafe { glu_k(a.as_ptr(), g.as_ptr(), out.as_mut_ptr(), n8) };
+    for i in n8..n {
+        out[i] = a[i] * voxasr_core::kernels::sigmoid(g[i]);
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn glu_k(a: *const f32, g: *const f32, out: *mut f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        _mm256_storeu_ps(out.add(i), _mm256_mul_ps(_mm256_loadu_ps(a.add(i)), sigmoid8(_mm256_loadu_ps(g.add(i)))));
+        i += 8;
+    }
+}
+
+fn bn_silu(y: &mut [f32], scale: &[f32], shift: &[f32]) {
+    let n = y.len();
+    assert!(scale.len() >= n && shift.len() >= n, "bn_silu: shapes");
+    let n8 = n / 8 * 8;
+    unsafe { bn_silu_k(y.as_mut_ptr(), scale.as_ptr(), shift.as_ptr(), n8) };
+    for i in n8..n {
+        y[i] = voxasr_core::kernels::silu(y[i] * scale[i] + shift[i]);
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn bn_silu_k(y: *mut f32, scale: *const f32, shift: *const f32, n: usize) {
+    let mut i = 0;
+    while i < n {
+        let v = _mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(y.add(i)), _mm256_loadu_ps(scale.add(i))), _mm256_loadu_ps(shift.add(i)));
+        _mm256_storeu_ps(y.add(i), silu8(v));
+        i += 8;
+    }
+}
+
+fn exp_sum(x: &mut [f32], m: f32) -> f32 {
+    let n = x.len();
+    let n8 = n / 8 * 8;
+    let mut s = unsafe { exp_sum_k(x.as_mut_ptr(), n8, m) };
+    for v in x[n8..].iter_mut() {
+        let e = voxasr_core::kernels::exp(*v - m);
+        *v = e;
+        s += e;
+    }
+    s
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_sum_k(x: *mut f32, n: usize, mx: f32) -> f32 {
+    let mv = _mm256_set1_ps(mx);
+    let mut s = _mm256_setzero_ps();
+    let mut i = 0;
+    while i < n {
+        let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(x.add(i)), mv));
+        _mm256_storeu_ps(x.add(i), e);
+        s = _mm256_add_ps(s, e);
+        i += 8;
+    }
+    let h = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps::<1>(s));
+    let h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    let h = _mm_add_ss(h, _mm_shuffle_ps::<1>(h, h));
+    _mm_cvtss_f32(h)
+}

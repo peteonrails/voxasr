@@ -145,8 +145,10 @@ pub trait Ops {
     /// Relative-position self-attention (Transformer-XL style, as in NeMo's
     /// RelPositionMultiHeadAttention) without the output projection.
     /// qkv is [t][3*d] (q, then k, then v), pos is [2t-1][d] already projected,
-    /// u and v are [heads][dk]; out is [t][d].
-    fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize);
+    /// u and v are [heads][dk]; out is [t][d]. Query i attends to keys j with
+    /// |i - j| <= window, or to every key when window is 0.
+    #[allow(clippy::too_many_arguments)]
+    fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, window: usize);
     /// 3x3, stride 2, padding 1 conv from one input channel to `c` channels,
     /// plus bias and ReLU. x is [t_in][f_in]; out is [t_out][f_out][c].
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight);

@@ -58,6 +58,8 @@ pub struct Subsampler {
 }
 
 pub struct Encoder {
+    /// Local attention: keys within this many frames of the query (0 = all).
+    pub att_window: usize,
     pub d_model: usize,
     pub heads: usize,
     pub d_ff: usize,
@@ -189,7 +191,7 @@ impl Encoder {
             ops.layer_norm(cur, plan.h, t, d, &l.norm_attn.gamma, &l.norm_attn.beta, eps);
             ops.matmul(plan.h, &l.qkv, None, plan.big, t, Act::None, 0.0);
             ops.matmul(pos, &l.pos, None, plan.pos_p, 2 * t - 1, Act::None, 0.0);
-            ops.rel_attention(plan.big, plan.pos_p, &l.bias_u, &l.bias_v, plan.att, t, self.heads, dk);
+            ops.rel_attention(plan.big, plan.pos_p, &l.bias_u, &l.bias_v, plan.att, t, self.heads, dk, self.att_window);
             ops.matmul(plan.att, &l.out, None, cur, t, Act::None, 1.0);
             // Convolution module.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_conv.gamma, &l.norm_conv.beta, eps);

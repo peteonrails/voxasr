@@ -9,8 +9,8 @@
 //! [`VkTdtWeights`] belongs to the model; [`VkTdtState`] (the LSTM state
 //! and scratch buffers) to a session.
 
-use crate::vk::{push_addr, VkLoader, VkOps, K_ARGMAX, K_DEC_STEP, K_GEMV_F16};
-use voxasr_core::gguf::{self, Gguf, TensorSource, TYPE_F16};
+use crate::vk::{push_addr, VkLoader, VkOps, K_ARGMAX, K_DEC_STEP, K_GEMV_F16, K_GEMV_Q8};
+use voxasr_core::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_Q8_0};
 use voxasr_core::ops::{ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
 use voxasr_core::tdt::JointSource;
 
@@ -24,6 +24,8 @@ pub struct VkTdtWeights {
     n_out: usize,
     blank: usize,
     embed: Weight,
+    /// The embedding is f32 rows (a Q8_0 model's, dequantized), not f16.
+    embed_f32: bool,
     lstm_w: Vec<Weight>,
     lstm_b: Vec<Weight>,
     pred_w: Weight,
@@ -40,10 +42,14 @@ fn f16_index(g: &Gguf, name: &str, dims: &[u64]) -> Result<usize, String> {
     Ok(i)
 }
 
-/// An F16 matrix, from any stored type: a view of the bulk-loaded file when
-/// it is F16 there, else converted.
+/// A matrix for the GEMV kernels: Q8_0 stays Q8_0, F16 is a view of the
+/// bulk-loaded file, anything else becomes F16.
 fn matrix(g: &Gguf, src: &dyn TensorSource, ops: &mut VkLoader, name: &str, dims: &[u64], rows: usize, cols: usize) -> Result<Weight, String> {
     let i = g.expect(name, dims)?;
+    if g.tensors[i].dtype == TYPE_Q8_0 {
+        let b = g.tensor_vec(src, i)?;
+        return ops.weight_q8_0(&[&b], rows, cols).map_err(|e| e.to_string());
+    }
     if g.tensors[i].dtype == TYPE_F16 {
         if let Some(w) = ops.weight_in_file(g.tensors[i].start, rows, cols, DType::F16) {
             return Ok(w);
@@ -77,20 +83,34 @@ impl VkTdtWeights {
         if 2 * hidden > 5120 || WINDOW * jh > 5120 {
             return Err(String::from("decoder too wide for the GEMV kernel"));
         }
-        let embed = matrix(g, src, ops, "pred.embed.weight", &[h64, vocab as u64], vocab, hidden)?;
+        let ei = g.expect("pred.embed.weight", &[h64, vocab as u64])?;
+        let embed_f32 = g.tensors[ei].dtype == TYPE_Q8_0;
+        let embed = if embed_f32 {
+            ops.weight_f32(&gguf::to_f32(g, src, ei)?, vocab, hidden).map_err(|e| e.to_string())?
+        } else {
+            matrix(g, src, ops, "pred.embed.weight", &[h64, vocab as u64], vocab, hidden)?
+        };
         let mut lstm_w: Vec<Weight> = Vec::new();
         let mut lstm_b: Vec<Weight> = Vec::new();
         for l in 0..layers {
-            let wx = f16_bytes(g, src, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?;
-            let wh = f16_bytes(g, src, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?;
-            // Row r of the fused matrix is Wx row r then Wh row r.
-            let row = hidden * 2;
+            let (nx, nh) = (format!("pred.lstm.{}.Wx", l), format!("pred.lstm.{}.Wh", l));
+            let xi = g.expect(&nx, &[h64, 4 * h64])?;
+            let hi = g.expect(&nh, &[h64, 4 * h64])?;
+            let q8 = g.tensors[xi].dtype == TYPE_Q8_0 && g.tensors[hi].dtype == TYPE_Q8_0 && hidden.is_multiple_of(32);
+            let (wx, wh, row) = if q8 {
+                (g.tensor_vec(src, xi)?, g.tensor_vec(src, hi)?, hidden / 32 * 34)
+            } else {
+                (f16_bytes(g, src, &nx, &[h64, 4 * h64])?, f16_bytes(g, src, &nh, &[h64, 4 * h64])?, hidden * 2)
+            };
+            // Row r of the fused matrix is Wx row r then Wh row r (whole
+            // Q8_0 blocks, so the fused rows are Q8_0 rows too).
             let mut fused: Vec<u8> = Vec::with_capacity(4 * hidden * 2 * row);
             for r in 0..4 * hidden {
                 fused.extend_from_slice(&wx[r * row..(r + 1) * row]);
                 fused.extend_from_slice(&wh[r * row..(r + 1) * row]);
             }
-            lstm_w.push(ops.weight_f16(&[&fused], 4 * hidden, 2 * hidden).map_err(|e| e.to_string())?);
+            let w = if q8 { ops.weight_q8_0(&[&fused], 4 * hidden, 2 * hidden) } else { ops.weight_f16(&[&fused], 4 * hidden, 2 * hidden) };
+            lstm_w.push(w.map_err(|e| e.to_string())?);
             let bi = g.expect(&format!("pred.lstm.{}.bias", l), &[4 * h64])?;
             lstm_b.push(ops.weight_f32(&gguf::to_f32(g, src, bi)?, 1, 4 * hidden).map_err(|e| e.to_string())?);
         }
@@ -100,7 +120,7 @@ impl VkTdtWeights {
         let out_w = matrix(g, src, ops, "joint.out.weight", &[jh as u64, n_out as u64], n_out, jh)?;
         let obi = g.expect("joint.out.bias", &[n_out as u64])?;
         let out_b = ops.weight_f32(&gguf::to_f32(g, src, obi)?, 1, n_out).map_err(|e| e.to_string())?;
-        Ok(VkTdtWeights { hidden, jh, vocab, n_out, blank, embed, lstm_w, lstm_b, pred_w, pred_b, out_w, out_b })
+        Ok(VkTdtWeights { hidden, jh, vocab, n_out, blank, embed, embed_f32, lstm_w, lstm_b, pred_w, pred_b, out_w, out_b })
     }
 }
 
@@ -170,7 +190,13 @@ impl<'a> VkJoint<'a> {
         p.push(w.cols as u32);
         p.push(rows_b as u32);
         p.push(if relu { 3 } else { 1 });
-        self.ops.dispatch(K_GEMV_F16, &p, ((w.rows + 31) / 32) as u32, 1, 1, (w.rows * w.cols * rows_b) as f64);
+        let kernel = if w.dtype == DType::Q8_0 {
+            push_addr(&mut p, self.ops.wscale(w));
+            K_GEMV_Q8
+        } else {
+            K_GEMV_F16
+        };
+        self.ops.dispatch(kernel, &p, ((w.rows + 31) / 32) as u32, 1, 1, (w.rows * w.cols * rows_b) as f64);
     }
 
     fn step(&mut self, op: u32, bufs: [u64; 5], n: usize, token: usize, count: usize, threads: usize) {
@@ -193,7 +219,7 @@ impl<'a> VkJoint<'a> {
         let emb = self.ops.waddr(&w.embed);
         let h0 = self.ops.baddr(s.h[0]);
         let xh = self.ops.baddr(s.xh);
-        self.step(0, [emb, h0, xh, 0, 0], hd, token, 0, hd);
+        self.step(0, [emb, h0, xh, 0, 0], hd, token, if w.embed_f32 { 1 } else { 0 }, hd);
         for l in 0..layers {
             self.gemv(&w.lstm_w[l], s.xh, s.gates, &w.lstm_b[l], 1, false);
             let gates = self.ops.baddr(s.gates);

@@ -1,7 +1,7 @@
 #version 460
 #include "common.glsl"
 // Small elementwise steps of the transducer decoder, picked by `op`:
-// 0: xh = [embed[token] (f16 row) ; h]                    (n = hidden)
+// 0: xh = [embed[token] ; h]  (embed rows f16, or f32 when count == 1)  (n = hidden)
 // 1: LSTM cell: gates [4n] -> c, h in place; also xh = [h ; h_next]
 //    when h_next is given (input of the next layer), and g = h if given.
 // 2: z[b] = relu(E[t + b] + pg) for b < B                  (n = joint hidden)
@@ -15,11 +15,14 @@ void main() {
     if (p.op == 0u) {
         // a = embed (f16 rows of n), b = h, c = xh
         if (i >= p.n) return;
-        UBuf Em = UBuf(p.a);
         uint at = p.token * p.n + i;
-        vec2 two = unpackHalf2x16(Em.v[at >> 1u]);
         FBuf XH = FBuf(p.c);
-        XH.v[i] = (at & 1u) == 0u ? two.x : two.y;
+        if (p.count == 1u) {
+            XH.v[i] = FBuf(p.a).v[at];
+        } else {
+            vec2 two = unpackHalf2x16(UBuf(p.a).v[at >> 1u]);
+            XH.v[i] = (at & 1u) == 0u ? two.x : two.y;
+        }
         XH.v[p.n + i] = FBuf(p.b).v[i];
     } else if (p.op == 1u) {
         // a = gates [4n] (i, f, g, o), b = h, c = c state, d = xh or 0, e = h of next layer or g

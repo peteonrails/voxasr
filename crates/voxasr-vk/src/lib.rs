@@ -1,3 +1,4 @@
+#![allow(clippy::manual_div_ceil, clippy::too_many_arguments, clippy::needless_range_loop)]
 //! voxasr-vk: the Vulkan backend.
 //!
 //! [`ctx`] is the layer over ash (instance, device context, buffers,

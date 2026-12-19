@@ -203,7 +203,7 @@ pub fn main(args: &[String]) {
         }
     }
     let audio_s = pcm.len() as f64 / sr as f64;
-    let mut per = vec![0.0f64; 16];
+    let mut per = [0.0f64; 16];
     for t in &turns {
         per[t.slot as usize] += (t.t1_ms - t.t0_ms) as f64 / 1000.0;
     }

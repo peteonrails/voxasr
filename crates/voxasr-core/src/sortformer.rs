@@ -523,7 +523,7 @@ impl StreamState {
             if pos >= min_pos {
                 for f in 0..n {
                     let s = scores[f * ns + k];
-                    if preds[f * ns + k] > 0.5 && !(s > 0.0) {
+                    if preds[f * ns + k] > 0.5 && (s <= 0.0 || s.is_nan()) {
                         scores[f * ns + k] = f32::NEG_INFINITY;
                     }
                 }
@@ -592,5 +592,85 @@ fn boost_topk(scores: &mut [f32], n: usize, ns: usize, k: usize, by: f32) {
         for (_, f) in top_indices(&mut col, k) {
             scores[f * ns + s] += by;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> StreamParams {
+        StreamParams {
+            chunk_len: 8,
+            left_context: 1,
+            right_context: 1,
+            fifo_len: 0,
+            spkcache_len: 20,
+            update_period: 8,
+            sil_frames_per_spk: 1,
+            pred_score_threshold: 0.25,
+            scores_boost_latest: 0.05,
+            sil_threshold: 0.2,
+            strong_boost_rate: 0.75,
+            weak_boost_rate: 1.5,
+            min_pos_scores_rate: 0.5,
+        }
+    }
+
+    /// One frame's embedding (d = 2) tags the frame; probabilities put the
+    /// frame on speaker `spk` (or silence when None).
+    fn chunk(start: usize, spk: &[Option<usize>], lc: usize, rc: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut e = Vec::new();
+        let mut p = Vec::new();
+        for i in 0..lc + spk.len() + rc {
+            e.push((start + i) as f32);
+            e.push(1.0);
+            let s = if i >= lc && i < lc + spk.len() { spk[i - lc] } else { None };
+            for k in 0..4 {
+                p.push(if Some(k) == s { 0.9 } else { 0.01 });
+            }
+        }
+        (e, p)
+    }
+
+    #[test]
+    fn cache_fills_then_compresses_with_silence_slots() {
+        let p = params();
+        let mut st = StreamState::new(2, 4);
+        let mut t = 0;
+        for c in 0..6 {
+            // Speaker 0 for the first chunks, then speaker 1, silence frames between.
+            let spk: Vec<Option<usize>> = (0..8).map(|i| if i % 4 == 3 { None } else if c < 3 { Some(0) } else { Some(1) }).collect();
+            let (e, cp) = chunk(t, &spk, 1, 1);
+            // The model sees [cache | fifo | chunk]: cache frames keep their stored predictions.
+            let mut preds = st.spkcache_preds.clone();
+            preds.truncate(st.spkcache_frames() * 4);
+            preds.resize(st.spkcache_frames() * 4, 0.0);
+            preds.extend_from_slice(&cp);
+            let out = st.update(&p, &e, &preds, 1, 1);
+            assert_eq!(out.len(), 8 * 4);
+            assert!(st.spkcache_frames() <= p.spkcache_len);
+            assert_eq!(st.fifo_frames(), 0);
+            t += 8;
+        }
+        assert!(st.compressed);
+        assert_eq!(st.spkcache_frames(), p.spkcache_len);
+        // Every speaker block ends in its silence slot: zero probabilities and
+        // the mean silence embedding (silent frames are tagged, second value 1).
+        let silent = (0..st.spkcache_frames()).filter(|&f| st.spkcache_preds[f * 4..f * 4 + 4].iter().all(|&v| v == 0.0)).count();
+        assert!(silent >= 4, "silence slots: {}", silent);
+        assert!(st.n_sil_frames > 0);
+        assert_eq!(st.mean_sil_emb[1], 1.0);
+        // Both speakers keep frames, speaker 0's (earlier) before speaker 1's.
+        let first1 = (0..20).find(|&f| st.spkcache_preds[f * 4 + 1] > 0.5).unwrap();
+        let last0 = (0..20).rev().find(|&f| st.spkcache_preds[f * 4] > 0.5).unwrap();
+        assert!(last0 < first1);
+    }
+
+    #[test]
+    fn top_indices_break_ties_to_the_lower_index() {
+        let mut v = vec![(1.0, 3), (2.0, 5), (1.0, 1), (f32::NEG_INFINITY, 0), (1.0, 2)];
+        let k = top_indices(&mut v, 3);
+        assert_eq!(k.iter().map(|x| x.1).collect::<Vec<_>>(), vec![5, 1, 2]);
     }
 }

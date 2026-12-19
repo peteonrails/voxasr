@@ -210,6 +210,36 @@ impl Encoder {
         ops.matmul(plan.s2a, &s.pw1_w, Some(&s.pw1_b), plan.s2b, t2 * f2, Act::Relu, 0.0);
         ops.dwconv2d_s2(plan.s2b, plan.s3a, t2, f2, c, &s.dw2_w, &s.dw2_b);
         ops.matmul(plan.s3a, &s.pw2_w, Some(&s.pw2_b), plan.s3b, t * s2_len(f2), Act::Relu, 0.0);
+        if std::env::var("VXEXP_CFQ").is_ok() {
+            // Experiment: round the out layer's input as ggml's Q8_0 product
+            // would quantize it, in (channel, freq) blocks of 32.
+            let f3 = s2_len(f2);
+            let mut v = vec![0.0f32; t * f3 * c];
+            let _ = ops.flush();
+            let _ = ops.read(plan.s3b, &mut v);
+            let mut cf = vec![0.0f32; f3 * c];
+            for r in 0..t {
+                for f in 0..f3 {
+                    for ch in 0..c {
+                        cf[ch * f3 + f] = v[(r * f3 + f) * c + ch];
+                    }
+                }
+                for blk in cf.chunks_mut(32) {
+                    let amax = blk.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                    let dh = crate::kernels::f16_to_f32(crate::kernels::f32_to_f16(amax / 127.0));
+                    let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
+                    for x in blk.iter_mut() {
+                        *x = ((*x * id).round_ties_even()).clamp(-127.0, 127.0) * dh;
+                    }
+                }
+                for f in 0..f3 {
+                    for ch in 0..c {
+                        v[(r * f3 + f) * c + ch] = cf[ch * f3 + f];
+                    }
+                }
+            }
+            let _ = ops.write(plan.s3b, &v);
+        }
         ops.matmul(plan.s3b, &s.out_w, Some(&s.out_b), plan.x, t, Act::None, 0.0);
         t
     }
@@ -260,9 +290,15 @@ impl Encoder {
             ops.matmul(plan.att, &l.out, l.out_b.as_ref(), cur, t, Act::None, 1.0);
             // Convolution module.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_conv.gamma, &l.norm_conv.beta, eps);
+            if std::env::var("VXEXP_F16ACT").is_ok() {
+                f16_round(ops, plan.h, t * d);
+            }
             ops.matmul(plan.h, &l.pw1, l.pw1_b.as_ref(), plan.big, t, Act::None, 0.0);
             ops.glu(plan.big, plan.glu, t, d);
             ops.dwconv1d_bn_silu(plan.glu, plan.cv, t, d, &l.dw, &l.bn_scale, &l.bn_shift);
+            if std::env::var("VXEXP_F16ACT").is_ok() {
+                f16_round(ops, plan.cv, t * d);
+            }
             ops.matmul(plan.cv, &l.pw2, l.pw2_b.as_ref(), cur, t, Act::None, 1.0);
             // Macaron feed-forward 2.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_ff2.gamma, &l.norm_ff2.beta, eps);
@@ -277,4 +313,15 @@ impl Encoder {
         }
         cur
     }
+}
+
+/// Experiment: round a buffer's first `n` values to binary16.
+fn f16_round(ops: &mut dyn Ops, b: Buf, n: usize) {
+    let mut v = vec![0.0f32; n];
+    let _ = ops.flush();
+    let _ = ops.read(b, &mut v);
+    for x in v.iter_mut() {
+        *x = crate::kernels::f16_to_f32(crate::kernels::f32_to_f16(*x));
+    }
+    let _ = ops.write(b, &v);
 }

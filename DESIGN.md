@@ -174,6 +174,52 @@ packed f32 weights. On a GPU each step that needs logits records one batch
 an argmax) and reads back 16 numbers; blank steps inside the window cost
 nothing.
 
+### Diarization (Sortformer)
+
+`Model::diarizer(DiarizeParams) -> DiarizeStream` on a GGUF whose
+`general.architecture` is `sortformer` (NVIDIA's streaming Sortformer 4spk
+v2.1). The stream owns a session's ops and activation plan, plus a
+fixed-size state: the speaker cache (188 pre-encoded frames), FIFO, silence
+profile, PCM tail and pending mel.
+
+```
+model.diarizer(DiarizeParams { mode, preset, threshold })
+  feed(&[f32]) -> DiarUpdate { committed_ms, first_frame, probs, turns }
+  flush()      -> DiarUpdate     (end of audio; closes every turn)
+  reset()                        (new stream: no audio, no speakers)
+  snapshot() -> Vec<u8>          (versioned, tied to the model file)
+  restore(&[u8])                 (same model, same params; any process)
+  committed_ms(), samples_fed()
+Turn { t0_ms, t1_ms, slot, p }   slot 0.. in order of first speech
+```
+
+- **Timeline.** Times are on the stream's own clock: 0 is the first sample
+  since the stream began or was reset. A caller that skips audio (pauses,
+  dropped silence) keeps its own offset; the model never sees a splice.
+- **Modes.** `FixedGrid` (B) cuts chunks every 188 frames (15.04 s) from the
+  start, so any slicing of the audio gives the batch result; up to one chunk
+  waits for the next feed. `OnFeed { min_chunk_ms }` (A) also commits the end
+  of each feed as a short chunk (all but the last 80 ms plus 16 ms of STFT
+  window), unless it is shorter than `min_chunk_ms` (default 2 s).
+- **Turns.** A slot is active while its probability is above `threshold`
+  (0.5). `turns` holds the turns inside the newly committed frames; a turn
+  still running at `committed_ms` is cut there and continues, from exactly
+  that time, in the next update (merge abutting turns of one slot to get
+  whole turns). `probs` gives every committed frame's four probabilities
+  (80 ms frames from `first_frame`), for callers that weigh activity
+  themselves (e.g. a line's dominant slot).
+- **Slots.** The cache keeps each speaker's voice between chunks, so slot k
+  means the same voice for the life of the stream (E0's 101-minute re-slot
+  is a model failure, not a reset). At most four slots; a fifth voice is
+  folded into one of them.
+- **Cost.** Constant per chunk whatever the meeting length. Per 15 s chunk:
+  two submissions on a GPU (pre-encode and read back, then the layers), the
+  cache update on the host.
+- **Failure.** If `feed` or `flush` fails, the updates of chunks it had
+  already run are lost with the error. Drop the stream, reload the model if
+  it is lost (`Model::is_lost`; on the CPU if need be), make a new stream,
+  `restore` the last snapshot and feed the audio since it again.
+
 ## 3. Proofs
 
 The Rattle build and its proofs (the `extents` contracts, the engine's

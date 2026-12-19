@@ -352,3 +352,83 @@ Q8_0 near-ties: activation quantization amplifies last-bit differences
 24 layers), so the margin between portable and AVX-512 differs by up to
 0.09 logits. `hello16k` at Q8_0 flipped "Rattle"/"rattle" between kernel
 sets until the quantizer matched ggml's (`127/amax`, ties to even).
+
+### Fault injection (bench/faults.sh, RX 7800 XT, speech_long, F16)
+
+| Fault | --fallback | Exit | Result |
+|---|---|---|---|
+| device_lost@1 | no | 1 | "device lost", no transcript, no panic |
+| device_lost@1 | yes | 0 | reloaded on the CPU, transcript identical |
+| device_lost@3 | no | 1 | "device lost" (fault in the decoder's windows) |
+| device_lost@3 | yes | 0 | reloaded on the CPU, transcript identical |
+| fence_timeout@1 | no | 1 | "device timed out"; the drop waited out the real fence and freed normally |
+| fence_timeout@1 | yes | 0 | reloaded on the CPU, transcript identical |
+| fence_timeout@4 | no | 1 | "device timed out" |
+| fence_timeout@4 | yes | 0 | reloaded on the CPU, transcript identical |
+
+Fence timeouts in normal runs: 2 s (the floor) for decoder windows; an
+encoder pass gets 20x its expected time at the device-type prior (a
+`long35` pass: ~11 s).
+
+### Release on drop (--reload 3, speech_long)
+
+- Vulkan: process VRAM (DRM fdinfo) 1313 MiB loaded, none after each drop;
+  the render-node fd closes; RSS settles at ~22 MB (driver libraries) and
+  does not grow.
+- CPU: RSS 1.32 GB loaded, ~8 MB after each drop.
+
+### CPU speed (bench/cpu.sh; ref-native, 17,336 zmm, checked each run)
+
+Round 1 (commit f28c2b8; 1-minute load < 8 at each start, 5-minute ~50-80):
+
+| Clip | Threads | ref steady | voxasr steady | ref e2e | voxasr e2e |
+|---|---|---|---|---|---|
+| speech_hello | 1 | 123.5 ms | 100.1 ms | 400 ms | 670 ms |
+| speech_hello | 8 | 40.0 ms | 40.5 ms | 346 ms | 304 ms |
+| speech_long | 1 | 477.3 ms | 377.7 ms | 724 ms | 804 ms |
+| speech_long | 8 | 87.2 ms | 87.8 ms | 378 ms | 351 ms |
+| hello16k | 1 | 548.4 ms | 398.4 ms | 941 ms | 1100 ms |
+| hello16k | 8 | 106.5 ms | 99.7 ms | 386 ms | 417 ms |
+| long30 | 1 | 4156.7 ms | 3445.8 ms | 5102 ms | 4392 ms |
+| long30 | 8 | 764.4 ms | 658.3 ms | 1119 ms | 979 ms |
+
+The 1-thread end-to-end losses were the load packing 1.2 GB on one thread;
+loading now uses every core up to 8 (282 ms at --threads 1). Round 2 ran
+on a more contended machine (both engines 30-50% slower); voxasr lost more
+than ggml at 8 threads on short clips there, which led to splitting
+products into two jobs per thread (a preempted worker holds up less).
+A/B tests of those changes were inconclusive at +-30% noise.
+
+### Vulkan speed (bench/run.sh, RX 7800 XT, with the Rattle seed binary)
+
+The desktop now keeps the GPU 30-100% busy (Hyprland and a Chromium GPU
+process, by DRM fdinfo), which it wasn't during the seed's benchmark.
+Steady medians, interleaved:
+
+| Clip | reftool | voxasr (this repo) | seed (Rattle build) |
+|---|---|---|---|
+| speech_hello | 35.5 / 47.4 ms | 54.1 / 53.1 ms | 52.8 / 53.0 ms |
+| speech_long | 61.1 / 56.2 ms | 81.1 / 80.6 ms | 80.7 / 80.6 ms |
+| hello16k | 67.1 / 60.5 ms | 84.1 / 85.0 ms | 84.6 / 85.1 ms |
+| long30 | 485.2 / 478.6 ms | 298.7 / 299.9 ms | 298.6 / 291.8 ms |
+
+- No regression: this repo and the seed are within 1-3%.
+- On a shared GPU the seed's short-clip lead (15 vs 19-21 ms on an idle
+  GPU) becomes a deficit; the long-clip lead holds (~38% faster).
+- Not the submissions: decoding on the CPU (one GPU submission) gives the
+  same times. Not the queue: the async compute queue is 10-15% slower.
+  Not clocks: memory at 1218 MHz and shader at 2.7 GHz during the runs.
+  Not split-K: the small-M target from 1 to 256 changes nothing.
+  `gemm_small16` takes ~230 us per call under contention (~30 us idle);
+  RADV reports ~96 VGPRs for it, and `gemm_small64` (unused at
+  SMALL_M = 16) spills 668 VGPRs. Next: leaner small-M kernels (fewer
+  accumulators per lane, more waves) measured on a shared GPU.
+
+### Next steps
+
+- Vulkan small-M kernels under desktop contention (above).
+- The hybrid-laptop GPU-release measurement (`--reload` on a dGPU laptop:
+  `runtime_status` reaching `suspended`, `/dev/nvidia*` closed): needs
+  hardware Pete provides.
+- Quiet-machine CPU benchmark to settle the 8-thread small-T rows (ties in
+  round 1) and the decoder's frame window (A/B inconclusive under load).

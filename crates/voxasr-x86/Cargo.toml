@@ -1,0 +1,10 @@
+[package]
+name = "voxasr-x86"
+description = "x86-64 kernel sets for voxasr: AVX2+FMA+F16C and AVX-512, chosen at run time."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+voxasr-core = { path = "../voxasr-core" }

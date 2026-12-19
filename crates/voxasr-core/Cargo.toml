@@ -1,0 +1,9 @@
+[package]
+name = "voxasr-core"
+description = "voxasr's portable core: model definitions, GGUF, frontends, decoders, the Ops trait and reference kernels. No unsafe code, no dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

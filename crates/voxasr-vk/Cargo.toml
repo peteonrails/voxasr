@@ -1,0 +1,11 @@
+[package]
+name = "voxasr-vk"
+description = "voxasr's Vulkan backend: VkOps and DeviceCtx on ash, with libvulkan loaded at run time."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+voxasr-core = { path = "../voxasr-core" }
+ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }

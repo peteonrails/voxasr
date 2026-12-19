@@ -1,9 +1,21 @@
-# Plain-Rust twin of the Rattle build: the same source files compiled by rustc,
-# so the engine can be run and tested before the Rattle compiler exists.
+# voxasr: a speech inference engine in plain Rust on stable rustc.
+#   crates/voxasr-core  the Rattle-ready core: no unsafe, no dependencies
+#   crates/voxasr-x86   x86-64 intrinsics kernel sets (AVX2+FMA+F16C, AVX-512)
+#   crates/voxasr-vk    the Vulkan backend on ash (libvulkan is dlopen'd)
+#   crates/voxasr       the facade: Runtime, Model, sessions, device selection
+#   tools/cli           command line: transcribe, --selftest, --compare, bench
+#   tools/reftool       transcribe-cpp 0.5.2 reference runner (own workspace)
 [workspace]
-members = ["engine", "cli", "voxvk"]
-exclude = ["reftool"]
+members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-vk", "crates/voxasr", "tools/cli"]
+default-members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-vk", "crates/voxasr", "tools/cli"]
+exclude = ["tools/reftool"]
 resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
 
 [profile.release]
 debug = 1

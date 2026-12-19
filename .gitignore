@@ -1,8 +1,3 @@
 target/
-reftool/target/
-reftool/build.log
-bazel-*
+tools/reftool/target/
 *.log
-voxvk/lib/
-tools/rattle-stage1
-tools/rattle-stage2

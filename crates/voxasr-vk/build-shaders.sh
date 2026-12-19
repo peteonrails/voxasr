@@ -1,0 +1,30 @@
+#!/bin/sh
+# Compile shaders/*.comp to spv/*.spv with glslc. The SPIR-V is committed so
+# building voxasr needs no shader compiler.
+#   build-shaders.sh          rebuild spv/
+#   build-shaders.sh --check  fail if any committed .spv differs from a fresh build
+set -e
+cd "$(dirname "$0")"
+KERNELS="gemm_f16 gemm_f32 layernorm glu dwconv1d attention conv2d_s2 dwconv2d_s2 gemm_reduce attention_long gemv_f16 dec_step argmax gemm_small16 gemm_small32 gemm_small64 attention_flash gemm_big4 gemm_big8"
+out=spv
+if [ "$1" = "--check" ]; then
+  out=$(mktemp -d)
+  trap 'rm -rf "$out"' EXIT
+fi
+for k in $KERNELS; do
+  glslc --target-env=vulkan1.2 -O -o "$out/$k.spv" "shaders/$k.comp"
+done
+if [ "$1" = "--check" ]; then
+  stale=0
+  for k in $KERNELS; do
+    if ! cmp -s "$out/$k.spv" "spv/$k.spv"; then
+      echo "stale: spv/$k.spv (run crates/voxasr-vk/build-shaders.sh)" >&2
+      stale=1
+    fi
+  done
+  for f in spv/*.spv; do
+    k=$(basename "$f" .spv)
+    case " $KERNELS " in *" $k "*) ;; *) echo "orphan: $f" >&2; stale=1 ;; esac
+  done
+  exit $stale
+fi

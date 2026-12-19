@@ -218,3 +218,46 @@ process (load, device init, one transcription), median of 5.
 
 Transcripts identical to the reference on all four clips; `--selftest`
 (19 checks) and `--compare` (CPU decode vs GPU decode vs CPU backend) pass.
+
+## 2026-12-19: new repo, plain Rust workspace (phase 0 of the native-engine plan)
+
+Seeded from `~/Work/rattle-src/voxasr` at d9597f4. Restructured into a plain
+Cargo workspace on stable rustc (1.100.1):
+
+| Crate | Was | Notes |
+|---|---|---|
+| `crates/voxasr-core` | `engine/src` (gguf, mel, conformer, parakeet, tdt, ops, cpu, kernels, selftest, wav), `extents/` | `#![forbid(unsafe_code)]`, no dependencies |
+| `crates/voxasr-x86` | (new) | intrinsics kernel sets |
+| `crates/voxasr-vk` | `engine/src/vk.rs`, `vkdec.rs`, `voxvk/` | voxvk's C ABI is gone: `ctx.rs` is an internal Rust module |
+| `crates/voxasr` | `engine/src/api.rs`, `device.rs` | facade; mmap `TensorSource` |
+| `tools/cli`, `tools/reftool` | `cli/`, `reftool/` | reftool stays its own workspace (not a default member) |
+
+Removed with the Rattle/Bazel scaffolding:
+- `MODULE.bazel`, `MODULE.bazel.lock`, `.bazelrc`, `.bazelversion`,
+  `user.bazelrc`, every `BUILD.bazel`, `build-voxvk.sh` (staged libvoxvk.so
+  for Bazel).
+- The Rattle crate root `engine/src/lib.rs` and the twin root
+  `engine/twin/lib.rs` (the `#[path]` trick that compiled one source tree
+  twice).
+- The `*_rattle.rs` swaps: `v8_rattle.rs` (`Simd<f32, 8>`) and
+  `vkffi_rattle.rs` (Rattle's FFI imports). Their plain-Rust twins became
+  `voxasr-core/src/v8.rs` and, for vkffi, direct calls into `voxasr-vk`.
+- `extents/src/lib.rt` and `extents/proofs/Lib.antt` (the proved plain-Rattle
+  shape checks). The same bodies live on as plain Rust in
+  `voxasr-core/src/extents.rs` with unit tests; the proofs stay in rattle-src.
+- `voxvk`'s `cdylib` crate type and its `extern "C"`/`#[no_mangle]` entry
+  points.
+
+Other changes in the move:
+- The GGUF parser reads only the header, through a `TensorSource` trait
+  (`read_at`, optional borrowed `bytes`, optional `path`). Core ships
+  `MemSource` and `FileSource` (pread); the facade adds `MmapSource`.
+- `to_f32` decodes Q8_0 as well.
+- SPIR-V is committed in `crates/voxasr-vk/spv/`; `build-shaders.sh` rebuilds
+  it and `build-shaders.sh --check` fails on stale or orphaned files.
+- Portable kernels fuse multiply-adds only where the target has FMA:
+  `f32::mul_add` at the x86-64 baseline calls libm's software `fmaf`
+  (encode took 17 s for a 1 s clip).
+
+Transcripts after the move, F16, all three fixtures: identical to the
+reference on CPU and Vulkan.

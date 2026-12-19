@@ -1,9 +1,0 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
-
-# Proved: the shape checks that guard every GPU dispatch. The shaders index
-# buffers by the shapes they are given, so these checks are what keep a
-# dispatch inside its buffers. Building this crate checks the proofs.
-rattle_library(
-    name = "extents",
-    visibility = ["//visibility:public"],
-)

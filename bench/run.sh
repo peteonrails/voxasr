@@ -1,5 +1,5 @@
 #!/bin/bash
-# Benchmark voxasr (Rattle verdict build) against transcribe.cpp 0.5.2 on Vulkan.
+# Benchmark voxasr against transcribe.cpp 0.5.2 on Vulkan.
 #   bench/run.sh [steady_runs] [e2e_runs]
 # Steady state: model loaded once, one warmup, median of N transcriptions.
 # End to end: a fresh process per clip (load + device init + one run), median of M.
@@ -14,8 +14,8 @@ CLIPS="$HOME/Work/voxtype/.worktrees/rattle-poc/tests/fixtures/vad/speech_hello.
 $HOME/Work/voxtype/.worktrees/rattle-poc/tests/fixtures/vad/speech_long.wav
 $HOME/Work/rattle-src/fixtures/hello16k.wav
 $PWD/bench/long35.wav"
-VOX=${VOX:-$PWD/bazel-bin/cli/voxasr_cli}
-REF=$PWD/reftool/target/release/reftool
+VOX=${VOX:-$PWD/target/release/voxasr}
+REF=${REF:-$PWD/tools/reftool/target/release/reftool}
 LOCK=/home/pete/Work/rattle-src/bench.lock
 
 wait_quiet() {

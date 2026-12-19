@@ -31,7 +31,9 @@ dependencies = [
 name = "voxasr"
 version = "0.1.0"
 dependencies = [
- "voxvk",
+ "voxasr-core",
+ "voxasr-vk",
+ "voxasr-x86",
 ]
 
 [[package]]
@@ -42,10 +44,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "voxvk"
+name = "voxasr-core"
+version = "0.1.0"
+
+[[package]]
+name = "voxasr-vk"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "voxasr-core",
+]
+
+[[package]]
+name = "voxasr-x86"
+version = "0.1.0"
+dependencies = [
+ "voxasr-core",
 ]
 
 [[package]]

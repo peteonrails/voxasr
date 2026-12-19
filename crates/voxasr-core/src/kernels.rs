@@ -47,6 +47,10 @@ pub struct KernelSet {
     pub block_f32: fn(x: &[f32], w: &[f32], y: &mut [f32]),
     /// One row `x` (`k` values) times four consecutive f32 panels: `y[64] =`.
     pub matvec4_f32: fn(x: &[f32], w: &[f32], y: &mut [f32]),
+    /// As `matvec4_f32` for four binary16 panels, widened exactly: the same
+    /// FMA chain per output, so the result is bit for bit `matvec4_f32` on
+    /// the widened weights.
+    pub matvec4_f16: fn(x: &[f32], w: &[u16], y: &mut [f32]),
     /// Binary16 to f32, exactly (zeros, subnormals, infinities and NaN payloads kept).
     pub widen: fn(src: &[u16], dst: &mut [f32]),
     /// Rows of activations per call of `tile_q8`.
@@ -83,6 +87,7 @@ pub static PORTABLE: KernelSet = KernelSet {
     block_panels: 1,
     block_f32: block_f32_ref,
     matvec4_f32: matvec4_f32_ref,
+    matvec4_f16: matvec4_f16_ref,
     widen: widen_ref,
     q8_rows: 4,
     tile_q8: tile_q8_ref,
@@ -263,6 +268,27 @@ fn matvec4_f32_ref(x: &[f32], w: &[f32], y: &mut [f32]) {
     }
 }
 
+fn matvec4_f16_ref(x: &[f32], w: &[u16], y: &mut [f32]) {
+    let k = x.len();
+    assert!(w.len() == 4 * k * PANEL && y.len() == 4 * PANEL, "matvec4: shapes");
+    let mut wv = [0.0f32; PANEL];
+    for p in 0..4 {
+        let pw = &w[p * k * PANEL..(p + 1) * k * PANEL];
+        let z = v8::splat(0.0);
+        let (mut a0, mut a1) = (z, z);
+        for c in 0..k {
+            for l in 0..PANEL {
+                wv[l] = f16_to_f32(pw[c * PANEL + l]);
+            }
+            let s = v8::splat(x[c]);
+            a0 = v8::fma(s, v8::load(&wv[..]), a0);
+            a1 = v8::fma(s, v8::load(&wv[8..]), a1);
+        }
+        v8::store(a0, &mut y[p * PANEL..]);
+        v8::store(a1, &mut y[p * PANEL + 8..]);
+    }
+}
+
 fn tile_q8_ref(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
     const R: usize = 4;
     assert!(w.len() % Q8_BLOCK_BYTES == 0, "tile_q8: shapes");
@@ -419,15 +445,25 @@ pub fn panel_count(n: usize) -> usize {
 
 /// Panel `p` of a row-major `[n][k]` f32 matrix, into `out` (`[k][16]`).
 pub fn pack_panel_f32(w: &[f32], n: usize, k: usize, p: usize, out: &mut [f32]) {
+    pack_panel(w, n, k, p, out)
+}
+
+/// Panel `p` of a row-major `[n][k]` binary16 matrix (as bits), into `out`
+/// (`[k][16]`).
+pub fn pack_panel_u16(w: &[u16], n: usize, k: usize, p: usize, out: &mut [u16]) {
+    pack_panel(w, n, k, p, out)
+}
+
+fn pack_panel<T: Copy + Default>(w: &[T], n: usize, k: usize, p: usize, out: &mut [T]) {
     let r0 = p * PANEL;
     let live = n.saturating_sub(r0).min(PANEL);
-    let mut rows: [&[f32]; PANEL] = [&[]; PANEL];
+    let mut rows: [&[T]; PANEL] = [&[]; PANEL];
     for (l, row) in rows.iter_mut().enumerate().take(live) {
         *row = &w[(r0 + l) * k..(r0 + l + 1) * k];
     }
-    for (c, cell) in out[..k * PANEL].chunks_exact_mut(PANEL).enumerate() {
+    for (c, cell) in out[..k * PANEL].as_chunks_mut::<PANEL>().0.iter_mut().enumerate() {
         for l in 0..PANEL {
-            cell[l] = if l < live { rows[l][c] } else { 0.0 };
+            cell[l] = if l < live { rows[l][c] } else { T::default() };
         }
     }
 }
@@ -441,7 +477,7 @@ pub fn pack_panel_f16(bytes: &[u8], n: usize, k: usize, p: usize, out: &mut [u16
     for (l, row) in rows.iter_mut().enumerate().take(live) {
         *row = &bytes[2 * (r0 + l) * k..2 * (r0 + l + 1) * k];
     }
-    for (c, cell) in out[..k * PANEL].chunks_exact_mut(PANEL).enumerate() {
+    for (c, cell) in out[..k * PANEL].as_chunks_mut::<PANEL>().0.iter_mut().enumerate() {
         for l in 0..PANEL {
             cell[l] = if l < live { (rows[l][2 * c] as u16) | ((rows[l][2 * c + 1] as u16) << 8) } else { 0 };
         }

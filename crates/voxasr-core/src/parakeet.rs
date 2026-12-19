@@ -7,7 +7,7 @@ use crate::conformer::{ConformerLayer, Encoder, Norm, Subsampler};
 use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q8_0};
 use crate::mel::MelConfig;
 use crate::ops::{DType, Weight, WeightSink};
-use crate::tdt::{Lstm, PackedF32, TdtHead};
+use crate::tdt::{Lstm, Packed, TdtHead};
 
 /// Local attention for full-context Parakeet models: keys within 256
 /// encoder frames (20.5 s) of each query. NeMo's long-form setting for these
@@ -94,6 +94,26 @@ fn vecw(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, 
 fn host(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Vec<f32>, String> {
     let i = g.expect(name, dims)?;
     gguf::to_f32(g, src, i)
+}
+
+/// A binary16 tensor's bits, or `None` if it is stored as another type.
+fn host_f16(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Option<Vec<u16>>, String> {
+    let i = g.expect(name, dims)?;
+    if g.tensors[i].dtype != gguf::TYPE_F16 {
+        return Ok(None);
+    }
+    let bytes = g.tensor_vec(src, i)?;
+    Ok(Some(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()))
+}
+
+/// A head matrix `[n][k]` (ggml dims `[k, n]`): binary16 stays binary16 (the
+/// decoder reads it every step, so bytes are time); other types become f32.
+fn host_mat(g: &Gguf, src: &dyn TensorSource, name: &str, n: usize, k: usize, par: &dyn crate::par::Parallel) -> Result<Packed, String> {
+    let dims = [k as u64, n as u64];
+    match host_f16(g, src, name, &dims)? {
+        Some(w) => Ok(Packed::new_f16_on(&w, n, k, par)),
+        None => Ok(Packed::new_on(&host(g, src, name, &dims)?, n, k, par)),
+    }
 }
 
 fn norm(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, prefix: &str, d: usize) -> Result<Norm, String> {
@@ -272,10 +292,16 @@ pub fn load_on(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_
     let mut lstm: Vec<Lstm> = Vec::new();
     let mut l = 0;
     while host_head && l < pred_layers {
-        let wx = host(g, src, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?;
-        let wh = host(g, src, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?;
+        let (nx, nh) = (format!("pred.lstm.{}.Wx", l), format!("pred.lstm.{}.Wh", l));
         let bias = host(g, src, &format!("pred.lstm.{}.bias", l), &[4 * h64])?;
-        lstm.push(Lstm::new(&wx, &wh, bias, hidden, hidden, par));
+        match (host_f16(g, src, &nx, &[h64, 4 * h64])?, host_f16(g, src, &nh, &[h64, 4 * h64])?) {
+            (Some(wx), Some(wh)) => lstm.push(Lstm::new_f16(&wx, &wh, bias, hidden, hidden, par)),
+            _ => {
+                let wx = host(g, src, &nx, &[h64, 4 * h64])?;
+                let wh = host(g, src, &nh, &[h64, 4 * h64])?;
+                lstm.push(Lstm::new(&wx, &wh, bias, hidden, hidden, par));
+            }
+        }
         l += 1;
     }
     let n_out = (vocab_n + n_extra) as u64;
@@ -288,9 +314,9 @@ pub fn load_on(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_
         max_symbols,
         embed: if host_head { host(g, src, "pred.embed.weight", &[h64, vocab_n as u64])? } else { Vec::new() },
         lstm,
-        pred_w: if host_head { PackedF32::new_on(&host(g, src, "joint.pred.weight", &[h64, jh as u64])?, jh, hidden, par) } else { PackedF32::empty() },
+        pred_w: if host_head { host_mat(g, src, "joint.pred.weight", jh, hidden, par)? } else { Packed::empty() },
         pred_b: if host_head { host(g, src, "joint.pred.bias", &[jh as u64])? } else { Vec::new() },
-        out_w: if host_head { PackedF32::new_on(&host(g, src, "joint.out.weight", &[jh as u64, n_out])?, n_out as usize, jh, par) } else { PackedF32::empty() },
+        out_w: if host_head { host_mat(g, src, "joint.out.weight", n_out as usize, jh, par)? } else { Packed::empty() },
         out_b: host(g, src, "joint.out.bias", &[n_out])?,
     };
     let joint_enc_w = mat(g, src, ops, "joint.enc.weight", &[d64, jh as u64], jh, d)?;

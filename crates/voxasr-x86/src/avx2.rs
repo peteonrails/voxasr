@@ -19,6 +19,7 @@ pub(crate) static SET: KernelSet = KernelSet {
     block_panels: 1,
     block_f32,
     matvec4_f32,
+    matvec4_f16,
     widen,
     q8_rows: 2,
     tile_q8,
@@ -107,6 +108,30 @@ unsafe fn matvec4_k(x: *const f32, w: *const f32, k: usize, y: *mut f32) {
         for p in 0..4 {
             a[2 * p] = _mm256_fmadd_ps(s, _mm256_loadu_ps(w.add(p * ps + c * PANEL)), a[2 * p]);
             a[2 * p + 1] = _mm256_fmadd_ps(s, _mm256_loadu_ps(w.add(p * ps + c * PANEL + 8)), a[2 * p + 1]);
+        }
+    }
+    for p in 0..4 {
+        _mm256_storeu_ps(y.add(p * PANEL), a[2 * p]);
+        _mm256_storeu_ps(y.add(p * PANEL + 8), a[2 * p + 1]);
+    }
+}
+
+fn matvec4_f16(x: &[f32], w: &[u16], y: &mut [f32]) {
+    assert!(w.len() == 4 * x.len() * PANEL && y.len() == 4 * PANEL, "matvec4: shapes");
+    unsafe { matvec4_f16_k(x.as_ptr(), w.as_ptr(), x.len(), y.as_mut_ptr()) }
+}
+
+/// `matvec4_k` with the weights widened in registers.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn matvec4_f16_k(x: *const f32, w: *const u16, k: usize, y: *mut f32) {
+    let mut a = [_mm256_setzero_ps(); 8];
+    let ps = k * PANEL;
+    for c in 0..k {
+        let s = _mm256_set1_ps(*x.add(c));
+        for p in 0..4 {
+            let wp = w.add(p * ps + c * PANEL);
+            a[2 * p] = _mm256_fmadd_ps(s, _mm256_cvtph_ps(_mm_loadu_si128(wp as *const __m128i)), a[2 * p]);
+            a[2 * p + 1] = _mm256_fmadd_ps(s, _mm256_cvtph_ps(_mm_loadu_si128(wp.add(8) as *const __m128i)), a[2 * p + 1]);
         }
     }
     for p in 0..4 {

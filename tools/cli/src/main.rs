@@ -193,7 +193,9 @@ fn compare(rt: &Runtime, files: &[String]) {
     }
 }
 
-/// VmRSS in KiB, open file descriptors, and amdgpu VRAM in use (bytes), if readable.
+/// VmRSS in KiB, open file descriptors, and this process's VRAM in bytes
+/// (the `drm-memory-vram` of its DRM file descriptors, as amdgpu, i915/xe
+/// and others report them), if any are open.
 fn process_stats() -> (u64, usize, Option<u64>) {
     let rss = std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -201,13 +203,18 @@ fn process_stats() -> (u64, usize, Option<u64>) {
         .unwrap_or(0);
     let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0);
     let mut vram = None;
-    if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
+    if let Ok(dir) = std::fs::read_dir("/proc/self/fdinfo") {
         for e in dir.flatten() {
-            let p = e.path().join("device/mem_info_vram_used");
-            if let Ok(s) = std::fs::read_to_string(&p) {
-                if let Ok(v) = s.trim().parse::<u64>() {
-                    vram = Some(vram.unwrap_or(0) + v);
-                }
+            let Ok(s) = std::fs::read_to_string(e.path()) else { continue };
+            for l in s.lines().filter(|l| l.starts_with("drm-memory-vram:")) {
+                let mut it = l.split_whitespace().skip(1);
+                let (Some(v), unit) = (it.next().and_then(|v| v.parse::<u64>().ok()), it.next()) else { continue };
+                let bytes = match unit {
+                    Some("KiB") => v << 10,
+                    Some("MiB") => v << 20,
+                    _ => v,
+                };
+                vram = Some(vram.unwrap_or(0) + bytes);
             }
         }
     }

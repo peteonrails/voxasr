@@ -295,7 +295,7 @@ impl Runtime {
         if trace {
             eprintln!("load: frontend {:.1} ms", ms(tl));
         }
-        Ok(Arc::new(Model { device, info, def, frontend, backend, ks: self.ks, par: self.par.clone(), host_decoder }))
+        Ok(Arc::new(Model { device, info, def, frontend, backend, ks: self.ks, par: self.par.clone(), host_decoder, _trim: Trim }))
     }
 }
 
@@ -344,6 +344,17 @@ pub struct Model {
     ks: &'static KernelSet,
     par: Arc<dyn Parallel>,
     host_decoder: bool,
+    // Last, so it runs after the weights above are freed.
+    _trim: Trim,
+}
+
+/// Returns freed weight memory to the system when the model goes.
+struct Trim;
+
+impl Drop for Trim {
+    fn drop(&mut self) {
+        crate::source::release_free_memory();
+    }
 }
 
 impl Model {

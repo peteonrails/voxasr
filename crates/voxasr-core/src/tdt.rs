@@ -107,6 +107,11 @@ pub struct DecodeState {
     pg_new: Vec<f32>,
     z: Vec<f32>,
     logits: Vec<f32>,
+    /// The joint for a window of frames: inputs packed `[jh][rows]`, logits
+    /// as `[groups][rows][16 * panels]` tiles, and each frame's decision.
+    wz: Vec<f32>,
+    wlogits: Vec<f32>,
+    wres: Vec<(usize, usize)>,
 }
 
 impl TdtHead {
@@ -137,6 +142,9 @@ impl TdtHead {
             pg_new: vec![0.0f32; self.joint_hidden],
             z: vec![0.0f32; self.joint_hidden],
             logits: vec![0.0f32; self.out_b.len()],
+            wz: Vec::new(),
+            wlogits: Vec::new(),
+            wres: Vec::new(),
         }
     }
 
@@ -213,10 +221,93 @@ impl TdtHead {
         self.out_w.gemv(ks, par, &s.z, &self.out_b, &mut s.logits);
     }
 
+    /// Decisions for frames `t0 .. t0 + rows` (at most `ks.block_rows`) under
+    /// the accepted predictor output: the joint's output layer for all of
+    /// them in one pass over its weights (the block kernel, so each logit is
+    /// the same FMA chain `matvec4` computes), then an argmax per frame.
+    fn joint_window(&self, s: &mut DecodeState, enc_proj: &[f32], t0: usize, rows: usize, ks: &KernelSet, par: &dyn Parallel) {
+        let jh = self.joint_hidden;
+        let r = ks.block_rows;
+        let bp = ks.block_panels;
+        let w = &self.out_w;
+        let groups = w.np / bp;
+        let tile = r * PANEL * bp;
+        s.wz.clear();
+        s.wz.resize(jh * r, 0.0);
+        for j in 0..rows {
+            let e = &enc_proj[(t0 + j) * jh..(t0 + j + 1) * jh];
+            for c in 0..jh {
+                let v = e[c] + s.pg[c];
+                s.wz[c * r + j] = if v > 0.0 { v } else { 0.0 };
+            }
+        }
+        s.wlogits.clear();
+        s.wlogits.resize(groups * tile, 0.0);
+        {
+            let wz: &[f32] = &s.wz;
+            let jobs = par.threads().min(groups).max(1);
+            let per = (groups + jobs - 1) / jobs;
+            let mut sizes = Vec::with_capacity(jobs);
+            let mut g = 0;
+            while g < groups {
+                let n = per.min(groups - g);
+                sizes.push(n * tile);
+                g += n;
+            }
+            let slots = crate::par::Slots::new(&mut s.wlogits, &sizes);
+            par.run(slots.len(), &|j| {
+                let Some(out) = slots.take(j) else { return };
+                for (i, y) in out.chunks_mut(tile).enumerate() {
+                    let p = (j * per + i) * bp;
+                    (ks.block_f32)(wz, &w.data[p * jh * PANEL..(p + bp) * jh * PANEL], y);
+                }
+            });
+        }
+        s.wres.clear();
+        s.wres.resize(rows, (usize::MAX, 0));
+    }
+
+    /// The decision for row `j` of the last window (computed on first use).
+    fn window_decision(&self, s: &mut DecodeState, j: usize, ks: &KernelSet) -> (usize, usize) {
+        if s.wres[j].0 != usize::MAX {
+            return s.wres[j];
+        }
+        let gw = PANEL * ks.block_panels;
+        let tile = ks.block_rows * gw;
+        let n_tok = self.vocab;
+        let n_out = self.out_b.len();
+        // Logit c of row j, plus its bias; ties go to the lowest index.
+        let (mut best, mut bv) = (0usize, f32::NEG_INFINITY);
+        let (mut bd, mut dv) = (0usize, f32::NEG_INFINITY);
+        let mut c = 0;
+        let mut g = 0;
+        while c < n_out {
+            let row = &s.wlogits[g * tile + j * gw..g * tile + (j + 1) * gw];
+            let n = gw.min(n_out - c);
+            for i in 0..n {
+                let v = row[i] + self.out_b[c + i];
+                if c + i < n_tok {
+                    if v > bv {
+                        best = c + i;
+                        bv = v;
+                    }
+                } else if v > dv {
+                    bd = c + i - n_tok;
+                    dv = v;
+                }
+            }
+            c += n;
+            g += 1;
+        }
+        s.wres[j] = (best, bd);
+        (best, bd)
+    }
+
     /// Greedy TDT decoding over `t` frames of `enc_proj` ([t][joint_hidden]).
     pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, ks: &KernelSet, par: &dyn Parallel) -> Vec<usize> {
         let trace = std::env::var("VOXASR_TRACE_DECODE").map(|v| v == "1").unwrap_or(false);
-        let mut src = CpuJoint { head: self, s, enc_proj, ks, par, trace };
+        let window = std::env::var("VOXASR_DECODE_WINDOW").map(|v| v != "0").unwrap_or(true);
+        let mut src = CpuJoint { head: self, s, enc_proj, t_len: t, ks, par, trace: trace || !window, ws: 0, wl: 0, fresh: true };
         greedy(&mut src, t, self.blank, &self.durations, self.max_symbols)
     }
 }
@@ -277,9 +368,15 @@ pub struct CpuJoint<'a> {
     head: &'a TdtHead,
     s: &'a mut DecodeState,
     enc_proj: &'a [f32],
+    t_len: usize,
     ks: &'a KernelSet,
     par: &'a dyn Parallel,
     trace: bool,
+    /// The window of frames whose decisions are known: [ws, ws + wl).
+    ws: usize,
+    wl: usize,
+    /// No query since the predictor last changed.
+    fresh: bool,
 }
 
 impl<'a> JointSource for CpuJoint<'a> {
@@ -299,14 +396,32 @@ impl<'a> JointSource for CpuJoint<'a> {
         // state after it is where the first emitted token's step starts.
         h.predict(self.s, h.blank, self.ks, self.par);
         h.accept(self.s);
+        self.wl = 0;
+        self.fresh = true;
     }
 
     fn emit(&mut self, token: usize, _t: usize) {
         self.head.predict(self.s, token, self.ks, self.par);
         self.head.accept(self.s);
+        self.wl = 0;
+        self.fresh = true;
     }
 
     fn query(&mut self, t: usize) -> (usize, usize) {
+        // The first query after the predictor changes is often followed by
+        // an emit, so it gets one frame. Later ones are in a run of blanks:
+        // a window of frames then shares one pass over the weights.
+        let first = self.fresh;
+        self.fresh = false;
+        if !self.trace && !first {
+            if t < self.ws || t >= self.ws + self.wl {
+                let rows = self.ks.block_rows.min(self.t_len - t);
+                self.head.joint_window(self.s, self.enc_proj, t, rows, self.ks, self.par);
+                self.ws = t;
+                self.wl = rows;
+            }
+            return self.head.window_decision(self.s, t - self.ws, self.ks);
+        }
         let h = self.head;
         let jh = h.joint_hidden;
         let e = &self.enc_proj[t * jh..(t + 1) * jh];

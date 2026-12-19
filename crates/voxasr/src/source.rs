@@ -19,6 +19,19 @@ const MADV_WILLNEED: i32 = 3;
 const MADV_DONTNEED: i32 = 4;
 const MADV_HUGEPAGE: i32 = 14;
 
+/// Give freed heap memory back to the system. glibc raises its mmap
+/// threshold after the first large free, so most weight buffers come from
+/// the heap, and freeing them alone does not lower the resident size.
+pub fn release_free_memory() {
+    #[cfg(target_env = "gnu")]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe { malloc_trim(0) };
+    }
+}
+
 /// Ask for transparent huge pages over the whole 2 MB pages inside
 /// `[addr, addr + bytes)` (a hint: the kernel may decline). Weights are
 /// streamed every pass, so fewer TLB misses help, and loading faults in

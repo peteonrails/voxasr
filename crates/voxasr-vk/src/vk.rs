@@ -48,6 +48,7 @@ pub const K_GEMV_Q8: u32 = 24;
 const K_QUANT_Q8: u32 = 25;
 const K_ATTENTION_PLAIN: u32 = 26;
 const K_ACT: u32 = 27;
+const K_ATTENTION_FLASH64: u32 = 28;
 /// Longest sequence the plain attention kernel takes (its score array).
 const ATT_PLAIN_MAX_T: usize = 1024;
 /// Split K until a GEMM has about this many workgroups.
@@ -650,6 +651,8 @@ impl Ops for VkOps {
         let macs = (3 * t * span * d) as f64;
         if dk == 128 && t >= FLASH_T {
             self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1, macs);
+        } else if dk == 64 && t >= FLASH_T {
+            self.dispatch(K_ATTENTION_FLASH64, &p, ceil_div(t, 16), heads as u32, 1, macs);
         } else {
             let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
             self.dispatch(kernel, &p, t as u32, heads as u32, 1, macs);

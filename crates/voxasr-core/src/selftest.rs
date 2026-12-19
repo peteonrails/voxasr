@@ -251,6 +251,27 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
         };
         out.push((name, r, 1e-3));
     }
+    // Sortformer's encoder: 8 heads of 64, up to 378 frames, full context.
+    for &(t, window) in [(61usize, 0usize), (190, 0), (378, 0), (455, 64)].iter() {
+        let d = 512;
+        let qkv = rng.fill(t * 3 * d, 1.0);
+        let pos = rng.fill((2 * t - 1) * d, 1.0);
+        let a = ops.arena_create();
+        let r = (|| {
+            let q = ops.buffer(a, t * 3 * d)?;
+            let p = ops.buffer(a, (2 * t - 1) * d)?;
+            let o = ops.buffer(a, t * d)?;
+            ops.write(q, &qkv)?;
+            ops.write(p, &pos)?;
+            ops.rel_attention(q, p, &w[10], &w[11], o, t, 8, 64, window);
+            ops.flush()?;
+            let mut r = vec![0.0f32; t * d];
+            ops.read(o, &mut r)?;
+            Ok(r)
+        })();
+        ops.arena_free(a);
+        out.push((format!("rel_attention dk=64 t={} window={}", t, window), r?, 1e-3));
+    }
     for (act, name) in [(Act::Relu, "relu"), (Act::Sigmoid, "sigmoid"), (Act::Silu, "silu")] {
         let mut x = rng.fill(4099, 8.0);
         x[7] = 90.0;

@@ -1,0 +1,19 @@
+// Compiles every shaders/*.comp to SPIR-V with glslc into OUT_DIR.
+use std::process::Command;
+
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2"];
+    for name in names {
+        let src = format!("shaders/{}.comp", name);
+        println!("cargo:rerun-if-changed={}", src);
+        let status = Command::new("glslc")
+            .args(["--target-env=vulkan1.2", "-O", "-o"])
+            .arg(format!("{}/{}.spv", out, name))
+            .arg(&src)
+            .status()
+            .expect("glslc");
+        assert!(status.success(), "glslc failed on {}", src);
+    }
+    println!("cargo:rerun-if-changed=shaders/common.glsl");
+}

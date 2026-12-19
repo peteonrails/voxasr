@@ -1,0 +1,11 @@
+[package]
+name = "reftool"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+transcribe-cpp = { version = "=0.5.2", default-features = false, features = ["vulkan"] }
+hound = "3.5"
+
+[workspace]

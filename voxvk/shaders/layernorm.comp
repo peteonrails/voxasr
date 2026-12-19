@@ -1,0 +1,40 @@
+#version 460
+#include "common.glsl"
+// One workgroup per row: y = (x - mean) / sqrt(var + eps) * gamma + beta.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 x; uvec2 y; uvec2 gamma; uvec2 beta;
+    uint rows; uint cols; float eps;
+} p;
+shared float red[256];
+
+float reduce_sum(float v) {
+    uint tid = gl_LocalInvocationID.x;
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    FBuf X = FBuf(p.x);
+    FBuf Y = FBuf(p.y);
+    FBuf G = FBuf(p.gamma);
+    FBuf Bt = FBuf(p.beta);
+    uint base = row * p.cols;
+    float s = 0.0;
+    for (uint c = tid; c < p.cols; c += 256u) s += X.v[base + c];
+    float mean = reduce_sum(s) / float(p.cols);
+    float q = 0.0;
+    for (uint c = tid; c < p.cols; c += 256u) { float d = X.v[base + c] - mean; q += d * d; }
+    float var = reduce_sum(q) / float(p.cols);
+    float inv = inversesqrt(var + p.eps);
+    for (uint c = tid; c < p.cols; c += 256u) Y.v[base + c] = (X.v[base + c] - mean) * inv * G.v[c] + Bt.v[c];
+}

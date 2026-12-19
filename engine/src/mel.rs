@@ -1,0 +1,266 @@
+//! Log-mel frontend, following NeMo's AudioToMelSpectrogramPreprocessor
+//! (FilterbankFeatures): pre-emphasis, a centered STFT with a symmetric Hann
+//! window zero-padded to n_fft, power spectrum, a Slaney-normalized mel
+//! filterbank (librosa's construction, htk = false), log with an additive
+//! guard of 2^-24, and per-feature normalization over the utterance.
+//! Dither is a training-time augmentation and is not applied.
+
+pub struct MelConfig {
+    pub sample_rate: usize,
+    pub n_fft: usize,
+    pub win_length: usize,
+    pub hop: usize,
+    pub n_mels: usize,
+    pub f_min: f64,
+    pub f_max: f64,
+    pub preemph: f32,
+}
+
+pub struct Frontend {
+    pub cfg: MelConfig,
+    window: Vec<f64>,   // n_fft long, the win_length Hann centered
+    filters: Vec<f32>,  // [n_mels][n_bins]
+    n_bins: usize,
+    cos_tab: Vec<f64>,
+    sin_tab: Vec<f64>,
+    bitrev: Vec<usize>,
+}
+
+fn hz_to_mel(f: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = (6.4f64).ln() / 27.0;
+    if f >= min_log_hz {
+        min_log_mel + (f / min_log_hz).ln() / logstep
+    } else {
+        f / f_sp
+    }
+}
+
+fn mel_to_hz(m: f64) -> f64 {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = (6.4f64).ln() / 27.0;
+    if m >= min_log_mel {
+        min_log_hz * (logstep * (m - min_log_mel)).exp()
+    } else {
+        f_sp * m
+    }
+}
+
+impl Frontend {
+    pub fn new(cfg: MelConfig) -> Result<Frontend, String> {
+        let n_fft = cfg.n_fft;
+        if n_fft < 4 || (n_fft & (n_fft - 1)) != 0 || cfg.win_length > n_fft || cfg.win_length < 2 {
+            return Err(String::from("mel: n_fft must be a power of two >= win_length"));
+        }
+        let n_bins = n_fft / 2 + 1;
+        // Symmetric Hann (torch.hann_window(periodic=False)), centered in n_fft.
+        let mut window = vec![0.0f64; n_fft];
+        let off = (n_fft - cfg.win_length) / 2;
+        let denom = (cfg.win_length - 1) as f64;
+        let mut i = 0;
+        while i < cfg.win_length {
+            let x = 2.0 * std::f64::consts::PI * (i as f64) / denom;
+            window[off + i] = 0.5 - 0.5 * x.cos();
+            i += 1;
+        }
+        // Mel filterbank.
+        let n_mels = cfg.n_mels;
+        let mut fft_freqs = vec![0.0f64; n_bins];
+        let mut b = 0;
+        while b < n_bins {
+            fft_freqs[b] = (b as f64) * (cfg.sample_rate as f64) / (n_fft as f64);
+            b += 1;
+        }
+        let m_lo = hz_to_mel(cfg.f_min);
+        let m_hi = hz_to_mel(cfg.f_max);
+        let mut mel_f = vec![0.0f64; n_mels + 2];
+        let mut k = 0;
+        while k < n_mels + 2 {
+            let m = m_lo + (m_hi - m_lo) * (k as f64) / ((n_mels + 1) as f64);
+            mel_f[k] = mel_to_hz(m);
+            k += 1;
+        }
+        let mut filters = vec![0.0f32; n_mels * n_bins];
+        let mut m = 0;
+        while m < n_mels {
+            let lower_w = mel_f[m + 1] - mel_f[m];
+            let upper_w = mel_f[m + 2] - mel_f[m + 1];
+            let enorm = 2.0 / (mel_f[m + 2] - mel_f[m]);
+            let mut b = 0;
+            while b < n_bins {
+                let lower = (fft_freqs[b] - mel_f[m]) / lower_w;
+                let upper = (mel_f[m + 2] - fft_freqs[b]) / upper_w;
+                let mut w = if lower < upper { lower } else { upper };
+                if w < 0.0 {
+                    w = 0.0;
+                }
+                filters[m * n_bins + b] = (w * enorm) as f32;
+                b += 1;
+            }
+            m += 1;
+        }
+        // FFT tables.
+        let mut cos_tab = vec![0.0f64; n_fft / 2];
+        let mut sin_tab = vec![0.0f64; n_fft / 2];
+        let mut i = 0;
+        while i < n_fft / 2 {
+            let a = -2.0 * std::f64::consts::PI * (i as f64) / (n_fft as f64);
+            cos_tab[i] = a.cos();
+            sin_tab[i] = a.sin();
+            i += 1;
+        }
+        let mut bits = 0;
+        while (1usize << bits) < n_fft {
+            bits += 1;
+        }
+        let mut bitrev = vec![0usize; n_fft];
+        let mut i = 0;
+        while i < n_fft {
+            let mut r = 0usize;
+            let mut j = 0;
+            while j < bits {
+                if (i >> j) & 1 == 1 {
+                    r |= 1 << (bits - 1 - j);
+                }
+                j += 1;
+            }
+            bitrev[i] = r;
+            i += 1;
+        }
+        Ok(Frontend { cfg, window, filters, n_bins, cos_tab, sin_tab, bitrev })
+    }
+
+    /// Number of feature frames for `n_samples` of audio (centered STFT).
+    pub fn n_frames(&self, n_samples: usize) -> usize {
+        n_samples / self.cfg.hop + 1
+    }
+
+    fn fft(&self, re: &mut [f64], im: &mut [f64]) {
+        let n = self.cfg.n_fft;
+        let mut i = 0;
+        while i < n {
+            let j = self.bitrev[i];
+            if j > i {
+                let t = re[i];
+                re[i] = re[j];
+                re[j] = t;
+                let t = im[i];
+                im[i] = im[j];
+                im[j] = t;
+            }
+            i += 1;
+        }
+        let mut size = 2;
+        while size <= n {
+            let half = size / 2;
+            let step = n / size;
+            let mut start = 0;
+            while start < n {
+                let mut k = 0;
+                while k < half {
+                    let wr = self.cos_tab[k * step];
+                    let wi = self.sin_tab[k * step];
+                    let a = start + k;
+                    let b = a + half;
+                    let tr = re[b] * wr - im[b] * wi;
+                    let ti = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                    k += 1;
+                }
+                start += size;
+            }
+            size *= 2;
+        }
+    }
+
+    /// Features as [n_frames][n_mels], row-major. `out` must hold
+    /// n_frames(audio.len()) * n_mels values.
+    pub fn compute(&self, audio: &[f32], out: &mut [f32]) {
+        let n_fft = self.cfg.n_fft;
+        let hop = self.cfg.hop;
+        let n_mels = self.cfg.n_mels;
+        let n_bins = self.n_bins;
+        let n = audio.len();
+        let frames = self.n_frames(n);
+        // Pre-emphasis.
+        let mut x = vec![0.0f64; n];
+        if n > 0 {
+            x[0] = audio[0] as f64;
+        }
+        let mut i = 1;
+        while i < n {
+            x[i] = (audio[i] as f64) - (self.cfg.preemph as f64) * (audio[i - 1] as f64);
+            i += 1;
+        }
+        let pad = n_fft / 2;
+        let mut re = vec![0.0f64; n_fft];
+        let mut im = vec![0.0f64; n_fft];
+        let mut power = vec![0.0f64; n_bins];
+        let guard = 1.0f64 / 16777216.0;
+        let mut t = 0;
+        while t < frames {
+            // Frame t covers padded[t*hop .. t*hop + n_fft], padded = pad zeros + x + pad zeros.
+            let mut k = 0;
+            while k < n_fft {
+                let pos = t * hop + k;
+                let v = if pos >= pad && pos - pad < n { x[pos - pad] } else { 0.0 };
+                re[k] = v * self.window[k];
+                im[k] = 0.0;
+                k += 1;
+            }
+            self.fft(&mut re, &mut im);
+            let mut b = 0;
+            while b < n_bins {
+                power[b] = re[b] * re[b] + im[b] * im[b];
+                b += 1;
+            }
+            let mut m = 0;
+            while m < n_mels {
+                let mut acc = 0.0f64;
+                let row = m * n_bins;
+                let mut b = 0;
+                while b < n_bins {
+                    acc += (self.filters[row + b] as f64) * power[b];
+                    b += 1;
+                }
+                out[t * n_mels + m] = (acc + guard).ln() as f32;
+                m += 1;
+            }
+            t += 1;
+        }
+        // Per-feature normalization (unbiased std, +1e-5 on the std).
+        let mut m = 0;
+        while m < n_mels {
+            let mut mean = 0.0f64;
+            let mut t = 0;
+            while t < frames {
+                mean += out[t * n_mels + m] as f64;
+                t += 1;
+            }
+            mean /= frames as f64;
+            let mut var = 0.0f64;
+            let mut t = 0;
+            while t < frames {
+                let d = (out[t * n_mels + m] as f64) - mean;
+                var += d * d;
+                t += 1;
+            }
+            let denom = if frames > 1 { (frames - 1) as f64 } else { 1.0 };
+            let std = (var / denom).sqrt() + 1e-5;
+            let mut t = 0;
+            while t < frames {
+                let v = ((out[t * n_mels + m] as f64) - mean) / std;
+                out[t * n_mels + m] = v as f32;
+                t += 1;
+            }
+            m += 1;
+        }
+    }
+}

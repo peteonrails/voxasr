@@ -1,0 +1,281 @@
+//! Parakeet TDT model definition: reads hyperparameters and tensors from the
+//! GGUF, checks every shape against the hyperparameters, and builds the
+//! shared conformer encoder plus the TDT head. Tensor names and shapes are
+//! the GGUF file's own; the math is NeMo's (see conformer.rs, tdt.rs).
+
+use crate::conformer::{ConformerLayer, Encoder, Norm, Subsampler};
+use crate::gguf::{self, Gguf, TYPE_F16, TYPE_F32};
+use crate::mel::MelConfig;
+use crate::ops::{Ops, Weight};
+use crate::tdt::{Lstm, TdtHead};
+
+pub struct Parakeet {
+    pub encoder: Encoder,
+    pub joint_enc_w: Weight,
+    pub joint_enc_b: Weight,
+    pub head: TdtHead,
+    pub mel: MelConfig,
+    pub vocab: Vec<String>,
+}
+
+fn mat(g: &Gguf, ops: &mut dyn Ops, name: &str, dims: &[u64], rows: usize, cols: usize) -> Result<Weight, String> {
+    let i = g.expect(name, dims)?;
+    let t = &g.tensors[i];
+    if t.dtype == TYPE_F16 {
+        let parts: [&[u8]; 1] = [g.tensor_bytes(i)];
+        Ok(ops.weight_f16(&parts, rows, cols))
+    } else if t.dtype == TYPE_F32 {
+        let v = gguf::to_f32(g, i)?;
+        Ok(ops.weight_f32(&v, rows, cols))
+    } else {
+        Err(format!("{}: unsupported type {}", name, t.dtype))
+    }
+}
+
+fn vecw(g: &Gguf, ops: &mut dyn Ops, name: &str, n: usize) -> Result<Weight, String> {
+    let i = g.expect(name, &[n as u64])?;
+    let v = gguf::to_f32(g, i)?;
+    Ok(ops.weight_f32(&v, 1, n))
+}
+
+fn host(g: &Gguf, name: &str, dims: &[u64]) -> Result<Vec<f32>, String> {
+    let i = g.expect(name, dims)?;
+    gguf::to_f32(g, i)
+}
+
+fn norm(g: &Gguf, ops: &mut dyn Ops, prefix: &str, d: usize) -> Result<Norm, String> {
+    Ok(Norm {
+        gamma: vecw(g, ops, &format!("{}.weight", prefix), d)?,
+        beta: vecw(g, ops, &format!("{}.bias", prefix), d)?,
+    })
+}
+
+fn key_usize(g: &Gguf, k: &str) -> Result<usize, String> {
+    Ok(g.get_u64(k)? as usize)
+}
+
+pub fn load(g: &Gguf, ops: &mut dyn Ops) -> Result<Parakeet, String> {
+    if g.get_str("general.architecture")? != "parakeet" {
+        return Err(String::from("not a parakeet model"));
+    }
+    if g.get_str("stt.parakeet.head_kind")? != "tdt" {
+        return Err(String::from("only the TDT head is supported"));
+    }
+    let n_layers = key_usize(g, "stt.parakeet.encoder.n_layers")?;
+    let d = key_usize(g, "stt.parakeet.encoder.d_model")?;
+    let heads = key_usize(g, "stt.parakeet.encoder.n_heads")?;
+    let d_ff = key_usize(g, "stt.parakeet.encoder.d_ff")?;
+    let kconv = key_usize(g, "stt.parakeet.encoder.conv_kernel")?;
+    let sub_factor = key_usize(g, "stt.parakeet.encoder.subsampling_factor")?;
+    let c = key_usize(g, "stt.parakeet.encoder.subsampling_channels")?;
+    let n_mels = key_usize(g, "stt.frontend.num_mels")?;
+    if sub_factor != 8 {
+        return Err(String::from("only 8x subsampling is supported"));
+    }
+    if g.get_bool("stt.parakeet.encoder.use_bias")? || g.get_bool("stt.parakeet.encoder.xscaling")? {
+        return Err(String::from("encoder biases / xscaling are not supported yet"));
+    }
+    if g.get_i64("stt.parakeet.encoder.att_context_left")? != -1 || g.get_i64("stt.parakeet.encoder.att_context_right")? != -1 {
+        return Err(String::from("only full-context attention is supported"));
+    }
+    if g.get_str("stt.parakeet.encoder.conv_norm_type")? != "batch_norm" {
+        return Err(String::from("only batch_norm conv norm is supported"));
+    }
+    if heads == 0 || d % heads != 0 || kconv % 2 != 1 {
+        return Err(String::from("bad encoder hyperparameters"));
+    }
+    let mel = MelConfig {
+        sample_rate: key_usize(g, "stt.frontend.sample_rate")?,
+        n_fft: key_usize(g, "stt.frontend.n_fft")?,
+        win_length: key_usize(g, "stt.frontend.win_length")?,
+        hop: key_usize(g, "stt.frontend.hop_length")?,
+        n_mels,
+        f_min: g.get_f64("stt.frontend.f_min")?,
+        f_max: g.get_f64("stt.frontend.f_max")?,
+        preemph: g.get_f64("stt.frontend.pre_emphasis")? as f32,
+    };
+    if g.get_str("stt.frontend.normalize")? != "per_feature" || g.get_str("stt.frontend.window")? != "hann" {
+        return Err(String::from("unsupported frontend settings"));
+    }
+    let d64 = d as u64;
+    let c64 = c as u64;
+
+    // Subsampling.
+    let f3 = crate::ops::s2_len(crate::ops::s2_len(crate::ops::s2_len(n_mels)));
+    let out_in = c * f3;
+    let out_w = {
+        // Reorder input columns from (channel, freq) to (freq, channel).
+        let src = host(g, "enc.pre_encode.out.weight", &[out_in as u64, d64])?;
+        let mut dst = vec![0.0f32; src.len()];
+        let mut o = 0;
+        while o < d {
+            let mut ch = 0;
+            while ch < c {
+                let mut f = 0;
+                while f < f3 {
+                    dst[o * out_in + f * c + ch] = src[o * out_in + ch * f3 + f];
+                    f += 1;
+                }
+                ch += 1;
+            }
+            o += 1;
+        }
+        ops.weight_f32(&dst, d, out_in)
+    };
+    let sub = Subsampler {
+        channels: c,
+        conv0_w: mat(g, ops, "enc.pre_encode.conv.0.weight", &[3, 3, 1, c64], c, 9)?,
+        conv0_b: vecw(g, ops, "enc.pre_encode.conv.0.bias", c)?,
+        dw1_w: mat(g, ops, "enc.pre_encode.conv.2.weight", &[3, 3, 1, c64], c, 9)?,
+        dw1_b: vecw(g, ops, "enc.pre_encode.conv.2.bias", c)?,
+        pw1_w: mat(g, ops, "enc.pre_encode.conv.3.weight", &[1, 1, c64, c64], c, c)?,
+        pw1_b: vecw(g, ops, "enc.pre_encode.conv.3.bias", c)?,
+        dw2_w: mat(g, ops, "enc.pre_encode.conv.5.weight", &[3, 3, 1, c64], c, 9)?,
+        dw2_b: vecw(g, ops, "enc.pre_encode.conv.5.bias", c)?,
+        pw2_w: mat(g, ops, "enc.pre_encode.conv.6.weight", &[1, 1, c64, c64], c, c)?,
+        pw2_b: vecw(g, ops, "enc.pre_encode.conv.6.bias", c)?,
+        out_w,
+        out_b: vecw(g, ops, "enc.pre_encode.out.bias", d)?,
+    };
+
+    let dk = d / heads;
+    let mut layers: Vec<ConformerLayer> = Vec::with_capacity(n_layers);
+    let mut li = 0;
+    while li < n_layers {
+        let p = format!("enc.blocks.{}", li);
+        let qi = g.expect(&format!("{}.attn.linear_q.weight", p), &[d64, d64])?;
+        let ki = g.expect(&format!("{}.attn.linear_k.weight", p), &[d64, d64])?;
+        let vi = g.expect(&format!("{}.attn.linear_v.weight", p), &[d64, d64])?;
+        let qkv = if g.tensors[qi].dtype == TYPE_F16 && g.tensors[ki].dtype == TYPE_F16 && g.tensors[vi].dtype == TYPE_F16 {
+            let parts: [&[u8]; 3] = [g.tensor_bytes(qi), g.tensor_bytes(ki), g.tensor_bytes(vi)];
+            ops.weight_f16(&parts, 3 * d, d)
+        } else {
+            let mut all = gguf::to_f32(g, qi)?;
+            for &x in &gguf::to_f32(g, ki)? {
+                all.push(x);
+            }
+            for &x in &gguf::to_f32(g, vi)? {
+                all.push(x);
+            }
+            ops.weight_f32(&all, 3 * d, d)
+        };
+        // Fold BatchNorm (eval mode) into a per-channel scale and shift.
+        let bw = host(g, &format!("{}.conv.bn.weight", p), &[d64])?;
+        let bb = host(g, &format!("{}.conv.bn.bias", p), &[d64])?;
+        let bm = host(g, &format!("{}.conv.bn.running_mean", p), &[d64])?;
+        let bv = host(g, &format!("{}.conv.bn.running_var", p), &[d64])?;
+        let mut scale = vec![0.0f32; d];
+        let mut shift = vec![0.0f32; d];
+        let mut j = 0;
+        while j < d {
+            let s = bw[j] / (bv[j] + 1e-5).sqrt();
+            scale[j] = s;
+            shift[j] = bb[j] - bm[j] * s;
+            j += 1;
+        }
+        let layer = ConformerLayer {
+            norm_ff1: norm(g, ops, &format!("{}.norm_ff1", p), d)?,
+            ff1_up: mat(g, ops, &format!("{}.ff1.linear1.weight", p), &[d64, d_ff as u64], d_ff, d)?,
+            ff1_down: mat(g, ops, &format!("{}.ff1.linear2.weight", p), &[d_ff as u64, d64], d, d_ff)?,
+            norm_attn: norm(g, ops, &format!("{}.norm_attn", p), d)?,
+            qkv,
+            out: mat(g, ops, &format!("{}.attn.linear_out.weight", p), &[d64, d64], d, d)?,
+            pos: mat(g, ops, &format!("{}.attn.linear_pos.weight", p), &[d64, d64], d, d)?,
+            bias_u: mat(g, ops, &format!("{}.attn.pos_bias_u", p), &[dk as u64, heads as u64], heads, dk)?,
+            bias_v: mat(g, ops, &format!("{}.attn.pos_bias_v", p), &[dk as u64, heads as u64], heads, dk)?,
+            norm_conv: norm(g, ops, &format!("{}.norm_conv", p), d)?,
+            pw1: mat(g, ops, &format!("{}.conv.pointwise1.weight", p), &[1, d64, 2 * d64], 2 * d, d)?,
+            dw: mat(g, ops, &format!("{}.conv.depthwise.weight", p), &[kconv as u64, 1, d64], d, kconv)?,
+            bn_scale: ops.weight_f32(&scale, 1, d),
+            bn_shift: ops.weight_f32(&shift, 1, d),
+            pw2: mat(g, ops, &format!("{}.conv.pointwise2.weight", p), &[1, d64, d64], d, d)?,
+            norm_ff2: norm(g, ops, &format!("{}.norm_ff2", p), d)?,
+            ff2_up: mat(g, ops, &format!("{}.ff2.linear1.weight", p), &[d64, d_ff as u64], d_ff, d)?,
+            ff2_down: mat(g, ops, &format!("{}.ff2.linear2.weight", p), &[d_ff as u64, d64], d, d_ff)?,
+            norm_out: norm(g, ops, &format!("{}.norm_out", p), d)?,
+        };
+        layers.push(layer);
+        li += 1;
+    }
+
+    // TDT head.
+    let hidden = key_usize(g, "stt.parakeet.predictor.hidden")?;
+    let pred_layers = key_usize(g, "stt.parakeet.predictor.n_layers")?;
+    let vocab_n = key_usize(g, "stt.parakeet.predictor.vocab")?;
+    let jh = key_usize(g, "stt.parakeet.joint.hidden")?;
+    let n_extra = key_usize(g, "stt.parakeet.joint.num_extra_outputs")?;
+    let durations_raw = g.get_ints("stt.parakeet.tdt.durations")?;
+    let max_symbols = key_usize(g, "stt.parakeet.tdt.max_symbols")?;
+    let blank = key_usize(g, "tokenizer.ggml.blank_token_id")?;
+    if g.get_str("stt.parakeet.joint.activation")? != "relu" {
+        return Err(String::from("only a relu joint is supported"));
+    }
+    if durations_raw.len() != n_extra || blank >= vocab_n || max_symbols == 0 {
+        return Err(String::from("bad TDT hyperparameters"));
+    }
+    let mut durations: Vec<usize> = Vec::new();
+    for &x in &durations_raw {
+        if x < 0 {
+            return Err(String::from("negative TDT duration"));
+        }
+        durations.push(x as usize);
+    }
+    let h64 = hidden as u64;
+    let mut lstm: Vec<Lstm> = Vec::new();
+    let mut l = 0;
+    while l < pred_layers {
+        lstm.push(Lstm {
+            wx: host(g, &format!("pred.lstm.{}.Wx", l), &[h64, 4 * h64])?,
+            wh: host(g, &format!("pred.lstm.{}.Wh", l), &[h64, 4 * h64])?,
+            bias: host(g, &format!("pred.lstm.{}.bias", l), &[4 * h64])?,
+        });
+        l += 1;
+    }
+    let n_out = (vocab_n + n_extra) as u64;
+    let head = TdtHead {
+        hidden,
+        joint_hidden: jh,
+        vocab: vocab_n,
+        blank,
+        durations,
+        max_symbols,
+        embed: host(g, "pred.embed.weight", &[h64, vocab_n as u64])?,
+        lstm,
+        pred_w: host(g, "joint.pred.weight", &[h64, jh as u64])?,
+        pred_b: host(g, "joint.pred.bias", &[jh as u64])?,
+        out_w: host(g, "joint.out.weight", &[jh as u64, n_out])?,
+        out_b: host(g, "joint.out.bias", &[n_out])?,
+    };
+    let joint_enc_w = mat(g, ops, "joint.enc.weight", &[d64, jh as u64], jh, d)?;
+    let joint_enc_b = vecw(g, ops, "joint.enc.bias", jh)?;
+    ops.weights_done();
+    let vocab = g.get_strings("tokenizer.ggml.tokens")?;
+    if vocab.len() != vocab_n {
+        return Err(String::from("vocabulary size does not match the predictor"));
+    }
+    Ok(Parakeet {
+        encoder: Encoder { d_model: d, heads, d_ff, n_mels, sub, layers },
+        joint_enc_w,
+        joint_enc_b,
+        head,
+        mel,
+        vocab,
+    })
+}
+
+/// SentencePiece-style detokenization: '▁' starts a word; special tokens
+/// (`<...>`) are dropped.
+pub fn detokenize(vocab: &[String], tokens: &[usize]) -> String {
+    let mut s = String::new();
+    for &t in tokens {
+        if t >= vocab.len() {
+            continue;
+        }
+        let piece = &vocab[t];
+        if piece.starts_with("<") && piece.ends_with(">") {
+            continue;
+        }
+        s.push_str(&piece.replace("\u{2581}", " "));
+    }
+    String::from(s.trim())
+}

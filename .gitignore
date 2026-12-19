@@ -1,0 +1,5 @@
+target/
+reftool/target/
+reftool/build.log
+bazel-*
+*.log

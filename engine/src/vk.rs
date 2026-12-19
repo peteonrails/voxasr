@@ -1,0 +1,305 @@
+//! The Vulkan backend. Weights are uploaded once into large device-local
+//! chunks and stay F16; activations are device buffers sized by the plan.
+//! Ops record dispatches into one command buffer, and `flush` submits the
+//! whole batch, so a transcription is one submit plus the reads.
+
+use crate::ops::{s2_len, Act, Buf, DType, Ops, Weight};
+use crate::vkffi;
+
+const K_GEMM_F16: u32 = 0;
+const K_GEMM_F32: u32 = 1;
+const K_LAYERNORM: u32 = 2;
+const K_GLU: u32 = 3;
+const K_DWCONV1D: u32 = 4;
+const K_ATTENTION: u32 = 5;
+const K_CONV2D: u32 = 6;
+const K_DWCONV2D: u32 = 7;
+
+const CHUNK_BYTES: u64 = 512 << 20;
+const ATT_MAX_T: usize = 6144;
+
+struct WeightLoc {
+    addr: u64,
+}
+
+pub struct VkOps {
+    h: u64,
+    chunk_id: u32,
+    chunk_addr: u64,
+    chunk_used: u64,
+    chunk_size: u64,
+    weights: Vec<WeightLoc>,
+    bufs: Vec<(u32, u64)>, // (vk buffer id, address)
+    recording: bool,
+    pub gpu_ns: i64,
+    pub dispatches: usize,
+}
+
+fn push_addr(p: &mut Vec<u32>, a: u64) {
+    p.push((a & 0xffff_ffff) as u32);
+    p.push((a >> 32) as u32);
+}
+
+fn ceil_div(a: usize, b: usize) -> u32 {
+    ((a + b - 1) / b) as u32
+}
+
+impl VkOps {
+    pub fn new(index: u32) -> Result<VkOps, String> {
+        let h = vkffi::open(index);
+        if h == 0 {
+            let mut buf = vec![0u8; 512];
+            let n = vkffi::open_error(&mut buf);
+            buf.truncate(n);
+            return Err(format!("Vulkan device {}: {}", index, String::from_utf8(buf).unwrap_or_default()));
+        }
+        Ok(VkOps { h, chunk_id: 0, chunk_addr: 0, chunk_used: 0, chunk_size: 0, weights: Vec::new(), bufs: Vec::new(), recording: false, gpu_ns: 0, dispatches: 0 })
+    }
+
+    fn fail(&self, what: &str) -> ! {
+        let mut buf = vec![0u8; 512];
+        let n = vkffi::error(self.h, &mut buf);
+        buf.truncate(n);
+        panic!("vulkan {}: {}", what, String::from_utf8(buf).unwrap_or_default());
+    }
+
+    /// Reserve `bytes` (256-aligned) of weight memory, returning (buffer id, offset, address).
+    fn reserve(&mut self, bytes: u64) -> (u32, u64, u64) {
+        let need = (bytes + 255) / 256 * 256;
+        if self.chunk_id == 0 || self.chunk_used + need > self.chunk_size {
+            let size = if need > CHUNK_BYTES { need } else { CHUNK_BYTES };
+            let id = vkffi::alloc(self.h, size);
+            if id == 0 {
+                self.fail("weight allocation");
+            }
+            self.chunk_id = id;
+            self.chunk_addr = vkffi::address(self.h, id);
+            self.chunk_used = 0;
+            self.chunk_size = size;
+        }
+        let off = self.chunk_used;
+        self.chunk_used += need;
+        (self.chunk_id, off, self.chunk_addr + off)
+    }
+
+    fn waddr(&self, w: &Weight) -> u64 {
+        self.weights[w.id as usize].addr
+    }
+
+    fn baddr(&self, b: Buf) -> u64 {
+        self.bufs[b.id as usize].1
+    }
+
+    fn dispatch(&mut self, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32) {
+        if !self.recording {
+            if vkffi::begin(self.h) != 0 {
+                self.fail("begin");
+            }
+            self.recording = true;
+        }
+        if vkffi::dispatch(self.h, kernel, push, gx, gy, gz) != 0 {
+            self.fail("dispatch");
+        }
+        self.dispatches += 1;
+    }
+}
+
+impl Ops for VkOps {
+    fn name(&self) -> String {
+        String::from("vulkan")
+    }
+
+    fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Weight {
+        assert!(cols % 2 == 0, "f16 weights need an even row length");
+        let mut total: u64 = 0;
+        for part in parts {
+            total += part.len() as u64;
+        }
+        assert!(total == (rows * cols * 2) as u64, "weight_f16: size mismatch");
+        let (id, off, addr) = self.reserve(total);
+        let mut at = off;
+        for part in parts {
+            if vkffi::write(self.h, id, at, part) != 0 {
+                self.fail("weight upload");
+            }
+            at += part.len() as u64;
+        }
+        let wid = self.weights.len() as u32;
+        self.weights.push(WeightLoc { addr });
+        Weight { id: wid, rows, cols, dtype: DType::F16 }
+    }
+
+    fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Weight {
+        assert!(data.len() == rows * cols, "weight_f32: size mismatch");
+        let (id, off, addr) = self.reserve((data.len() * 4) as u64);
+        if vkffi::write_f32(self.h, id, off, data) != 0 {
+            self.fail("weight upload");
+        }
+        let wid = self.weights.len() as u32;
+        self.weights.push(WeightLoc { addr });
+        Weight { id: wid, rows, cols, dtype: DType::F32 }
+    }
+
+    fn weights_done(&mut self) {}
+
+    fn buffer(&mut self, len: usize) -> Buf {
+        let id = vkffi::alloc(self.h, (len * 4) as u64);
+        if id == 0 {
+            self.fail("buffer allocation");
+        }
+        let addr = vkffi::address(self.h, id);
+        let bid = self.bufs.len() as u32;
+        self.bufs.push((id, addr));
+        Buf { id: bid, len }
+    }
+
+    fn write(&mut self, b: Buf, data: &[f32]) {
+        assert!(data.len() <= b.len);
+        if self.recording {
+            self.flush();
+        }
+        if vkffi::write_f32(self.h, self.bufs[b.id as usize].0, 0, data) != 0 {
+            self.fail("write");
+        }
+    }
+
+    fn read(&mut self, b: Buf, out: &mut [f32]) {
+        assert!(out.len() <= b.len);
+        if self.recording {
+            self.flush();
+        }
+        if vkffi::read_f32(self.h, self.bufs[b.id as usize].0, 0, out) != 0 {
+            self.fail("read");
+        }
+    }
+
+    fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
+        let n = w.rows;
+        let k = w.cols;
+        assert!(x.len >= m * k && out.len >= m * n, "matmul: buffer too small");
+        let mut flags: u32 = match act {
+            Act::None => 0,
+            Act::Relu => 2,
+            Act::Silu => 4,
+        };
+        let mut p: Vec<u32> = Vec::with_capacity(17);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.baddr(out));
+        match bias {
+            Some(b) => {
+                flags |= 1;
+                push_addr(&mut p, self.waddr(b));
+            }
+            None => push_addr(&mut p, 0),
+        }
+        if accumulate != 0.0 {
+            flags |= 8;
+        }
+        p.push(m as u32);
+        p.push(n as u32);
+        p.push(k as u32);
+        p.push(flags);
+        p.push(k as u32);
+        p.push(k as u32);
+        p.push(n as u32);
+        p.push(0);
+        p.push(accumulate.to_bits());
+        let kernel = match w.dtype {
+            DType::F16 => K_GEMM_F16,
+            DType::F32 => K_GEMM_F32,
+        };
+        self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), 1);
+    }
+
+    fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32) {
+        let mut p: Vec<u32> = Vec::with_capacity(11);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(gamma));
+        push_addr(&mut p, self.waddr(beta));
+        p.push(rows as u32);
+        p.push(cols as u32);
+        p.push(eps.to_bits());
+        self.dispatch(K_LAYERNORM, &p, rows as u32, 1, 1);
+    }
+
+    fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        let mut p: Vec<u32> = Vec::with_capacity(6);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(rows as u32);
+        p.push(cols as u32);
+        self.dispatch(K_GLU, &p, ceil_div(rows * cols, 256), 1, 1);
+    }
+
+    fn dwconv1d_bn_silu(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, scale: &Weight, shift: &Weight) {
+        let mut p: Vec<u32> = Vec::with_capacity(13);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.waddr(scale));
+        push_addr(&mut p, self.waddr(shift));
+        p.push(t as u32);
+        p.push(c as u32);
+        p.push(w.cols as u32);
+        self.dispatch(K_DWCONV1D, &p, ceil_div(t * c, 256), 1, 1);
+    }
+
+    fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize) {
+        assert!(t <= ATT_MAX_T, "clip too long for the Vulkan attention kernel");
+        assert!(dk <= 256);
+        let mut p: Vec<u32> = Vec::with_capacity(13);
+        push_addr(&mut p, self.baddr(qkv));
+        push_addr(&mut p, self.baddr(pos));
+        push_addr(&mut p, self.waddr(u));
+        push_addr(&mut p, self.waddr(v));
+        push_addr(&mut p, self.baddr(out));
+        p.push(t as u32);
+        p.push(heads as u32);
+        p.push(dk as u32);
+        self.dispatch(K_ATTENTION, &p, t as u32, heads as u32, 1);
+    }
+
+    fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
+        let c = w.rows;
+        let mut p: Vec<u32> = Vec::with_capacity(11);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.waddr(bias));
+        p.push(t_in as u32);
+        p.push(f_in as u32);
+        p.push(c as u32);
+        self.dispatch(K_CONV2D, &p, ceil_div(s2_len(t_in) * s2_len(f_in) * c, 256), 1, 1);
+    }
+
+    fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
+        let mut p: Vec<u32> = Vec::with_capacity(11);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.waddr(bias));
+        p.push(t_in as u32);
+        p.push(f_in as u32);
+        p.push(c as u32);
+        self.dispatch(K_DWCONV2D, &p, ceil_div(s2_len(t_in) * s2_len(f_in) * c, 256), 1, 1);
+    }
+
+    fn flush(&mut self) {
+        if self.recording {
+            let ns = vkffi::submit(self.h);
+            self.recording = false;
+            if ns < 0 {
+                self.fail("submit");
+            }
+            self.gpu_ns = ns;
+        }
+    }
+}
+
+impl Drop for VkOps {
+    fn drop(&mut self) {
+        vkffi::close(self.h);
+    }
+}

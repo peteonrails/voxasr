@@ -1,0 +1,10 @@
+# Plain-Rust twin of the Rattle build: the same source files compiled by rustc,
+# so the engine can be run and tested before the Rattle compiler exists.
+[workspace]
+members = ["engine", "cli", "voxvk"]
+exclude = ["reftool"]
+resolver = "2"
+
+[profile.release]
+debug = 1
+codegen-units = 4

@@ -1,0 +1,29 @@
+#version 460
+#include "common.glsl"
+// 3x3 stride-2 padding-1 conv from one input channel, plus bias and ReLU.
+// x: [t_in][f_in]; y: [t_out][f_out][c] (channels last); w: [c][9].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 x; uvec2 y; uvec2 w; uvec2 bias; uint t_in; uint f_in; uint c; } p;
+void main() {
+    uint t_out = (p.t_in + 1u) / 2u;
+    uint f_out = (p.f_in + 1u) / 2u;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= t_out * f_out * p.c) return;
+    uint ch = i % p.c;
+    uint rest = i / p.c;
+    uint fo = rest % f_out;
+    uint to = rest / f_out;
+    FBuf X = FBuf(p.x);
+    FBuf W = FBuf(p.w);
+    float acc = FBuf(p.bias).v[ch];
+    for (uint kh = 0u; kh < 3u; kh++) {
+        int ti = int(2u * to + kh) - 1;
+        if (ti < 0 || ti >= int(p.t_in)) continue;
+        for (uint kw = 0u; kw < 3u; kw++) {
+            int fi = int(2u * fo + kw) - 1;
+            if (fi < 0 || fi >= int(p.f_in)) continue;
+            acc = fma(W.v[ch * 9u + kh * 3u + kw], X.v[uint(ti) * p.f_in + uint(fi)], acc);
+        }
+    }
+    FBuf(p.y).v[i] = max(acc, 0.0);
+}

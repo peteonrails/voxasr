@@ -1,0 +1,22 @@
+#version 460
+#include "common.glsl"
+// Depthwise conv over time (centered kernel, zero padding), folded BatchNorm, SiLU.
+// x, y: [t][c]; w: [c][k].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 x; uvec2 y; uvec2 w; uvec2 scale; uvec2 shift; uint t; uint c; uint k; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.t * p.c) return;
+    uint ti = i / p.c;
+    uint ch = i - ti * p.c;
+    FBuf X = FBuf(p.x);
+    FBuf W = FBuf(p.w);
+    uint half_k = (p.k - 1u) / 2u;
+    float acc = 0.0;
+    for (uint q = 0u; q < p.k; q++) {
+        int src = int(ti) + int(q) - int(half_k);
+        if (src >= 0 && src < int(p.t)) acc = fma(W.v[ch * p.k + q], X.v[uint(src) * p.c + ch], acc);
+    }
+    FBuf Y = FBuf(p.y);
+    Y.v[i] = silu(acc * FBuf(p.scale).v[ch] + FBuf(p.shift).v[ch]);
+}

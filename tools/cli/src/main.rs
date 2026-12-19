@@ -221,27 +221,50 @@ fn process_stats() -> (u64, usize, Option<u64>) {
     (rss, fds, vram)
 }
 
+/// GPU device nodes this process holds open (`/dev/dri/*`, `/dev/nvidia*`,
+/// `/dev/kfd`), as a list for the log, or "none".
+fn device_nodes() -> String {
+    let mut v: Vec<String> = std::fs::read_dir("/proc/self/fd")
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|p| p.starts_with("/dev/dri/") || p.starts_with("/dev/nvidia") || p == "/dev/kfd")
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    if v.is_empty() {
+        "none".into()
+    } else {
+        v.join(" ")
+    }
+}
+
 fn reload_loop(rt: &Runtime, choice: &Choice, n: usize, model: &str, wav: &str) {
     let pcm = read_wav(wav);
     let (r0, f0, v0) = process_stats();
-    println!("before: rss {} KiB, fds {}, vram {:?} MiB", r0, f0, v0.map(|v| v >> 20));
+    println!("before: rss {} KiB, fds {}, vram {:?} MiB, device nodes {}", r0, f0, v0.map(|v| v >> 20), device_nodes());
     for i in 0..n {
         let m = rt.load(model, choice).unwrap_or_else(|e| die(e));
         let mut s = m.session().unwrap_or_else(|e| die(e));
         let t = s.transcribe(&pcm).unwrap_or_else(|e| die(e));
         let (r1, f1, v1) = process_stats();
+        let n1 = device_nodes();
         drop(s);
         drop(m);
         let (r2, f2, v2) = process_stats();
         println!(
-            "round {}: loaded rss {} KiB fds {} vram {:?} MiB; dropped rss {} KiB fds {} vram {:?} MiB; {}",
+            "round {}: loaded rss {} KiB fds {} vram {:?} MiB nodes {}; dropped rss {} KiB fds {} vram {:?} MiB nodes {}; {}",
             i + 1,
             r1,
             f1,
             v1.map(|v| v >> 20),
+            n1,
             r2,
             f2,
             v2.map(|v| v >> 20),
+            device_nodes(),
             t.text
         );
     }

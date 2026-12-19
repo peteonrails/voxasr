@@ -344,7 +344,8 @@ impl CpuOps {
         }
     }
 
-    fn note(&mut self, name: &'static str, t: Option<Instant>) {
+    /// Add the time since `t` to the profile under `name` (no-op unless profiling).
+    pub fn note(&mut self, name: &'static str, t: Option<Instant>) {
         let Some(t) = t else { return };
         let dt = t.elapsed().as_secs_f64() * 1000.0;
         if let Some(i) = self.prof_names.iter().position(|n| *n == name) {
@@ -357,7 +358,8 @@ impl CpuOps {
         self.prof_calls.push(1);
     }
 
-    fn clock(&self) -> Option<Instant> {
+    /// The start of a profiled section: `Some(now)` when profiling (`VOXASR_PROFILE=1`).
+    pub fn clock(&self) -> Option<Instant> {
         if self.profile {
             Some(Instant::now())
         } else {
@@ -423,22 +425,69 @@ impl CpuOps {
     #[allow(clippy::too_many_arguments)]
     fn product(&mut self, x: Buf, wid: u32, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
         let weights = self.weights.clone();
+        let bias: Option<&[f32]> = bias.map(|b| weights.rows(b));
+        let mut o = self.take(out);
+        let xv = std::mem::take(&mut self.bufs[x.id as usize]);
+        self.product_slices(&xv[x.off..], wid, bias, &mut o, m, act, accumulate, None);
+        self.bufs[x.id as usize] = xv;
+        self.give(out, o);
+    }
+
+    /// A product on host slices (profiled as `name`), for models whose activations live outside
+    /// the arenas (the small models: ECAPA): `out[m][n] = act(x . w^T +
+    /// bias)` (or `+= accumulate * ...`), then, with `post = (scale,
+    /// shift)`, `out[r][c] = out[r][c] * scale[c] + shift[c]` on each piece
+    /// while it is in cache (a BatchNorm after the activation). `x` holds at
+    /// least `m * w.cols` values, `out` at least `m * w.rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_host(&mut self, name: &'static str, x: &[f32], w: &Weight, bias: Option<&[f32]>, out: &mut [f32], m: usize, act: Act, post: Option<(&[f32], &[f32])>) {
+        let t0 = self.clock();
+        let (n, k) = (w.rows, w.cols);
+        assert!(x.len() >= m * k && out.len() >= m * n, "matmul_host: buffer too small");
+        assert!(bias.is_none_or(|b| b.len() >= n) && post.is_none_or(|(a, b)| a.len() >= n && b.len() >= n), "matmul_host: vectors");
+        if m == 0 {
+            return;
+        }
+        let weights = self.weights.clone();
+        if let CpuMat::Rows(wr) = &weights.mats[w.id as usize] {
+            let ks = self.ks;
+            let mut tmp = vec![0.0f32; n];
+            for r in 0..m {
+                let xr = &x[r * k..(r + 1) * k];
+                let row = &mut out[r * n..(r + 1) * n];
+                for j in 0..n {
+                    tmp[j] = (ks.dot)(xr, &wr[j * k..(j + 1) * k]);
+                }
+                (ks.epilogue)(&tmp, bias, act, 0.0, row);
+                if let Some((a, b)) = post {
+                    affine(row, a, b);
+                }
+            }
+        } else {
+            self.product_slices(x, w.id, bias, out, m, act, 0.0, post);
+        }
+        self.note(name, t0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn product_slices(&mut self, x: &[f32], wid: u32, bias: Option<&[f32]>, o: &mut [f32], m: usize, act: Act, accumulate: f32, post: Option<(&[f32], &[f32])>) {
+        let weights = self.weights.clone();
         let (n, k, np, w) = match &weights.mats[wid as usize] {
             CpuMat::F16 { n, k, np, at } => (*n, *k, *np, Wsrc::F16(weights.f16s.slice(*at))),
             CpuMat::F32 { n, k, np, at } => (*n, *k, *np, Wsrc::F32(weights.f32s.slice(*at))),
             CpuMat::Q8 { n, k, np, at } => (*n, *k, *np, Wsrc::Q8(weights.q8s.slice(*at))),
             CpuMat::Rows(_) => unreachable!(),
         };
-        let bias: Option<&[f32]> = bias.map(|b| weights.rows(b));
         let ks = self.ks;
         let par = self.par.clone();
-        let mut o = self.take(out);
         {
-            let xs = &self.bufs[x.id as usize][x.off..x.off + m * k];
+            let xs = &x[..m * k];
             if m == 1 {
                 if let Wsrc::F32(data) = w {
                     matvec(ks, par.as_ref(), xs, data, n, k, np, bias, act, accumulate, &mut o[..n]);
-                    self.give(out, o);
+                    if let Some((a, b)) = post {
+                        affine(&mut o[..n], a, b);
+                    }
                     return;
                 }
             }
@@ -499,29 +548,39 @@ impl CpuOps {
             let xd: &[f32] = &self.xd;
             let units = np / unit;
             let ranges = self.split(units);
+            // Narrow products (few panel sets) also split the row tiles, so
+            // every thread gets work; each group re-reads its panels.
+            let want = if par.threads() > 1 { par.threads() * self.tuning.jobs_per_thread } else { 1 };
+            let groups = if ranges.len() < want { (want / ranges.len()).min(ntiles).max(1) } else { 1 };
             let pieces = Slots::new(&mut o[..m * n], &vec![rows_per * n; ntiles]);
             let kc = self.tuning.kc.max(16) / 16 * 16;
             let tile = rows_per * PANEL * unit;
-            par.run(ranges.len(), &|j| {
+            par.run(ranges.len() * groups, &|job| {
+                let j = job / groups;
                 let (u0, u1) = ranges[j];
                 if u0 == u1 {
                     return;
                 }
                 let nu = u1 - u0;
+                // This job's row tiles: [b0, b0 + nt).
+                let g = job % groups;
+                let b0 = g * ntiles / groups;
+                let nt = (g + 1) * ntiles / groups - b0;
                 SCRATCH.with(|s| {
                     let mut s = s.borrow_mut();
                     let [band, wide] = &mut *s;
-                    // band: [ntiles][nu][rows_per][16 * unit]
+                    // band: [nt][nu][rows_per][16 * unit]
                     band.clear();
-                    band.resize(ntiles * nu * tile, 0.0);
+                    band.resize(nt * nu * tile, 0.0);
                     match (&path, &w) {
                         (Path::Fused, Wsrc::F16(data)) => {
                             for u in 0..nu {
                                 let p = u0 + u;
                                 let panel = &data[p * k * PANEL..(p + 1) * k * PANEL];
-                                for b in 0..ntiles {
+                                for bi in 0..nt {
+                                    let b = b0 + bi;
                                     let xt = &xp[b * k * rows_per..(b + 1) * k * rows_per];
-                                    let y = &mut band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
+                                    let y = &mut band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
                                     (ks.tile_f16)(xt, panel, y);
                                 }
                             }
@@ -532,10 +591,11 @@ impl CpuOps {
                             for u in 0..nu {
                                 let p = u0 + u;
                                 let panel = &data[p * plen..(p + 1) * plen];
-                                for b in 0..ntiles {
+                                for bi in 0..nt {
+                                    let b = b0 + bi;
                                     let q = &xq[b * nb * rows_per * 32..(b + 1) * nb * rows_per * 32];
                                     let d = &xd[b * nb * rows_per..(b + 1) * nb * rows_per];
-                                    let y = &mut band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
+                                    let y = &mut band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
                                     (ks.tile_q8)(q, d, panel, y);
                                 }
                             }
@@ -571,10 +631,10 @@ impl CpuOps {
                                         }
                                         Wsrc::Q8(_) => unreachable!(),
                                     };
-                                    for b in 0..ntiles {
-                                        let base = b * k * rows_per;
+                                    for bi in 0..nt {
+                                        let base = (b0 + bi) * k * rows_per;
                                         let xt = &xp[base + c0 * rows_per..base + (c0 + kk) * rows_per];
-                                        let y = &mut band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
+                                        let y = &mut band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
                                         (ks.block_f32)(xt, wslice, y);
                                     }
                                 }
@@ -585,9 +645,10 @@ impl CpuOps {
                     // Write the band, a row tile at a time, each job starting
                     // at its own tile so the jobs don't queue on one lock.
                     let c0 = u0 * unit * PANEL;
-                    let first = j * ntiles / ranges.len();
-                    for bi in 0..ntiles {
-                        let b = (first + bi) % ntiles;
+                    let first = j * nt / ranges.len();
+                    for i in 0..nt {
+                        let bi = (first + i) % nt;
+                        let b = b0 + bi;
                         let rows = rows_per.min(m - b * rows_per);
                         let mut piece = pieces.lock(b);
                         let Some(piece) = piece.as_mut() else { continue };
@@ -597,14 +658,27 @@ impl CpuOps {
                                 break;
                             }
                             let w = (unit * PANEL).min(n - cs);
-                            let t = &band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
+                            let t = &band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
                             epilogue(ks, t, unit * PANEL, rows, cs, w, n, bias, act, accumulate, piece);
+                            if let Some((a, sh)) = post {
+                                for r in 0..rows {
+                                    affine(&mut piece[r * n + cs..r * n + cs + w], &a[cs..cs + w], &sh[cs..cs + w]);
+                                }
+                            }
                         }
                     }
                 });
             });
         }
-        self.give(out, o);
+    }
+}
+
+/// `y = y * a + b`, lane by lane.
+pub fn affine(y: &mut [f32], a: &[f32], b: &[f32]) {
+    let n = y.len();
+    let (a, b) = (&a[..n], &b[..n]);
+    for i in 0..n {
+        y[i] = y[i] * a[i] + b[i];
     }
 }
 

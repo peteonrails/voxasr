@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use voxasr_core::ops::EngineError;
 
-pub const KERNEL_NAMES: [&str; 29] = [
+pub const KERNEL_NAMES: [&str; 30] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -55,9 +55,10 @@ pub const KERNEL_NAMES: [&str; 29] = [
     "attention_plain",
     "act",
     "attention_flash64",
+    "attention_plain_flash",
 ];
 
-const SPIRV: [&[u8]; 29] = [
+const SPIRV: [&[u8]; 30] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -87,6 +88,7 @@ const SPIRV: [&[u8]; 29] = [
     include_bytes!("../spv/attention_plain.spv"),
     include_bytes!("../spv/act.spv"),
     include_bytes!("../spv/attention_flash64.spv"),
+    include_bytes!("../spv/attention_plain_flash.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;

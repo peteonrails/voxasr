@@ -1,0 +1,86 @@
+#version 460
+#include "common.glsl"
+// Plain multi-head attention (as attention_plain.comp) for head widths up to
+// 64, a block of 32 query rows of one head per workgroup: each block of 32
+// keys and values is loaded into shared memory once for all 32 rows, and
+// the softmax is online (running max and sum per row). Thread t owns row
+// t / 8 and features t % 8, t % 8 + 8, ... of its output.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 qkv; uvec2 o; uint t; uint heads; uint dk; uint masked; uint future; } p;
+
+shared float qs[32][64];
+shared float ks[32][65];
+shared float vs[32][64];
+shared float sc[32][33];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint i0 = gl_WorkGroupID.x * 32u;
+    uint h = gl_WorkGroupID.y;
+    uint d = p.heads * p.dk;
+    uint stride = 3u * d;
+    FBuf QKV = FBuf(p.qkv);
+    for (uint x = tid; x < 32u * p.dk; x += 256u) {
+        uint q = x / p.dk;
+        uint e = x % p.dk;
+        qs[q][e] = i0 + q < p.t ? QKV.v[(i0 + q) * stride + h * p.dk + e] : 0.0;
+    }
+    float scale = inversesqrt(float(p.dk));
+    uint oq = tid >> 3u;
+    uint of = tid & 7u;
+    uint i = i0 + oq;
+    uint hi_row = p.masked != 0u ? min(p.t, i + p.future + 1u) : p.t;
+    uint last = min(p.t, i0 + 32u) - 1u;
+    uint jstop = p.masked != 0u ? min(p.t, last + p.future + 1u) : p.t;
+    float m = -1e30;
+    float l = 0.0;
+    float acc[8];
+    for (uint r = 0u; r < 8u; r++) acc[r] = 0.0;
+    for (uint j0 = 0u; j0 < jstop; j0 += 32u) {
+        barrier();
+        for (uint x = tid; x < 32u * p.dk; x += 256u) {
+            uint j = x / p.dk;
+            uint e = x % p.dk;
+            bool in_t = j0 + j < p.t;
+            ks[j][e] = in_t ? QKV.v[(j0 + j) * stride + d + h * p.dk + e] : 0.0;
+            vs[j][e] = in_t ? QKV.v[(j0 + j) * stride + 2u * d + h * p.dk + e] : 0.0;
+        }
+        barrier();
+        for (uint x = tid; x < 1024u; x += 256u) {
+            uint q = x >> 5u;
+            uint j = x & 31u;
+            uint hq = p.masked != 0u ? min(p.t, i0 + q + p.future + 1u) : p.t;
+            float s = 0.0;
+            for (uint e = 0u; e < p.dk; e++) s = fma(qs[q][e], ks[j][e], s);
+            sc[q][j] = j0 + j < hq ? s * scale : -1e30;
+        }
+        barrier();
+        if (i < p.t && j0 < hi_row) {
+            float bm = -1e30;
+            for (uint jj = 0u; jj < 32u; jj++) bm = max(bm, sc[oq][jj]);
+            float mn = max(m, bm);
+            float corr = exp(m - mn);
+            l *= corr;
+            for (uint r = 0u; r < 8u; r++) acc[r] *= corr;
+            for (uint jj = 0u; jj < 32u; jj++) {
+                float s = sc[oq][jj];
+                if (s > -1e29) {
+                    float e = exp(s - mn);
+                    l += e;
+                    for (uint r = 0u; r < 8u; r++) {
+                        uint f = of + 8u * r;
+                        if (f < p.dk) acc[r] = fma(e, vs[jj][f], acc[r]);
+                    }
+                }
+            }
+            m = mn;
+        }
+    }
+    if (i < p.t) {
+        float inv = 1.0 / l;
+        for (uint r = 0u; r < 8u; r++) {
+            uint f = of + 8u * r;
+            if (f < p.dk) FBuf(p.o).v[i * d + h * p.dk + f] = acc[r] * inv;
+        }
+    }
+}

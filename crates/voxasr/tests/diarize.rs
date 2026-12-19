@@ -113,3 +113,10 @@ fn on_feed_commits_each_feed() {
     assert!(u.turns.iter().all(|t| !t.open));
     assert_eq!(u.committed_ms, (pcm.len() / 160 + 7) as i64 / 8 * 80);
 }
+
+#[test]
+fn stream_is_send() {
+    fn send<T: Send>() {}
+    send::<voxasr::DiarizeStream>();
+    send::<std::sync::Arc<voxasr::Model>>();
+}

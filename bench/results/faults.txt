@@ -1,0 +1,8 @@
+device_lost@1    none       exit 1 | voxasr: speech_long.wav: device lost | 
+device_lost@1    --fallback exit 0 | voxasr: device lost on vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) (speech_long.wav); reloading on the CPU | This is a longer test of voice activity detection with multiple words and phrases.
+device_lost@3    none       exit 1 | voxasr: speech_long.wav: device lost | 
+device_lost@3    --fallback exit 0 | voxasr: device lost on vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) (speech_long.wav); reloading on the CPU | This is a longer test of voice activity detection with multiple words and phrases.
+fence_timeout@1  none       exit 1 | voxasr: speech_long.wav: device timed out | 
+fence_timeout@1  --fallback exit 0 | voxasr: device timed out on vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) (speech_long.wav); reloading on the CPU | This is a longer test of voice activity detection with multiple words and phrases.
+fence_timeout@4  none       exit 1 | voxasr: speech_long.wav: device timed out | 
+fence_timeout@4  --fallback exit 0 | voxasr: device timed out on vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) (speech_long.wav); reloading on the CPU | This is a longer test of voice activity detection with multiple words and phrases.

@@ -417,6 +417,9 @@ fn main() {
                     t.tokens.len()
                 );
                 eprint!("{}", session.take_profile());
+                if model.on_gpu() {
+                    eprintln!("  last fence timeout {:.0} ms", session.last_fence_timeout_ns() as f64 / 1e6);
+                }
             }
             if files.len() > 2 {
                 println!("{}\t{}", f, t.text);

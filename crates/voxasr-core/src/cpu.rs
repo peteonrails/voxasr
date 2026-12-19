@@ -290,12 +290,14 @@ pub struct Tuning {
     pub fused_rows: usize,
     /// Slice of `k` for the block path.
     pub kc: usize,
+    /// Product jobs per thread.
+    pub jobs_per_thread: usize,
 }
 
 impl Default for Tuning {
     fn default() -> Tuning {
         let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        Tuning { fused_rows: env("VOXASR_FUSED_ROWS", 64), kc: env("VOXASR_KC", 256) }
+        Tuning { fused_rows: env("VOXASR_FUSED_ROWS", 64), kc: env("VOXASR_KC", 256), jobs_per_thread: env("VOXASR_JOBS_PER_THREAD", 2).max(1) }
     }
 }
 
@@ -379,8 +381,12 @@ impl CpuOps {
     }
 
     /// The panels `[p0, p1)` each job owns, for `units` units of `unit` panels.
+    /// Several jobs per thread, claimed as threads free up, so a thread the
+    /// system preempts holds up a small share rather than a whole product.
     fn split(&self, units: usize) -> Vec<(usize, usize)> {
-        let jobs = self.par.threads().min(units).max(1);
+        let threads = self.par.threads();
+        let per_thread = if threads > 1 { self.tuning.jobs_per_thread } else { 1 };
+        let jobs = (threads * per_thread).min(units).max(1);
         let mut out = Vec::with_capacity(jobs);
         let mut at = 0;
         for j in 0..jobs {

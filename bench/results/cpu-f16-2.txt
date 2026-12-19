@@ -1,0 +1,10 @@
+# ref /home/pete/Work/rattle-src/ref-native/target/release/transcribe-ref: 17336 zmm instructions; model parakeet-tdt-0.6b-v3-F16.gguf; kernels cpu kernel sets: avx512, avx2, portable (using avx512)
+clip          thr |    ref st    vox st |   ref e2e   vox e2e | load at start
+speech_hello    1 |  178.0 ms 164.19 ms |    577 ms    499 ms | 7.05 22.59 59.53
+speech_hello    8 |   80.6 ms  93.31 ms |    382 ms    361 ms | 7.79 22.24 59.02
+speech_long     1 |  687.2 ms 638.15 ms |   1072 ms    917 ms | 7.89 22.02 58.75
+speech_long     8 |  133.2 ms 135.03 ms |    507 ms    500 ms | 7.99 20.49 56.88
+hello16k        1 |  726.7 ms 513.80 ms |    921 ms    817 ms | 7.99 20.08 56.35
+hello16k        8 |  111.5 ms 143.25 ms |    413 ms    386 ms | 7.73 18.01 53.56
+long30          1 | 3926.5 ms 3180.94 ms |   4368 ms   3402 ms | 7.62 16.18 50.71
+long30          8 |  824.6 ms 589.51 ms |   1094 ms    938 ms | 7.67 13.27 45.61

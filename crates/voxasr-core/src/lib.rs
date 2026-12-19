@@ -15,6 +15,7 @@ pub mod gguf;
 pub mod kernels;
 pub mod mel;
 pub mod ops;
+pub mod par;
 pub mod parakeet;
 pub mod selftest;
 pub mod tdt;

@@ -2,28 +2,77 @@
 //! each backend implements. Ops are coarse and fused on purpose: a model
 //! needs about ten of them, and each has one kernel per backend.
 //!
+//! Two traits, because weights and activations live differently:
+//!
+//! - [`WeightSink`] receives a model's weights at load. What it builds is
+//!   immutable and shared (`Arc`) by every session on the model.
+//! - [`Ops`] is one session's view: activation buffers in arenas, and the
+//!   ops themselves. Ops record work (a GPU backend batches it); `flush` and
+//!   `read` run it and report failures. A failure while recording (an
+//!   allocation the device refused) is kept and returned by the next
+//!   `flush` or `read`.
+//!
 //! Layout conventions: activations are row-major `[rows][cols]` f32. A
 //! matrix weight is `[n][k]` row-major (one output per row), the layout
 //! PyTorch's Linear and GGUF's `ne = [k, n]` both use. `matmul` computes
 //! `out[m][n] = act(sum_k x[m][k] * w[n][k] + bias[n])`, then either stores
 //! it or adds `accumulate * value` to what `out` holds.
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
     None,
     Relu,
     Silu,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DType {
     F32,
     F16,
+    /// ggml's Q8_0: blocks of 32 int8 values with one f16 scale.
+    Q8_0,
+}
+
+/// Why a backend could not run.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EngineError {
+    /// The device was lost (driver reset, GPU hang, unplugged); every later
+    /// call on it fails the same way. Drop the model and load it again,
+    /// on the CPU if need be.
+    DeviceLost,
+    /// The device ran out of memory.
+    OutOfDeviceMemory,
+    /// A submission did not finish in time. The device is treated as lost.
+    Timeout,
+    /// The model or op needs something this backend or device lacks.
+    Unsupported(String),
+    /// Anything else (a driver call failed, a shape that cannot fit).
+    Failed(String),
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::DeviceLost => write!(f, "device lost"),
+            EngineError::OutOfDeviceMemory => write!(f, "out of device memory"),
+            EngineError::Timeout => write!(f, "device timed out"),
+            EngineError::Unsupported(s) => write!(f, "unsupported: {}", s),
+            EngineError::Failed(s) => write!(f, "{}", s),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<EngineError> for String {
+    fn from(e: EngineError) -> String {
+        e.to_string()
+    }
 }
 
 /// An activation buffer, sized when it is created, or a view of one that
 /// starts `off` values in (only matmul inputs take views).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Buf {
     pub id: u32,
     pub len: usize,
@@ -38,8 +87,11 @@ impl Buf {
     }
 }
 
-/// A resident weight: `rows x cols` values.
-#[derive(Clone, Copy)]
+/// A group of activation buffers that are freed together.
+pub type ArenaId = u32;
+
+/// A resident weight: `rows x cols` values, an index into the backend's weight set.
+#[derive(Clone, Copy, Debug)]
 pub struct Weight {
     pub id: u32,
     pub rows: usize,
@@ -47,28 +99,41 @@ pub struct Weight {
     pub dtype: DType,
 }
 
+/// Receives a model's weights at load.
+pub trait WeightSink {
+    /// An F16 matrix given as the concatenation of `parts` (little-endian halves).
+    fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError>;
+    fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Result<Weight, EngineError>;
+    /// A Q8_0 matrix given as the concatenation of `parts` (ggml blocks of 34
+    /// bytes: an f16 scale, then 32 int8 values). `cols` is a multiple of 32.
+    fn weight_q8_0(&mut self, _parts: &[&[u8]], _rows: usize, _cols: usize) -> Result<Weight, EngineError> {
+        Err(EngineError::Unsupported(String::from("Q8_0 weights")))
+    }
+    /// A resident matrix that is a byte range of the model file, if the
+    /// backend loaded the file's tensor data in bulk.
+    fn weight_in_file(&mut self, _file_offset: usize, _rows: usize, _cols: usize, _dtype: DType) -> Option<Weight> {
+        None
+    }
+}
+
 pub trait Ops {
     fn name(&self) -> String;
 
-    /// Upload an F16 matrix given as the concatenation of `parts` (little-endian half floats).
-    fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Weight;
-    fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Weight;
-    /// A resident F16 matrix that is a byte range of the model file, if the
-    /// backend loaded the file's tensor data in bulk (see VkOps::load_bulk).
-    fn weight_in_file(&mut self, _file_offset: usize, _rows: usize, _cols: usize) -> Option<Weight> {
-        None
-    }
-    /// Called once after the last weight is uploaded.
-    fn weights_done(&mut self);
+    /// A new, empty arena.
+    fn arena_create(&mut self) -> ArenaId;
+    /// A buffer of `len` f32 values in `arena`, zeroed.
+    fn buffer(&mut self, arena: ArenaId, len: usize) -> Result<Buf, EngineError>;
+    /// Free every buffer of `arena`. Its `Buf`s must not be used again.
+    fn arena_free(&mut self, arena: ArenaId);
 
-    fn buffer(&mut self, len: usize) -> Buf;
-    fn write(&mut self, b: Buf, data: &[f32]);
+    /// Copy `data` into the start of `b`, now.
+    fn write(&mut self, b: Buf, data: &[f32]) -> Result<(), EngineError>;
     /// Like `write`, but may be queued with the work that follows.
-    fn upload(&mut self, b: Buf, data: &[f32]) {
-        self.write(b, data);
+    fn upload(&mut self, b: Buf, data: &[f32]) -> Result<(), EngineError> {
+        self.write(b, data)
     }
-    /// Waits for all queued work, then copies `out.len()` values from the start of `b`.
-    fn read(&mut self, b: Buf, out: &mut [f32]);
+    /// Runs all queued work, then copies `out.len()` values from the start of `b`.
+    fn read(&mut self, b: Buf, out: &mut [f32]) -> Result<(), EngineError>;
 
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32);
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32);
@@ -89,8 +154,9 @@ pub trait Ops {
     /// [t_in][f_in][c]; out is [t_out][f_out][c].
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight);
 
-    /// Start running what is queued (a no-op on the CPU).
-    fn flush(&mut self);
+    /// Run what is queued and wait for it (a no-op on the CPU), returning
+    /// the first failure since the last flush.
+    fn flush(&mut self) -> Result<(), EngineError>;
 
     /// Per-op time since the last call, if the backend measures it.
     fn take_profile(&mut self) -> String {

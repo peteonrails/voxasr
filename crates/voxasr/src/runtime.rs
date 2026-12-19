@@ -1,0 +1,560 @@
+//! The engine's API, shaped for voxtype.
+//!
+//! - [`Runtime`]: one per process. It owns the CPU thread pool and the
+//!   CPU kernel set (picked once from what the processor supports), and finds
+//!   devices.
+//! - [`Model`] (`Arc`): a model loaded onto one device. Immutable; its
+//!   weights are shared by every session. On a GPU it holds the device
+//!   context, so dropping the last `Arc<Model>` (and its sessions) releases
+//!   the device and its memory.
+//! - [`Session`] (`&mut`): what one transcription stream needs: activation
+//!   arenas planned for a clip length, and the decoder state. `prepare`
+//!   sizes the arenas and can run while the user is still recording;
+//!   `transcribe` then allocates nothing on the encoder path unless the clip
+//!   is longer.
+//!
+//! On a device error a call returns [`Error::Engine`]; after
+//! `DeviceLost` or `Timeout` the model is lost (`Model::is_lost`) and the
+//! caller drops it and loads it again, on the CPU if need be.
+
+use crate::device::{self, Choice, DeviceDesc, Selected};
+use crate::pool::Pool;
+use crate::source::MmapSource;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
+use voxasr_core::conformer::{encoder_len, rel_positions, Plan};
+use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
+use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
+use voxasr_core::kernels::KernelSet;
+use voxasr_core::mel::{Frontend, MelConfig};
+use voxasr_core::ops::{Act, Buf, EngineError, Ops};
+use voxasr_core::par::Parallel;
+use voxasr_core::parakeet::{self, Parakeet};
+use voxasr_core::tdt::DecodeState;
+use voxasr_vk::ctx::{DeviceCtx, Instance};
+use voxasr_vk::vk::{VkLoader, VkOps, VkWeights};
+use voxasr_vk::vkdec::{VkTdtState, VkTdtWeights};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The backend failed (see [`EngineError`]).
+    Engine(EngineError),
+    /// The model file is missing, malformed or of an unsupported kind.
+    Model(String),
+    /// The audio is unusable (too short, wrong format).
+    Audio(String),
+    /// The requested device does not exist or cannot be opened.
+    Device(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Engine(e) => write!(f, "{}", e),
+            Error::Model(s) => write!(f, "model: {}", s),
+            Error::Audio(s) => write!(f, "audio: {}", s),
+            Error::Device(s) => write!(f, "device: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<EngineError> for Error {
+    fn from(e: EngineError) -> Error {
+        Error::Engine(e)
+    }
+}
+
+impl Error {
+    /// The device is gone: drop the model and load it again (on the CPU).
+    pub fn device_lost(&self) -> bool {
+        matches!(self, Error::Engine(EngineError::DeviceLost) | Error::Engine(EngineError::Timeout))
+    }
+}
+
+pub struct Timings {
+    pub mel_ms: f64,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+    pub total_ms: f64,
+}
+
+pub struct Transcript {
+    pub text: String,
+    pub tokens: Vec<usize>,
+    pub timings: Timings,
+}
+
+pub fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Which CPU kernel set to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelChoice {
+    /// The best the processor supports.
+    Auto,
+    Portable,
+    Avx2,
+    Avx512,
+}
+
+pub fn parse_kernels(s: &str) -> Result<KernelChoice, String> {
+    match s {
+        "auto" => Ok(KernelChoice::Auto),
+        "portable" => Ok(KernelChoice::Portable),
+        "avx2" => Ok(KernelChoice::Avx2),
+        "avx512" => Ok(KernelChoice::Avx512),
+        _ => Err(format!("unknown kernel set '{}' (auto, portable, avx2, avx512)", s)),
+    }
+}
+
+/// The kernel sets this processor can run, best first, the portable set last.
+pub fn available_kernels() -> Vec<&'static KernelSet> {
+    let mut v = voxasr_x86::kernel_sets();
+    v.push(&voxasr_core::kernels::PORTABLE);
+    v
+}
+
+/// The kernel set for `choice`, if the processor can run it.
+pub fn pick_kernels(choice: KernelChoice) -> Result<&'static KernelSet, String> {
+    let sets = available_kernels();
+    let want = match choice {
+        KernelChoice::Auto => return Ok(sets[0]),
+        KernelChoice::Portable => "portable",
+        KernelChoice::Avx2 => "avx2",
+        KernelChoice::Avx512 => "avx512",
+    };
+    match sets.into_iter().find(|s| s.name == want) {
+        Some(s) => Ok(s),
+        None => Err(format!("this processor cannot run the {} kernels", want)),
+    }
+}
+
+pub struct RuntimeOptions {
+    /// CPU threads (the caller's included). 0 means the number of cores, at most 8.
+    pub threads: usize,
+    pub kernels: KernelChoice,
+}
+
+impl Default for RuntimeOptions {
+    fn default() -> RuntimeOptions {
+        RuntimeOptions { threads: 0, kernels: KernelChoice::Auto }
+    }
+}
+
+pub struct Runtime {
+    threads: usize,
+    par: Arc<dyn Parallel>,
+    ks: &'static KernelSet,
+    /// The live Vulkan instance, if any: listings and loads reuse it, and
+    /// it goes when the last device and listing using it do.
+    instance: Mutex<Weak<Instance>>,
+}
+
+/// What a model file holds, from its header alone.
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    pub architecture: String,
+    pub head: String,
+    pub tensors: usize,
+    pub params: u64,
+    pub file_bytes: u64,
+    /// Bytes of tensor data per GGUF type name ("F16", "Q8_0", ...).
+    pub dtype_bytes: Vec<(String, u64)>,
+}
+
+impl Runtime {
+    pub fn new(opts: RuntimeOptions) -> Result<Runtime, Error> {
+        let threads = if opts.threads == 0 {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+        } else {
+            opts.threads
+        };
+        let ks = pick_kernels(opts.kernels).map_err(Error::Device)?;
+        Ok(Runtime { threads, par: Arc::new(Pool::new(threads)), ks, instance: Mutex::new(Weak::new()) })
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    pub fn kernels(&self) -> &'static KernelSet {
+        self.ks
+    }
+
+    pub fn parallel(&self) -> Arc<dyn Parallel> {
+        self.par.clone()
+    }
+
+    fn instance(&self) -> Result<Arc<Instance>, String> {
+        let mut g = match self.instance.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(i) = g.upgrade() {
+            return Ok(i);
+        }
+        let i = Instance::new()?;
+        *g = Arc::downgrade(&i);
+        Ok(i)
+    }
+
+    /// The Vulkan devices (none without a Vulkan loader).
+    pub fn devices(&self) -> Vec<DeviceDesc> {
+        match self.instance() {
+            Ok(i) => i.devices(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn select(&self, choice: &Choice) -> Result<Selected, Error> {
+        if *choice == Choice::Cpu {
+            return Ok(Selected::Cpu);
+        }
+        device::select(choice, &self.devices()).map_err(Error::Device)
+    }
+
+    /// Read a model file's header: architecture, tensors, types, sizes.
+    pub fn inspect(path: &str) -> Result<ModelInfo, Error> {
+        let src = FileSource::open(path).map_err(Error::Model)?;
+        let g = gguf::read_header(&src).map_err(Error::Model)?;
+        Ok(info(&g, src.len()))
+    }
+
+    pub fn load(&self, path: &str, choice: &Choice) -> Result<Arc<Model>, Error> {
+        self.load_with(path, choice, false)
+    }
+
+    /// `host_decoder`: on a GPU, also keep the TDT head on the host so a
+    /// session can decode on the CPU (for --compare).
+    pub fn load_with(&self, path: &str, choice: &Choice, host_decoder: bool) -> Result<Arc<Model>, Error> {
+        let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
+        let tl = Instant::now();
+        let selected = self.select(choice)?;
+        let (backend, def, device, info) = match selected {
+            Selected::Cpu => {
+                let src = MmapSource::open(path).map_err(Error::Model)?;
+                let g = gguf::read_header(&src).map_err(Error::Model)?;
+                if trace {
+                    eprintln!("load: map and parse {:.1} ms", ms(tl));
+                }
+                let mut loader = CpuLoader::new(self.par.clone());
+                let def = parakeet::load(&g, &src, &mut loader, true).map_err(Error::Model)?;
+                if trace {
+                    eprintln!("load: weights packed {:.1} ms", ms(tl));
+                }
+                (Backend::Cpu(loader.finish()), def, format!("cpu ({})", self.ks.name), info(&g, src.len()))
+            }
+            Selected::Vulkan(desc) => {
+                // Only the header is read on the host; the tensor data goes
+                // from the file to the GPU in one pass (VkLoader::load_bulk).
+                let src = FileSource::open(path).map_err(Error::Model)?;
+                let g = gguf::read_header(&src).map_err(Error::Model)?;
+                let instance = self.instance().map_err(Error::Device)?;
+                let ctx = DeviceCtx::open(instance, desc.index).map_err(Error::Device)?;
+                if trace {
+                    eprintln!("load: header + device {:.1} ms", ms(tl));
+                }
+                let mut loader = VkLoader::new(&ctx)?;
+                loader.load_bulk(path, g.data_start, g.file_len - g.data_start).map_err(Error::Device)?;
+                if trace {
+                    eprintln!("load: bulk weights {:.1} ms", ms(tl));
+                }
+                let def = parakeet::load(&g, &src, &mut loader, host_decoder).map_err(Error::Model)?;
+                let dec = VkTdtWeights::load(&g, &src, &mut loader).map_err(Error::Model)?;
+                if trace {
+                    eprintln!("load: model weights {:.1} ms", ms(tl));
+                }
+                let weights = loader.finish();
+                (Backend::Vk { ctx, weights, dec }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()))
+            }
+        };
+        let frontend = Frontend::new(MelConfig {
+            sample_rate: def.mel.sample_rate,
+            n_fft: def.mel.n_fft,
+            win_length: def.mel.win_length,
+            hop: def.mel.hop,
+            n_mels: def.mel.n_mels,
+            f_min: def.mel.f_min,
+            f_max: def.mel.f_max,
+            preemph: def.mel.preemph,
+        })
+        .map_err(Error::Model)?;
+        // The CPU path always keeps the host head: it decodes there.
+        let host_decoder = host_decoder || matches!(backend, Backend::Cpu(_));
+        Ok(Arc::new(Model { device, info, def, frontend, backend, ks: self.ks, par: self.par.clone(), host_decoder }))
+    }
+}
+
+fn type_name(t: u32) -> String {
+    match t {
+        gguf::TYPE_F32 => String::from("F32"),
+        gguf::TYPE_F16 => String::from("F16"),
+        gguf::TYPE_Q8_0 => String::from("Q8_0"),
+        _ => format!("type{}", t),
+    }
+}
+
+fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
+    let mut dtype_bytes: Vec<(String, u64)> = Vec::new();
+    let mut params = 0u64;
+    for t in &g.tensors {
+        params += t.n_elements() as u64;
+        let name = type_name(t.dtype);
+        match dtype_bytes.iter_mut().find(|e| e.0 == name) {
+            Some(e) => e.1 += t.nbytes as u64,
+            None => dtype_bytes.push((name, t.nbytes as u64)),
+        }
+    }
+    ModelInfo {
+        architecture: g.get_str("general.architecture").unwrap_or("?").to_string(),
+        head: g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
+        tensors: g.tensors.len(),
+        params,
+        file_bytes,
+        dtype_bytes,
+    }
+}
+
+enum Backend {
+    Cpu(Arc<CpuWeights>),
+    Vk { ctx: Arc<DeviceCtx>, weights: Arc<VkWeights>, dec: VkTdtWeights },
+}
+
+pub struct Model {
+    /// "cpu (avx512)" or "vulkan:0 (name)".
+    pub device: String,
+    pub info: ModelInfo,
+    def: Parakeet,
+    frontend: Frontend,
+    backend: Backend,
+    ks: &'static KernelSet,
+    par: Arc<dyn Parallel>,
+    host_decoder: bool,
+}
+
+impl Model {
+    /// Whether the device under the model was lost (drop it and reload).
+    pub fn is_lost(&self) -> bool {
+        match &self.backend {
+            Backend::Cpu(_) => false,
+            Backend::Vk { ctx, .. } => ctx.is_lost(),
+        }
+    }
+
+    pub fn on_gpu(&self) -> bool {
+        matches!(self.backend, Backend::Vk { .. })
+    }
+
+    /// Host bytes the weights take (CPU) or 0 (GPU: they live on the device).
+    pub fn host_weight_bytes(&self) -> usize {
+        match &self.backend {
+            Backend::Cpu(w) => w.bytes(),
+            Backend::Vk { .. } => 0,
+        }
+    }
+
+    pub fn sample_rate(&self) -> usize {
+        self.def.mel.sample_rate
+    }
+
+    /// A new session on this model.
+    pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
+        let ops = match &self.backend {
+            Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
+            Backend::Vk { ctx, weights, dec } => {
+                let mut v = VkOps::new(ctx, weights.clone())?;
+                let st = VkTdtState::new(dec, &mut v)?;
+                SessionOps::Vk(v, st)
+            }
+        };
+        let state = self.def.head.state();
+        Ok(Session {
+            ops,
+            model: self.clone(),
+            cpu_decode: false,
+            plan: None,
+            enc_proj: None,
+            mel_host: Vec::new(),
+            pos_table: Vec::new(),
+            proj_host: Vec::new(),
+            state,
+        })
+    }
+}
+
+enum SessionOps {
+    Cpu(CpuOps),
+    Vk(VkOps, VkTdtState),
+}
+
+impl SessionOps {
+    fn ops(&mut self) -> &mut dyn Ops {
+        match self {
+            SessionOps::Cpu(c) => c,
+            SessionOps::Vk(v, _) => v,
+        }
+    }
+}
+
+pub struct Session {
+    // First, so a GPU session's stream and buffers go before the model.
+    ops: SessionOps,
+    model: Arc<Model>,
+    /// Run the TDT loop on the CPU even with a GPU (needs a model loaded
+    /// with `host_decoder`; for --compare).
+    pub cpu_decode: bool,
+    plan: Option<Plan>,
+    enc_proj: Option<Buf>,
+    mel_host: Vec<f32>,
+    /// Relative positions for the planned capacity; shorter clips take the
+    /// middle rows (positions T-1 .. -(T-1)).
+    pos_table: Vec<f32>,
+    proj_host: Vec<f32>,
+    state: DecodeState,
+}
+
+impl Session {
+    pub fn model(&self) -> &Arc<Model> {
+        &self.model
+    }
+
+    /// Size every buffer for clips up to `seconds` long. Cheap to call again
+    /// with the same or a shorter length.
+    pub fn prepare(&mut self, seconds: f64) -> Result<(), Error> {
+        let samples = (seconds * (self.model.def.mel.sample_rate as f64)) as usize;
+        let n_mel = self.model.frontend.n_frames(samples);
+        self.ensure(n_mel)
+    }
+
+    fn ensure(&mut self, n_mel: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel >= n_mel {
+                return Ok(());
+            }
+        }
+        // Free the old plan first (re-planning used to leak it).
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena);
+            self.enc_proj = None;
+        }
+        // Grow by a margin so a slightly longer clip doesn't re-plan.
+        let cap = n_mel + n_mel / 4 + 64;
+        let model = self.model.clone();
+        let m = &model.def;
+        let t = encoder_len(cap);
+        let jh = m.head.joint_hidden;
+        let n_mels = m.mel.n_mels;
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging((cap * n_mels * 4) as u64)?;
+        }
+        let ops = self.ops.ops();
+        let plan = m.encoder.plan(ops, cap)?;
+        let enc_proj = match ops.buffer(plan.arena, t * jh) {
+            Ok(b) => b,
+            Err(e) => {
+                ops.arena_free(plan.arena);
+                return Err(e.into());
+            }
+        };
+        self.mel_host = vec![0.0f32; cap * n_mels];
+        let d = m.encoder.d_model;
+        self.pos_table = vec![0.0f32; (2 * t - 1) * d];
+        rel_positions(t, d, &mut self.pos_table);
+        // The table stays resident; a clip of T frames reads its middle rows.
+        if let Err(e) = ops.write(plan.pos_in, &self.pos_table) {
+            ops.arena_free(plan.arena);
+            return Err(e.into());
+        }
+        self.proj_host = vec![0.0f32; t * jh];
+        self.enc_proj = Some(enc_proj);
+        self.plan = Some(plan);
+        Ok(())
+    }
+
+    /// Transcribe mono samples in [-1, 1] at the model's sample rate (16 kHz).
+    pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let m = &model.def;
+        let n_mel = model.frontend.n_frames(pcm.len());
+        if n_mel < 9 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure(n_mel)?;
+        let n_mels = m.mel.n_mels;
+        model.frontend.compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        let mel_ms = ms(t0);
+
+        let t1 = Instant::now();
+        let d = m.encoder.d_model;
+        let t = encoder_len(n_mel);
+        let jh = m.head.joint_hidden;
+        let cap_t = (self.pos_table.len() / d + 1) / 2;
+        let (plan, enc_proj) = match (&self.plan, self.enc_proj) {
+            (Some(p), Some(e)) => (p, e),
+            _ => return Err(Error::Engine(EngineError::Failed(String::from("no plan")))),
+        };
+        let pos = plan.pos_in.view((cap_t - t) * d);
+        let gpu_decode = matches!(self.ops, SessionOps::Vk(..)) && !self.cpu_decode;
+        if self.cpu_decode && !model.host_decoder && model.on_gpu() {
+            return Err(Error::Engine(EngineError::Unsupported(String::from("CPU decoding needs a model loaded with host_decoder"))));
+        }
+        {
+            let ops = self.ops.ops();
+            ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
+            let (t_out, out) = m.encoder.run(ops, plan, pos, n_mel);
+            ops.matmul(out, &m.joint_enc_w, Some(&m.joint_enc_b), enc_proj, t_out, Act::None, 0.0);
+            if !gpu_decode {
+                ops.flush()?;
+                ops.read(enc_proj, &mut self.proj_host[..t * jh])?;
+            }
+        }
+        let encode_ms = ms(t1);
+
+        let t2 = Instant::now();
+        let tokens = if gpu_decode {
+            // The encoder batch is still open: the first decoder window joins
+            // it, so the whole encoder plus the first step is one submit.
+            match (&mut self.ops, &model.backend) {
+                (SessionOps::Vk(v, st), Backend::Vk { dec, .. }) => {
+                    let mut src = st.source(dec, v, enc_proj, t);
+                    let h = &m.head;
+                    let tokens = voxasr_core::tdt::greedy(&mut src, t, h.blank, &h.durations, h.max_symbols);
+                    if let Some(e) = src.error.take() {
+                        return Err(e.into());
+                    }
+                    tokens
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            m.head.decode(&mut self.state, &self.proj_host[..t * jh], t, model.ks, model.par.as_ref())
+        };
+        let text = parakeet::detokenize(&m.vocab, &tokens);
+        let decode_ms = ms(t2);
+        Ok(Transcript { text, tokens, timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
+
+    /// Per-op profile from the backend since the last call.
+    pub fn take_profile(&mut self) -> String {
+        self.ops.ops().take_profile()
+    }
+
+    /// Debug hook: the encoder output projected for the joint, [T][joint_hidden]
+    /// (filled when decoding on the CPU).
+    pub fn last_projection(&self) -> &[f32] {
+        &self.proj_host
+    }
+
+    /// The fence timeout of the last GPU submission, in ns (0 on the CPU).
+    pub fn last_fence_timeout_ns(&self) -> u64 {
+        match &self.ops {
+            SessionOps::Vk(v, _) => v.last_timeout_ns(),
+            SessionOps::Cpu(_) => 0,
+        }
+    }
+}
+

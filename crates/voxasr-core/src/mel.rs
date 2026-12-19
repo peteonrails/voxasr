@@ -209,7 +209,7 @@ impl Frontend {
 
     /// Features as [n_frames][n_mels], row-major. `out` must hold
     /// n_frames(audio.len()) * n_mels values.
-    pub fn compute(&self, audio: &[f32], out: &mut [f32], threads: usize) {
+    pub fn compute(&self, audio: &[f32], out: &mut [f32], par: &dyn crate::par::Parallel) {
         let n_fft = self.cfg.n_fft;
         let hop = self.cfg.hop;
         let n_mels = self.cfg.n_mels;
@@ -268,7 +268,8 @@ impl Frontend {
                 r += 1;
             }
         };
-        crate::kernels::par_chunks(&mut out[..frames * n_mels], n_mels, frames, threads, &frame);
+        let parts = par.threads().min(frames / 8 + 1);
+        crate::par::rows_mut(par, &mut out[..frames * n_mels], n_mels, frames, parts, &frame);
         // Per-feature normalization (unbiased std, +1e-5 on the std).
         let mut m = 0;
         while m < n_mels {

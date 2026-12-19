@@ -4,16 +4,48 @@
 //! the start symbol) and joint network (enc proj + pred proj, activation,
 //! output layer over vocab+blank followed by the duration logits).
 //!
-//! Runs on the CPU for every backend. The encoder half of the joint is
-//! computed for all frames beforehand (`enc_proj`, [T][joint_hidden]).
+//! The greedy loop is shared by every backend ([`greedy`] over a
+//! [`JointSource`]); [`CpuJoint`] runs the predictor and the joint on the
+//! CPU, with the encoder half of the joint computed for all frames
+//! beforehand (`enc_proj`, [T][joint_hidden]).
 
-use crate::kernels;
+use crate::cpu::matvec;
+use crate::kernels::{self, KernelSet, PANEL};
 use crate::ops::Act;
+use crate::par::Parallel;
+
+/// A row-major `[n][k]` f32 matrix packed into panels for `cpu::matvec`.
+pub struct PackedF32 {
+    pub n: usize,
+    pub k: usize,
+    pub np: usize,
+    pub data: Vec<f32>,
+}
+
+impl PackedF32 {
+    pub fn new(w: &[f32], n: usize, k: usize) -> PackedF32 {
+        let np = kernels::panel_count(n);
+        let mut data = vec![0.0f32; np * k * PANEL];
+        for p in 0..np {
+            kernels::pack_panel_f32(w, n, k, p, &mut data[p * k * PANEL..(p + 1) * k * PANEL]);
+        }
+        PackedF32 { n, k, np, data }
+    }
+
+    pub fn empty() -> PackedF32 {
+        PackedF32 { n: 0, k: 0, np: 0, data: Vec::new() }
+    }
+
+    /// `y = x . W^T + bias`.
+    pub fn gemv(&self, ks: &KernelSet, par: &dyn Parallel, x: &[f32], bias: &[f32], y: &mut [f32]) {
+        matvec(ks, par, &x[..self.k], &self.data, self.n, self.k, self.np, Some(bias), Act::None, 0.0, &mut y[..self.n]);
+    }
+}
 
 pub struct Lstm {
     /// [4h][in + h]: each gate row is its input weights then its recurrent
     /// weights, so one GEMV over [x; h] gives all gate pre-activations.
-    pub w: Vec<f32>,
+    pub w: PackedF32,
     pub bias: Vec<f32>, // [4h], input and hidden biases summed
 }
 
@@ -35,7 +67,7 @@ impl Lstm {
             }
             r += 1;
         }
-        Lstm { w, bias }
+        Lstm { w: PackedF32::new(&w, 4 * hidden, k), bias }
     }
 }
 
@@ -48,9 +80,9 @@ pub struct TdtHead {
     pub max_symbols: usize,
     pub embed: Vec<f32>, // [vocab][hidden]
     pub lstm: Vec<Lstm>,
-    pub pred_w: Vec<f32>, // [joint_hidden][hidden]
+    pub pred_w: PackedF32, // [joint_hidden][hidden]
     pub pred_b: Vec<f32>,
-    pub out_w: Vec<f32>, // [vocab + n_dur][joint_hidden]
+    pub out_w: PackedF32, // [vocab + n_dur][joint_hidden]
     pub out_b: Vec<f32>,
 }
 
@@ -103,7 +135,7 @@ impl TdtHead {
 
     /// One prediction-network step from `token` and (h, c) into (h_new,
     /// c_new), g_new and pg_new (the predictor half of the joint).
-    fn predict(&self, s: &mut DecodeState, token: usize, threads: usize) {
+    fn predict(&self, s: &mut DecodeState, token: usize, ks: &KernelSet, par: &dyn Parallel) {
         let hd = self.hidden;
         let mut layer = 0;
         while layer < self.lstm.len() {
@@ -114,14 +146,7 @@ impl TdtHead {
                 s.xh[hd + j] = s.h[layer][j];
                 j += 1;
             }
-            {
-                let xh: &[f32] = &s.xh;
-                let f = |first: usize, chunk: &mut [f32]| {
-                    let n = chunk.len();
-                    kernels::gemm(xh, 1, 2 * hd, &l.w[first * 2 * hd..(first + n) * 2 * hd], n, Some(&l.bias[first..first + n]), Act::None, 0.0, chunk);
-                };
-                kernels::par_chunks(&mut s.gates, 1, 4 * hd, threads, &f);
-            }
+            l.w.gemv(ks, par, &s.xh, &l.bias, &mut s.gates);
             // PyTorch gate order: input, forget, cell, output.
             let mut j = 0;
             while j < hd {
@@ -142,7 +167,7 @@ impl TdtHead {
             s.g_new[j] = s.h_new[last][j];
             j += 1;
         }
-        kernels::gemm(&s.g_new, 1, hd, &self.pred_w, self.joint_hidden, Some(&self.pred_b), Act::None, 0.0, &mut s.pg_new);
+        self.pred_w.gemv(ks, par, &s.g_new, &self.pred_b, &mut s.pg_new);
     }
 
     fn accept(&self, s: &mut DecodeState) {
@@ -169,7 +194,7 @@ impl TdtHead {
     }
 
     /// Logits for frame row `e` (already projected) and predictor output `pg`.
-    fn joint(&self, s: &mut DecodeState, e: &[f32], use_new: bool, threads: usize) {
+    fn joint(&self, s: &mut DecodeState, e: &[f32], use_new: bool, ks: &KernelSet, par: &dyn Parallel) {
         let jh = self.joint_hidden;
         let mut j = 0;
         while j < jh {
@@ -178,20 +203,12 @@ impl TdtHead {
             s.z[j] = if v > 0.0 { v } else { 0.0 };
             j += 1;
         }
-        let z: &[f32] = &s.z;
-        let ow = &self.out_w;
-        let ob = &self.out_b;
-        let f = |first: usize, chunk: &mut [f32]| {
-            let n = chunk.len();
-            kernels::gemm(z, 1, jh, &ow[first * jh..(first + n) * jh], n, Some(&ob[first..first + n]), Act::None, 0.0, chunk);
-        };
-        let total = s.logits.len();
-        kernels::par_chunks(&mut s.logits, 1, total, threads, &f);
+        self.out_w.gemv(ks, par, &s.z, &self.out_b, &mut s.logits);
     }
 
     /// Greedy TDT decoding over `t` frames of `enc_proj` ([t][joint_hidden]).
-    pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, threads: usize) -> Vec<usize> {
-        let mut src = CpuJoint { head: self, s, enc_proj, threads };
+    pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, ks: &KernelSet, par: &dyn Parallel) -> Vec<usize> {
+        let mut src = CpuJoint { head: self, s, enc_proj, ks, par };
         greedy(&mut src, t, self.blank, &self.durations, self.max_symbols)
     }
 }
@@ -207,6 +224,10 @@ pub trait JointSource {
     /// (token, duration index) with the largest logits at frame `t`, under
     /// the current predictor output. Ties go to the lowest index.
     fn query(&mut self, t: usize) -> (usize, usize);
+    /// Whether the source has failed (a device error); the loop then stops.
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 /// Greedy TDT decoding (NeMo's GreedyTDTInfer loop semantics).
@@ -219,6 +240,9 @@ pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[us
         let mut need_loop = true;
         while need_loop && symbols < max_symbols {
             let (best, bd) = src.query(time);
+            if src.failed() || bd >= durations.len() {
+                return out;
+            }
             let mut skip = durations[bd];
             if best == blank {
                 if skip == 0 {
@@ -245,7 +269,8 @@ pub struct CpuJoint<'a> {
     head: &'a TdtHead,
     s: &'a mut DecodeState,
     enc_proj: &'a [f32],
-    threads: usize,
+    ks: &'a KernelSet,
+    par: &'a dyn Parallel,
 }
 
 impl<'a> JointSource for CpuJoint<'a> {
@@ -263,12 +288,12 @@ impl<'a> JointSource for CpuJoint<'a> {
         }
         // The start symbol is blank, whose embedding row is the pad row; the
         // state after it is where the first emitted token's step starts.
-        h.predict(self.s, h.blank, self.threads);
+        h.predict(self.s, h.blank, self.ks, self.par);
         h.accept(self.s);
     }
 
     fn emit(&mut self, token: usize, _t: usize) {
-        self.head.predict(self.s, token, self.threads);
+        self.head.predict(self.s, token, self.ks, self.par);
         self.head.accept(self.s);
     }
 
@@ -276,7 +301,7 @@ impl<'a> JointSource for CpuJoint<'a> {
         let h = self.head;
         let jh = h.joint_hidden;
         let e = &self.enc_proj[t * jh..(t + 1) * jh];
-        h.joint(self.s, e, false, self.threads);
+        h.joint(self.s, e, false, self.ks, self.par);
         let n_tok = h.vocab;
         let n_dur = h.durations.len();
         let l = &self.s.logits;

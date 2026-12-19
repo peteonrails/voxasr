@@ -1,499 +1,923 @@
-//! The CPU backend: weights as F32 vectors, activations as F32 vectors, and
-//! each op run at once by the kernels in `kernels.rs` on `threads` threads.
+//! The CPU backend.
+//!
+//! - [`CpuLoader`] is the [`WeightSink`]: matrices are packed once into
+//!   panels (see `kernels`), binary16 stays binary16 and Q8_0 stays 8-bit;
+//!   vectors and small matrices stay row-major f32. [`CpuWeights`] is the
+//!   immutable result, shared by every session.
+//! - [`CpuOps`] is a session: activation arenas plus the ops, run on a
+//!   [`KernelSet`] over a [`Parallel`] pool.
+//!
+//! Products are routed by the number of rows `m` (frames):
+//! - binary16 weights, `m <= fused_rows`: the fused tile kernel, which widens
+//!   weights in registers as it streams them; jobs split the panels.
+//! - otherwise: weights widened (or read, for f32) a panel set at a time, in
+//!   slices of `k` that keep every row's slice of the activations in cache,
+//!   and the f32 block kernel; jobs split the panels.
+//! - Q8_0 weights: activations quantized per row and block of 32, integer
+//!   tile kernel.
+//! - one row (`m == 1`): `matvec4`.
+//!
+//! Each job builds its band of the output in thread-local tiles, then
+//! writes it into the output's row pieces (one lock each) with the bias,
+//! activation and accumulate rule applied.
 
-use crate::gguf::f16_to_f32;
-use crate::kernels;
-use crate::ops::{s2_len, Act, Buf, DType, Ops, Weight};
-use std::sync::{Barrier, RwLock};
+use crate::kernels::{self, KernelSet, PANEL, Q8_BLOCK_BYTES};
+use crate::ops::{s2_len, Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
+use crate::par::{rows_mut, Parallel, Slots};
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::Instant;
 
+/// A weight as the CPU keeps it.
+pub enum CpuMat {
+    /// Row-major f32 (vectors and matrices only used by element-wise ops).
+    Rows(Vec<f32>),
+    /// f32 panels `[np][k][16]`.
+    F32 { n: usize, k: usize, np: usize, data: Vec<f32> },
+    /// binary16 panels `[np][k][16]`.
+    F16 { n: usize, k: usize, np: usize, data: Vec<u16> },
+    /// Q8 panels: `np` panels of `k / 32` blocks of `Q8_BLOCK_BYTES`.
+    Q8 { n: usize, k: usize, np: usize, data: Vec<u8> },
+}
+
+pub struct CpuWeights {
+    pub mats: Vec<CpuMat>,
+}
+
+impl CpuWeights {
+    /// Resident bytes.
+    pub fn bytes(&self) -> usize {
+        let mut b = 0;
+        for m in &self.mats {
+            b += match m {
+                CpuMat::Rows(v) => v.len() * 4,
+                CpuMat::F32 { data, .. } => data.len() * 4,
+                CpuMat::F16 { data, .. } => data.len() * 2,
+                CpuMat::Q8 { data, .. } => data.len(),
+            };
+        }
+        b
+    }
+
+    pub fn rows(&self, w: &Weight) -> &[f32] {
+        match &self.mats[w.id as usize] {
+            CpuMat::Rows(v) => v,
+            _ => &[],
+        }
+    }
+}
+
+/// Whether a matrix is kept as panels for products.
+fn packs(rows: usize, cols: usize) -> bool {
+    rows >= 64 && cols >= 32
+}
+
+/// Builds [`CpuWeights`].
+pub struct CpuLoader {
+    mats: Vec<CpuMat>,
+    par: Arc<dyn Parallel>,
+}
+
+impl CpuLoader {
+    pub fn new(par: Arc<dyn Parallel>) -> CpuLoader {
+        CpuLoader { mats: Vec::new(), par }
+    }
+
+    pub fn finish(self) -> Arc<CpuWeights> {
+        Arc::new(CpuWeights { mats: self.mats })
+    }
+
+    fn push(&mut self, m: CpuMat, rows: usize, cols: usize, dtype: DType) -> Weight {
+        let id = self.mats.len() as u32;
+        self.mats.push(m);
+        Weight { id, rows, cols, dtype }
+    }
+}
+
+/// Bytes `[at, at + len)` of the concatenation of `parts`.
+fn concat_range<'a>(parts: &[&'a [u8]], at: usize, len: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    let mut off = 0;
+    for p in parts {
+        if at >= off && at + len <= off + p.len() {
+            return &p[at - off..at - off + len];
+        }
+        off += p.len();
+    }
+    scratch.clear();
+    let mut off = 0;
+    for p in parts {
+        let lo = at.max(off);
+        let hi = (at + len).min(off + p.len());
+        if lo < hi {
+            scratch.extend_from_slice(&p[lo - off..hi - off]);
+        }
+        off += p.len();
+    }
+    scratch
+}
+
+/// Pack `np` panels in parallel: `f(p, out_panel)`.
+fn pack_parallel<T: Send + Default + Clone>(par: &dyn Parallel, np: usize, panel_len: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) -> Vec<T> {
+    let mut data = vec![T::default(); np * panel_len];
+    let parts = par.threads().min(np).max(1);
+    rows_mut(par, &mut data, panel_len, np, parts, &|first, chunk| {
+        for (i, panel) in chunk.chunks_mut(panel_len).enumerate() {
+            f(first + i, panel);
+        }
+    });
+    data
+}
+
+impl WeightSink for CpuLoader {
+    fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if total != rows * cols * 2 {
+            return Err(EngineError::Failed(String::from("weight_f16: size mismatch")));
+        }
+        if !packs(rows, cols) {
+            let mut v = Vec::with_capacity(rows * cols);
+            for part in parts {
+                for h in part.chunks_exact(2) {
+                    v.push(kernels::f16_to_f32((h[0] as u16) | ((h[1] as u16) << 8)));
+                }
+            }
+            return Ok(self.push(CpuMat::Rows(v), rows, cols, DType::F32));
+        }
+        let np = kernels::panel_count(rows);
+        let data = pack_parallel(self.par.as_ref(), np, cols * PANEL, &|p, out: &mut [u16]| {
+            // The panel's rows, as one slice of bytes when they lie in one part.
+            let r0 = (p * PANEL).min(rows);
+            let r1 = ((p + 1) * PANEL).min(rows);
+            let mut scratch = Vec::new();
+            let bytes = concat_range(parts, r0 * cols * 2, (r1 - r0) * cols * 2, &mut scratch);
+            kernels::pack_panel_f16(bytes, r1 - r0, cols, 0, out);
+        });
+        Ok(self.push(CpuMat::F16 { n: rows, k: cols, np, data }, rows, cols, DType::F16))
+    }
+
+    fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        if data.len() != rows * cols {
+            return Err(EngineError::Failed(String::from("weight_f32: size mismatch")));
+        }
+        if !packs(rows, cols) {
+            return Ok(self.push(CpuMat::Rows(data.to_vec()), rows, cols, DType::F32));
+        }
+        let np = kernels::panel_count(rows);
+        let packed = pack_parallel(self.par.as_ref(), np, cols * PANEL, &|p, out: &mut [f32]| {
+            kernels::pack_panel_f32(data, rows, cols, p, out);
+        });
+        Ok(self.push(CpuMat::F32 { n: rows, k: cols, np, data: packed }, rows, cols, DType::F32))
+    }
+
+    fn weight_q8_0(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if cols % 32 != 0 || total != rows * cols / 32 * 34 {
+            return Err(EngineError::Failed(String::from("weight_q8_0: size mismatch")));
+        }
+        let row_bytes = cols / 32 * 34;
+        if !packs(rows, cols) {
+            let mut scratch = Vec::new();
+            let bytes = concat_range(parts, 0, total, &mut scratch).to_vec();
+            let mut v = Vec::with_capacity(rows * cols);
+            for blk in bytes.chunks_exact(34) {
+                let d = kernels::f16_to_f32((blk[0] as u16) | ((blk[1] as u16) << 8));
+                for &q in &blk[2..] {
+                    v.push(d * (q as i8 as f32));
+                }
+            }
+            return Ok(self.push(CpuMat::Rows(v), rows, cols, DType::F32));
+        }
+        let np = kernels::panel_count(rows);
+        let panel_len = cols / 32 * Q8_BLOCK_BYTES;
+        let data = pack_parallel(self.par.as_ref(), np, panel_len, &|p, out: &mut [u8]| {
+            let r0 = (p * PANEL).min(rows);
+            let r1 = ((p + 1) * PANEL).min(rows);
+            let mut scratch = Vec::new();
+            let bytes = concat_range(parts, r0 * row_bytes, (r1 - r0) * row_bytes, &mut scratch);
+            kernels::pack_panel_q8(bytes, r1 - r0, cols, 0, out);
+        });
+        Ok(self.push(CpuMat::Q8 { n: rows, k: cols, np, data }, rows, cols, DType::Q8_0))
+    }
+}
+
+thread_local! {
+    /// Per-thread scratch: [0] product band, [1] widened weights.
+    static SCRATCH: RefCell<[Vec<f32>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// Tuning knobs (environment overrides for experiments).
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// Up to this many rows, binary16 products use the fused tile kernel.
+    pub fused_rows: usize,
+    /// Slice of `k` for the block path.
+    pub kc: usize,
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        Tuning { fused_rows: env("VOXASR_FUSED_ROWS", 64), kc: env("VOXASR_KC", 256) }
+    }
+}
+
+/// A CPU session.
 pub struct CpuOps {
-    pub threads: usize,
+    pub weights: Arc<CpuWeights>,
+    pub ks: &'static KernelSet,
+    pub par: Arc<dyn Parallel>,
+    pub tuning: Tuning,
     bufs: Vec<Vec<f32>>,
-    /// Row-major weights; empty for matrices kept only as panels.
-    weights: Vec<Vec<f32>>,
-    /// Panel-packed matrices (see kernels::pack_panels), for matmul.
-    packed: Vec<Vec<f32>>,
-    /// Per-thread GEMM tiles, reused across calls.
-    tiles: Vec<RwLock<Vec<f32>>>,
+    arenas: Vec<Vec<u32>>,
+    /// Packed activations for products.
+    xpack: Vec<f32>,
+    xq: Vec<u8>,
+    xd: Vec<f32>,
+    profile: bool,
     prof_names: Vec<&'static str>,
     prof_ms: Vec<f64>,
     prof_calls: Vec<usize>,
 }
 
 impl CpuOps {
-    pub fn new(threads: usize) -> CpuOps {
-        CpuOps { threads, bufs: Vec::new(), weights: Vec::new(), packed: Vec::new(), tiles: Vec::new(), prof_names: Vec::new(), prof_ms: Vec::new(), prof_calls: Vec::new() }
+    pub fn new(weights: Arc<CpuWeights>, ks: &'static KernelSet, par: Arc<dyn Parallel>) -> CpuOps {
+        CpuOps {
+            weights,
+            ks,
+            par,
+            tuning: Tuning::default(),
+            bufs: Vec::new(),
+            arenas: Vec::new(),
+            xpack: Vec::new(),
+            xq: Vec::new(),
+            xd: Vec::new(),
+            profile: std::env::var("VOXASR_PROFILE").map(|v| v == "1").unwrap_or(false),
+            prof_names: Vec::new(),
+            prof_ms: Vec::new(),
+            prof_calls: Vec::new(),
+        }
     }
 
-    fn note(&mut self, name: &'static str, t: Instant) {
+    fn note(&mut self, name: &'static str, t: Option<Instant>) {
+        let Some(t) = t else { return };
         let dt = t.elapsed().as_secs_f64() * 1000.0;
-        let mut i = 0;
-        while i < self.prof_names.len() {
-            if self.prof_names[i] == name {
-                self.prof_ms[i] += dt;
-                self.prof_calls[i] += 1;
-                return;
-            }
-            i += 1;
+        if let Some(i) = self.prof_names.iter().position(|n| *n == name) {
+            self.prof_ms[i] += dt;
+            self.prof_calls[i] += 1;
+            return;
         }
         self.prof_names.push(name);
         self.prof_ms.push(dt);
         self.prof_calls.push(1);
     }
 
+    fn clock(&self) -> Option<Instant> {
+        if self.profile {
+            Some(Instant::now())
+        } else {
+            None
+        }
+    }
+
     fn take(&mut self, b: Buf) -> Vec<f32> {
-        std::mem::replace(&mut self.bufs[b.id as usize], Vec::new())
+        std::mem::take(&mut self.bufs[b.id as usize])
     }
 
     fn give(&mut self, b: Buf, v: Vec<f32>) {
         self.bufs[b.id as usize] = v;
     }
 
-    /// Threads worth using for an op that touches `work` values: spawning
-    /// costs tens of microseconds, so small ops run on fewer threads.
-    fn threads_for(&self, work: usize) -> usize {
-        let t = work / 65536 + 1;
-        if t < self.threads {
-            t
-        } else {
-            self.threads
-        }
+    /// Row pieces for an element-wise op over `rows` rows: one per thread,
+    /// fewer when the op is small.
+    fn parts(&self, rows: usize, work: usize) -> usize {
+        let by_work = work / 16384 + 1;
+        self.par.threads().min(rows).min(by_work).max(1)
     }
 
-    fn store_weight(&mut self, v: Vec<f32>, rows: usize, cols: usize) -> Weight {
-        let id = self.weights.len() as u32;
-        if rows % kernels::PANEL == 0 && cols >= 64 {
-            self.packed.push(kernels::pack_panels(&v, rows, cols));
-            self.weights.push(Vec::new());
-        } else {
-            self.packed.push(Vec::new());
-            self.weights.push(v);
+    /// The panels `[p0, p1)` each job owns, for `units` units of `unit` panels.
+    fn split(&self, units: usize) -> Vec<(usize, usize)> {
+        let jobs = self.par.threads().min(units).max(1);
+        let mut out = Vec::with_capacity(jobs);
+        let mut at = 0;
+        for j in 0..jobs {
+            let n = units / jobs + if j < units % jobs { 1 } else { 0 };
+            out.push((at, at + n));
+            at += n;
         }
-        Weight { id, rows, cols, dtype: DType::F32 }
+        out
     }
+}
+
+/// Write rows `[r0, r0 + rows)` x columns `[c0, c0 + cols)` of the product
+/// from a `[rows][cols_stride]` tile into `piece` (the output rows from
+/// `r0`, `n` wide), applying the bias, activation and accumulate rule.
+#[allow(clippy::too_many_arguments)]
+fn epilogue(ks: &KernelSet, tile: &[f32], tile_stride: usize, rows: usize, c0: usize, cols: usize, n: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, piece: &mut [f32]) {
+    let b = bias.map(|b| &b[c0..c0 + cols]);
+    for r in 0..rows {
+        let src = &tile[r * tile_stride..r * tile_stride + cols];
+        let dst = &mut piece[r * n + c0..r * n + c0 + cols];
+        (ks.epilogue)(src, b, act, accumulate, dst);
+    }
+}
+
+/// What a product job reads its weights from.
+enum Wsrc<'a> {
+    F16(&'a [u16]),
+    F32(&'a [f32]),
+    Q8(&'a [u8]),
+}
+
+impl CpuOps {
+    /// `out[m][n] (= or +=) act(x . w^T + bias)` on packed weights.
+    #[allow(clippy::too_many_arguments)]
+    fn product(&mut self, x: Buf, wid: u32, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
+        let weights = self.weights.clone();
+        let (n, k, np, w) = match &weights.mats[wid as usize] {
+            CpuMat::F16 { n, k, np, data } => (*n, *k, *np, Wsrc::F16(data)),
+            CpuMat::F32 { n, k, np, data } => (*n, *k, *np, Wsrc::F32(data)),
+            CpuMat::Q8 { n, k, np, data } => (*n, *k, *np, Wsrc::Q8(data)),
+            CpuMat::Rows(_) => unreachable!(),
+        };
+        let bias: Option<&[f32]> = bias.map(|b| weights.rows(b));
+        let ks = self.ks;
+        let par = self.par.clone();
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + m * k];
+            if m == 1 {
+                if let Wsrc::F32(data) = w {
+                    matvec(ks, par.as_ref(), xs, data, n, k, np, bias, act, accumulate, &mut o[..n]);
+                    self.give(out, o);
+                    return;
+                }
+            }
+            // How rows are tiled, and which kernel runs.
+            enum Path {
+                Fused,
+                Block,
+                Q8,
+            }
+            let path = match w {
+                Wsrc::F16(_) if m <= self.tuning.fused_rows => Path::Fused,
+                Wsrc::Q8(_) => Path::Q8,
+                _ => Path::Block,
+            };
+            let (rows_per, unit) = match path {
+                Path::Fused => (ks.tile_rows, 1),
+                Path::Block => (ks.block_rows, ks.block_panels),
+                Path::Q8 => (ks.q8_rows, 1),
+            };
+            let ntiles = (m + rows_per - 1) / rows_per;
+            // Pack (or quantize) the activations once per product.
+            match path {
+                Path::Q8 => {
+                    let nb = k / 32;
+                    self.xq.resize(ntiles * nb * rows_per * 32, 0);
+                    self.xd.resize(ntiles * nb * rows_per, 0.0);
+                    let (qs, ds) = (&mut self.xq, &mut self.xd);
+                    let qslots = Slots::new(&mut qs[..], &vec![nb * rows_per * 32; ntiles]);
+                    let dslots = Slots::new(&mut ds[..], &vec![nb * rows_per; ntiles]);
+                    par.run(ntiles, &|b| {
+                        if let (Some(q), Some(d)) = (qslots.take(b), dslots.take(b)) {
+                            kernels::quantize_rows_q8(xs, m, k, rows_per, b, q, d);
+                        }
+                    });
+                }
+                _ => {
+                    self.xpack.resize(ntiles * k * rows_per, 0.0);
+                    let tiles = Slots::new(&mut self.xpack[..], &vec![k * rows_per; ntiles]);
+                    par.run(ntiles, &|b| {
+                        if let Some(t) = tiles.take(b) {
+                            kernels::pack_rows(xs, m, k, rows_per, b, t);
+                        }
+                    });
+                }
+            }
+            let xp: &[f32] = &self.xpack;
+            let xq: &[u8] = &self.xq;
+            let xd: &[f32] = &self.xd;
+            let units = np / unit;
+            let ranges = self.split(units);
+            let pieces = Slots::new(&mut o[..m * n], &vec![rows_per * n; ntiles]);
+            let kc = self.tuning.kc.max(16) / 16 * 16;
+            let tile = rows_per * PANEL * unit;
+            par.run(ranges.len(), &|j| {
+                let (u0, u1) = ranges[j];
+                if u0 == u1 {
+                    return;
+                }
+                let nu = u1 - u0;
+                SCRATCH.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let [band, wide] = &mut *s;
+                    // band: [ntiles][nu][rows_per][16 * unit]
+                    band.clear();
+                    band.resize(ntiles * nu * tile, 0.0);
+                    match (&path, &w) {
+                        (Path::Fused, Wsrc::F16(data)) => {
+                            for u in 0..nu {
+                                let p = u0 + u;
+                                let panel = &data[p * k * PANEL..(p + 1) * k * PANEL];
+                                for b in 0..ntiles {
+                                    let xt = &xp[b * k * rows_per..(b + 1) * k * rows_per];
+                                    let y = &mut band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
+                                    (ks.tile_f16)(xt, panel, y);
+                                }
+                            }
+                        }
+                        (Path::Q8, Wsrc::Q8(data)) => {
+                            let nb = k / 32;
+                            let plen = nb * Q8_BLOCK_BYTES;
+                            for u in 0..nu {
+                                let p = u0 + u;
+                                let panel = &data[p * plen..(p + 1) * plen];
+                                for b in 0..ntiles {
+                                    let q = &xq[b * nb * rows_per * 32..(b + 1) * nb * rows_per * 32];
+                                    let d = &xd[b * nb * rows_per..(b + 1) * nb * rows_per];
+                                    let y = &mut band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
+                                    (ks.tile_q8)(q, d, panel, y);
+                                }
+                            }
+                        }
+                        _ => {
+                            // Slices of k, so each row tile's slice stays in cache
+                            // across the job's panel sets; chains stay in k order.
+                            let mut c0 = 0;
+                            while c0 < k {
+                                let kk = kc.min(k - c0);
+                                for u in 0..nu {
+                                    let p0 = (u0 + u) * unit;
+                                    let wslice: &[f32] = match &w {
+                                        Wsrc::F16(data) => {
+                                            wide.resize(unit * kk * PANEL, 0.0);
+                                            for q in 0..unit {
+                                                let src = &data[((p0 + q) * k + c0) * PANEL..((p0 + q) * k + c0 + kk) * PANEL];
+                                                (ks.widen)(src, &mut wide[q * kk * PANEL..(q + 1) * kk * PANEL]);
+                                            }
+                                            &wide[..unit * kk * PANEL]
+                                        }
+                                        Wsrc::F32(data) => {
+                                            if unit == 1 {
+                                                &data[(p0 * k + c0) * PANEL..(p0 * k + c0 + kk) * PANEL]
+                                            } else {
+                                                wide.resize(unit * kk * PANEL, 0.0);
+                                                for q in 0..unit {
+                                                    let src = &data[((p0 + q) * k + c0) * PANEL..((p0 + q) * k + c0 + kk) * PANEL];
+                                                    wide[q * kk * PANEL..(q + 1) * kk * PANEL].copy_from_slice(src);
+                                                }
+                                                &wide[..unit * kk * PANEL]
+                                            }
+                                        }
+                                        Wsrc::Q8(_) => unreachable!(),
+                                    };
+                                    for b in 0..ntiles {
+                                        let base = b * k * rows_per;
+                                        let xt = &xp[base + c0 * rows_per..base + (c0 + kk) * rows_per];
+                                        let y = &mut band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
+                                        (ks.block_f32)(xt, wslice, y);
+                                    }
+                                }
+                                c0 += kk;
+                            }
+                        }
+                    }
+                    // Write the band, a row tile at a time.
+                    let cols = nu * unit * PANEL;
+                    let c0 = u0 * unit * PANEL;
+                    for b in 0..ntiles {
+                        let rows = rows_per.min(m - b * rows_per);
+                        let mut piece = pieces.lock(b);
+                        let Some(piece) = piece.as_mut() else { continue };
+                        for u in 0..nu {
+                            let cs = c0 + u * unit * PANEL;
+                            if cs >= n {
+                                break;
+                            }
+                            let w = (unit * PANEL).min(n - cs);
+                            let t = &band[(b * nu + u) * tile..(b * nu + u + 1) * tile];
+                            epilogue(ks, t, unit * PANEL, rows, cs, w, n, bias, act, accumulate, piece);
+                        }
+                        let _ = cols;
+                    }
+                });
+            });
+        }
+        self.give(out, o);
+    }
+}
+
+/// `y = act(x . w^T + bias)` (or `y += accumulate * ...`) for one row `x`
+/// and f32 panels, `matvec4` over groups of four panels split across jobs.
+#[allow(clippy::too_many_arguments)]
+pub fn matvec(ks: &KernelSet, par: &dyn Parallel, x: &[f32], w: &[f32], n: usize, k: usize, np: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, y: &mut [f32]) {
+    let groups = np / 4;
+    // Enough work per job to beat the dispatch: about 256k multiply-adds.
+    let jobs = par.threads().min(groups).min((groups * 64 * k) / 262144 + 1).max(1);
+    let per = (groups + jobs - 1) / jobs;
+    let mut sizes = Vec::with_capacity(jobs);
+    let mut at = 0;
+    while at < groups {
+        let g = per.min(groups - at);
+        let cols = (g * 64).min(n.saturating_sub(at * 64));
+        sizes.push(cols);
+        at += g;
+    }
+    let slots = Slots::new(&mut y[..n], &sizes);
+    par.run(slots.len(), &|j| {
+        let Some(out) = slots.take(j) else { return };
+        let g0 = j * per;
+        let mut tmp = [0.0f32; 64];
+        let mut done = 0;
+        let mut g = g0;
+        while done < out.len() {
+            (ks.matvec4_f32)(x, &w[g * 4 * k * PANEL..(g + 1) * 4 * k * PANEL], &mut tmp);
+            let cols = 64.min(out.len() - done);
+            epilogue(ks, &tmp, 64, 1, 0, cols, cols, bias.map(|b| &b[(g * 64)..(g * 64 + cols)]), act, accumulate, &mut out[done..done + cols]);
+            done += cols;
+            g += 1;
+        }
+    });
 }
 
 impl Ops for CpuOps {
     fn name(&self) -> String {
-        format!("cpu ({} threads)", self.threads)
+        format!("cpu ({}, {} threads)", self.ks.name, self.par.threads())
     }
 
-    fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Weight {
-        let mut v: Vec<f32> = Vec::with_capacity(rows * cols);
-        for part in parts {
-            let n = part.len() / 2;
-            let mut i = 0;
-            while i < n {
-                v.push(f16_to_f32((part[2 * i] as u16) | ((part[2 * i + 1] as u16) << 8)));
-                i += 1;
-            }
-        }
-        assert!(v.len() == rows * cols, "weight_f16: size mismatch");
-        self.store_weight(v, rows, cols)
+    fn arena_create(&mut self) -> ArenaId {
+        self.arenas.push(Vec::new());
+        (self.arenas.len() - 1) as ArenaId
     }
 
-    fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Weight {
-        assert!(data.len() == rows * cols, "weight_f32: size mismatch");
-        let mut v: Vec<f32> = Vec::with_capacity(data.len());
-        for &x in data {
-            v.push(x);
-        }
-        self.store_weight(v, rows, cols)
-    }
-
-    fn weights_done(&mut self) {}
-
-    fn buffer(&mut self, len: usize) -> Buf {
+    fn buffer(&mut self, arena: ArenaId, len: usize) -> Result<Buf, EngineError> {
         let id = self.bufs.len() as u32;
         self.bufs.push(vec![0.0f32; len]);
-        Buf { id, len, off: 0 }
+        match self.arenas.get_mut(arena as usize) {
+            Some(a) => a.push(id),
+            None => return Err(EngineError::Failed(String::from("buffer: no such arena"))),
+        }
+        Ok(Buf { id, len, off: 0 })
     }
 
-    fn write(&mut self, b: Buf, data: &[f32]) {
+    fn arena_free(&mut self, arena: ArenaId) {
+        if let Some(a) = self.arenas.get_mut(arena as usize) {
+            for id in a.drain(..) {
+                self.bufs[id as usize] = Vec::new();
+            }
+        }
+    }
+
+    fn write(&mut self, b: Buf, data: &[f32]) -> Result<(), EngineError> {
         let dst = &mut self.bufs[b.id as usize];
-        let mut i = 0;
-        while i < data.len() {
-            dst[i] = data[i];
-            i += 1;
+        if data.len() > dst.len().saturating_sub(b.off) {
+            return Err(EngineError::Failed(String::from("write: too long")));
         }
+        dst[b.off..b.off + data.len()].copy_from_slice(data);
+        Ok(())
     }
 
-    fn read(&mut self, b: Buf, out: &mut [f32]) {
+    fn read(&mut self, b: Buf, out: &mut [f32]) -> Result<(), EngineError> {
         let src = &self.bufs[b.id as usize];
-        let mut i = 0;
-        while i < out.len() {
-            out[i] = src[i];
-            i += 1;
+        if out.len() > src.len().saturating_sub(b.off) {
+            return Err(EngineError::Failed(String::from("read: too long")));
         }
+        out.copy_from_slice(&src[b.off..b.off + out.len()]);
+        Ok(())
     }
 
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
-        let t0 = Instant::now();
-        assert!(x.id != out.id);
+        let t0 = self.clock();
+        assert!(x.id != out.id, "matmul: in place");
         let n = w.rows;
         let k = w.cols;
-        assert!(x.len >= m * k && out.len >= m * n, "matmul: buffer too small");
-        assert!(!self.packed[w.id as usize].is_empty(), "matmul: weight is not packed");
-        let panels = n / kernels::PANEL;
-        let mut nt = self.threads;
-        if nt > panels {
-            nt = panels;
+        assert!(crate::extents::gemm_fits(x.len, out.len, m, k, n), "matmul: buffer too small");
+        if m == 0 {
+            return;
         }
-        if nt < 1 {
-            nt = 1;
-        }
-        let per = (panels + nt - 1) / nt;
-        let nt = (panels + per - 1) / per;
-        while self.tiles.len() < nt {
-            self.tiles.push(RwLock::new(Vec::new()));
-        }
-        let mut ti = 0;
-        while ti < nt {
-            let need = m * per * kernels::PANEL;
-            let mut g = self.tiles[ti].write().unwrap();
-            if g.len() < need {
-                g.resize(need, 0.0);
-            }
-            ti += 1;
-        }
-        let mut o = self.take(out);
-        {
-            let xs = &self.bufs[x.id as usize][x.off..x.off + m * k];
-            let pk = &self.packed[w.id as usize];
-            let bs: Option<&[f32]> = match bias {
-                Some(b) => Some(&self.weights[b.id as usize]),
-                None => None,
-            };
-            let tiles = &self.tiles;
-            let barrier = Barrier::new(nt);
-            let rows_per = (m + nt - 1) / nt;
-            // Each worker computes its panels for all rows, then, after the
-            // barrier, writes its own rows of the output from every tile.
-            let work = |t: usize, chunk: &mut [f32]| {
-                let p0 = t * per;
-                let mut p1 = p0 + per;
-                if p1 > panels {
-                    p1 = panels;
-                }
+        match &self.weights.mats[w.id as usize] {
+            CpuMat::Rows(_) => {
+                // Small matrices: a dot product per output.
+                let weights = self.weights.clone();
+                let wr = weights.rows(w);
+                let bias: Option<&[f32]> = bias.map(|b| weights.rows(b));
+                let ks = self.ks;
+                let par = self.par.clone();
+                let mut o = self.take(out);
                 {
-                    let mut tile = tiles[t].write().unwrap();
-                    kernels::gemm_panels(xs, m, k, pk, p0, p1, &mut tile[..m * (p1 - p0) * kernels::PANEL]);
+                    let xs = &self.bufs[x.id as usize][x.off..x.off + m * k];
+                    let parts = self.parts(m, m * n * k / 64);
+                    rows_mut(par.as_ref(), &mut o[..m * n], n, m, parts, &|first, chunk| {
+                        let rows = chunk.len() / n;
+                        let mut tmp = vec![0.0f32; n];
+                        for r in 0..rows {
+                            let xr = &xs[(first + r) * k..(first + r + 1) * k];
+                            for j in 0..n {
+                                tmp[j] = (ks.dot)(xr, &wr[j * k..(j + 1) * k]);
+                            }
+                            epilogue(ks, &tmp, n, 1, 0, n, n, bias, act, accumulate, &mut chunk[r * n..(r + 1) * n]);
+                        }
+                    });
                 }
-                barrier.wait();
-                let r0 = t * rows_per;
-                let rows = chunk.len() / n;
-                let mut u = 0;
-                while u < nt {
-                    let q0 = u * per;
-                    let mut q1 = q0 + per;
-                    if q1 > panels {
-                        q1 = panels;
-                    }
-                    let tile = tiles[u].read().unwrap();
-                    let nc = (q1 - q0) * kernels::PANEL;
-                    kernels::scatter_tile(&tile, nc, q0 * kernels::PANEL, r0, rows, n, bs, act, accumulate, chunk);
-                    u += 1;
-                }
-            };
-            let workr = &work;
-            std::thread::scope(|s| {
-                let mut rest: &mut [f32] = &mut o[..m * n];
-                let mut t = 0;
-                while t < nt {
-                    let mut rows = rows_per;
-                    if t * rows_per >= m {
-                        rows = 0;
-                    } else if rows > m - t * rows_per {
-                        rows = m - t * rows_per;
-                    }
-                    let r = rest;
-                    let (head, tail) = r.split_at_mut(rows * n);
-                    rest = tail;
-                    let tt = t;
-                    if t + 1 == nt {
-                        workr(tt, head);
-                    } else {
-                        s.spawn(move || workr(tt, head));
-                    }
-                    t += 1;
-                }
-            });
+                self.give(out, o);
+            }
+            _ => self.product(x, w.id, bias, out, m, act, accumulate),
         }
-        self.give(out, o);
         self.note("matmul", t0);
     }
 
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32) {
-        let t0 = Instant::now();
+        let t0 = self.clock();
         assert!(x.id != out.id);
-        let nt = self.threads_for(rows * cols);
+        let weights = self.weights.clone();
+        let (g, b) = (weights.rows(gamma), weights.rows(beta));
+        let par = self.par.clone();
+        let parts = self.parts(rows, rows * cols);
         let mut o = self.take(out);
         {
-            let xs = &self.bufs[x.id as usize];
-            let g = &self.weights[gamma.id as usize];
-            let b = &self.weights[beta.id as usize];
-            let f = |first: usize, chunk: &mut [f32]| {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[..rows * cols], cols, rows, parts, &|first, chunk| {
                 let r = chunk.len() / cols;
-                kernels::layer_norm_rows(&xs[first * cols..(first + r) * cols], r, cols, g, b, eps, chunk);
-            };
-            kernels::par_chunks(&mut o[..rows * cols], cols, rows, nt, &f);
+                layer_norm_rows(&xs[first * cols..(first + r) * cols], r, cols, g, b, eps, chunk);
+            });
         }
         self.give(out, o);
         self.note("layer_norm", t0);
     }
 
     fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
-        let t0 = Instant::now();
+        let t0 = self.clock();
         assert!(x.id != out.id);
+        let par = self.par.clone();
+        let ks = self.ks;
+        let parts = self.parts(rows, rows * cols);
         let mut o = self.take(out);
         {
-            let xs = &self.bufs[x.id as usize];
-            let mut r = 0;
-            while r < rows {
-                let mut c = 0;
-                while c < cols {
-                    let a = xs[r * 2 * cols + c];
-                    let g = xs[r * 2 * cols + cols + c];
-                    o[r * cols + c] = a * kernels::sigmoid(g);
-                    c += 1;
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[..rows * cols], cols, rows, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(cols).enumerate() {
+                    let src = &xs[(first + r) * 2 * cols..(first + r + 1) * 2 * cols];
+                    (ks.glu)(&src[..cols], &src[cols..], row);
                 }
-                r += 1;
-            }
+            });
         }
         self.give(out, o);
         self.note("glu", t0);
     }
 
     fn dwconv1d_bn_silu(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, scale: &Weight, shift: &Weight) {
-        let t0 = Instant::now();
+        let t0 = self.clock();
         assert!(x.id != out.id);
         let kw = w.cols;
         let half = (kw - 1) / 2;
-        let nt = self.threads_for(t * c * kw);
+        let weights = self.weights.clone();
+        let (ws, sc, sh) = (weights.rows(w), weights.rows(scale), weights.rows(shift));
+        // Kernel transposed to [tap][channel] so the channel loop is contiguous.
+        let mut wt = vec![0.0f32; kw * c];
+        for ch in 0..c {
+            for q in 0..kw {
+                wt[q * c + ch] = ws[ch * kw + q];
+            }
+        }
+        let ks = self.ks;
+        let par = self.par.clone();
+        let parts = self.parts(t, t * c * kw);
         let mut o = self.take(out);
         {
-            let xs = &self.bufs[x.id as usize];
-            let ws = &self.weights[w.id as usize];
-            let sc = &self.weights[scale.id as usize];
-            let sh = &self.weights[shift.id as usize];
-            // Kernel transposed to [tap][channel] so the channel loop is contiguous.
-            let mut wt = vec![0.0f32; kw * c];
-            let mut ch = 0;
-            while ch < c {
-                let mut q = 0;
-                while q < kw {
-                    wt[q * c + ch] = ws[ch * kw + q];
-                    q += 1;
-                }
-                ch += 1;
-            }
+            let xs = &self.bufs[x.id as usize][x.off..];
             let wtr = &wt;
-            let f = |first: usize, chunk: &mut [f32]| {
-                let rows = chunk.len() / c;
-                let mut r = 0;
-                while r < rows {
+            rows_mut(par.as_ref(), &mut o[..t * c], c, t, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(c).enumerate() {
                     let ti = first + r;
-                    let mut ch = 0;
-                    while ch < c {
-                        chunk[r * c + ch] = 0.0;
-                        ch += 1;
-                    }
-                    let mut q = 0;
-                    while q < kw {
+                    row.fill(0.0);
+                    for q in 0..kw {
                         if ti + q >= half && ti + q - half < t {
                             let src = (ti + q - half) * c;
-                            let mut ch = 0;
-                            while ch < c {
-                                chunk[r * c + ch] += wtr[q * c + ch] * xs[src + ch];
-                                ch += 1;
-                            }
+                            // row += wt[q] * x[src] lane by lane.
+                            mul_acc(ks, &wtr[q * c..(q + 1) * c], &xs[src..src + c], row);
                         }
-                        q += 1;
                     }
-                    let mut ch = 0;
-                    while ch < c {
-                        chunk[r * c + ch] = kernels::silu(chunk[r * c + ch] * sc[ch] + sh[ch]);
-                        ch += 1;
-                    }
-                    r += 1;
+                    (ks.bn_silu)(row, sc, sh);
                 }
-            };
-            kernels::par_chunks(&mut o[..t * c], c, t, nt, &f);
+            });
         }
         self.give(out, o);
         self.note("dwconv1d_bn_silu", t0);
     }
 
     fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize) {
-        let t0 = Instant::now();
+        let t0 = self.clock();
         let d = heads * dk;
+        let weights = self.weights.clone();
+        let (uu, vv) = (weights.rows(u), weights.rows(v));
+        let ks = self.ks;
+        let par = self.par.clone();
+        let parts = self.parts(t, t * t * d);
         let mut o = self.take(out);
         {
-            let q = &self.bufs[qkv.id as usize];
-            let p = &self.bufs[pos.id as usize];
-            let uu = &self.weights[u.id as usize];
-            let vv = &self.weights[v.id as usize];
-            let f = |first: usize, chunk: &mut [f32]| {
+            let q = &self.bufs[qkv.id as usize][qkv.off..];
+            let p = &self.bufs[pos.id as usize][pos.off..];
+            rows_mut(par.as_ref(), &mut o[..t * d], d, t, parts, &|first, chunk| {
                 let rows = chunk.len() / d;
-                kernels::rel_attention_rows(q, p, uu, vv, t, heads, dk, first, rows, chunk);
-            };
-            kernels::par_chunks(&mut o[..t * d], d, t, self.threads, &f);
+                rel_attention_rows(ks, q, p, uu, vv, t, heads, dk, first, rows, chunk);
+            });
         }
         self.give(out, o);
         self.note("rel_attention", t0);
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
-        let t0 = Instant::now();
+        let t0 = self.clock();
         let c = w.rows;
         let t_out = s2_len(t_in);
         let f_out = s2_len(f_in);
+        let weights = self.weights.clone();
+        let (ws, bs) = (weights.rows(w), weights.rows(bias));
+        let mut wt = vec![0.0f32; 9 * c];
+        for ch in 0..c {
+            for q in 0..9 {
+                wt[q * c + ch] = ws[ch * 9 + q];
+            }
+        }
+        let par = self.par.clone();
+        let parts = self.parts(t_out, t_out * f_out * c * 9);
         let mut o = self.take(out);
         {
-            let xs = &self.bufs[x.id as usize];
-            let ws = &self.weights[w.id as usize];
-            let bs = &self.weights[bias.id as usize];
-            let mut wt = vec![0.0f32; 9 * c];
-            let mut ch = 0;
-            while ch < c {
-                let mut q = 0;
-                while q < 9 {
-                    wt[q * c + ch] = ws[ch * 9 + q];
-                    q += 1;
-                }
-                ch += 1;
-            }
+            let xs = &self.bufs[x.id as usize][x.off..];
             let wtr = &wt;
-            let f = |first: usize, chunk: &mut [f32]| {
+            rows_mut(par.as_ref(), &mut o[..t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
                 let rows = chunk.len() / (f_out * c);
-                let mut r = 0;
-                while r < rows {
+                for r in 0..rows {
                     let to = first + r;
-                    let mut fo = 0;
-                    while fo < f_out {
+                    for fo in 0..f_out {
                         let base = (r * f_out + fo) * c;
-                        let mut ch = 0;
-                        while ch < c {
-                            chunk[base + ch] = bs[ch];
-                            ch += 1;
-                        }
-                        let mut kh = 0;
-                        while kh < 3 {
+                        let dst = &mut chunk[base..base + c];
+                        dst.copy_from_slice(&bs[..c]);
+                        for kh in 0..3 {
                             let ti = 2 * to + kh;
-                            if ti >= 1 && ti - 1 < t_in {
-                                let mut kx = 0;
-                                while kx < 3 {
-                                    let fi = 2 * fo + kx;
-                                    if fi >= 1 && fi - 1 < f_in {
-                                        let xv = xs[(ti - 1) * f_in + fi - 1];
-                                        let wb = (kh * 3 + kx) * c;
-                                        let mut ch = 0;
-                                        while ch < c {
-                                            chunk[base + ch] += wtr[wb + ch] * xv;
-                                            ch += 1;
-                                        }
-                                    }
-                                    kx += 1;
+                            if ti < 1 || ti - 1 >= t_in {
+                                continue;
+                            }
+                            for kx in 0..3 {
+                                let fi = 2 * fo + kx;
+                                if fi < 1 || fi - 1 >= f_in {
+                                    continue;
+                                }
+                                let xv = xs[(ti - 1) * f_in + fi - 1];
+                                let wb = &wtr[(kh * 3 + kx) * c..(kh * 3 + kx + 1) * c];
+                                for ch in 0..c {
+                                    dst[ch] += wb[ch] * xv;
                                 }
                             }
-                            kh += 1;
                         }
-                        let mut ch = 0;
-                        while ch < c {
-                            if chunk[base + ch] < 0.0 {
-                                chunk[base + ch] = 0.0;
+                        for v in dst.iter_mut() {
+                            if *v < 0.0 {
+                                *v = 0.0;
                             }
-                            ch += 1;
                         }
-                        fo += 1;
                     }
-                    r += 1;
                 }
-            };
-            kernels::par_chunks(&mut o[..t_out * f_out * c], f_out * c, t_out, self.threads, &f);
+            });
         }
         self.give(out, o);
         self.note("conv2d_s2_relu", t0);
     }
 
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
-        let t0 = Instant::now();
+        let t0 = self.clock();
         let t_out = s2_len(t_in);
         let f_out = s2_len(f_in);
+        let weights = self.weights.clone();
+        let (ws, bs) = (weights.rows(w), weights.rows(bias));
+        let mut wt = vec![0.0f32; 9 * c];
+        for ch in 0..c {
+            for q in 0..9 {
+                wt[q * c + ch] = ws[ch * 9 + q];
+            }
+        }
+        let ks = self.ks;
+        let par = self.par.clone();
+        let parts = self.parts(t_out, t_out * f_out * c * 9);
         let mut o = self.take(out);
         {
-            let xs = &self.bufs[x.id as usize];
-            let ws = &self.weights[w.id as usize];
-            let bs = &self.weights[bias.id as usize];
-            let mut wt = vec![0.0f32; 9 * c];
-            let mut ch = 0;
-            while ch < c {
-                let mut q = 0;
-                while q < 9 {
-                    wt[q * c + ch] = ws[ch * 9 + q];
-                    q += 1;
-                }
-                ch += 1;
-            }
+            let xs = &self.bufs[x.id as usize][x.off..];
             let wtr = &wt;
-            let f = |first: usize, chunk: &mut [f32]| {
+            rows_mut(par.as_ref(), &mut o[..t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
                 let rows = chunk.len() / (f_out * c);
-                let mut r = 0;
-                while r < rows {
+                for r in 0..rows {
                     let to = first + r;
-                    let mut fo = 0;
-                    while fo < f_out {
+                    for fo in 0..f_out {
                         let base = (r * f_out + fo) * c;
-                        let mut ch = 0;
-                        while ch < c {
-                            chunk[base + ch] = bs[ch];
-                            ch += 1;
-                        }
-                        let mut kh = 0;
-                        while kh < 3 {
+                        let dst = &mut chunk[base..base + c];
+                        dst.copy_from_slice(&bs[..c]);
+                        for kh in 0..3 {
                             let ti = 2 * to + kh;
-                            if ti >= 1 && ti - 1 < t_in {
-                                let mut kx = 0;
-                                while kx < 3 {
-                                    let fi = 2 * fo + kx;
-                                    if fi >= 1 && fi - 1 < f_in {
-                                        let src = ((ti - 1) * f_in + fi - 1) * c;
-                                        let wb = (kh * 3 + kx) * c;
-                                        let mut ch = 0;
-                                        while ch < c {
-                                            chunk[base + ch] += wtr[wb + ch] * xs[src + ch];
-                                            ch += 1;
-                                        }
-                                    }
-                                    kx += 1;
-                                }
+                            if ti < 1 || ti - 1 >= t_in {
+                                continue;
                             }
-                            kh += 1;
+                            for kx in 0..3 {
+                                let fi = 2 * fo + kx;
+                                if fi < 1 || fi - 1 >= f_in {
+                                    continue;
+                                }
+                                let src = ((ti - 1) * f_in + fi - 1) * c;
+                                mul_acc(ks, &wtr[(kh * 3 + kx) * c..(kh * 3 + kx + 1) * c], &xs[src..src + c], dst);
+                            }
                         }
-                        fo += 1;
                     }
-                    r += 1;
                 }
-            };
-            kernels::par_chunks(&mut o[..t_out * f_out * c], f_out * c, t_out, self.threads, &f);
+            });
         }
         self.give(out, o);
         self.note("dwconv2d_s2", t0);
     }
 
-    fn flush(&mut self) {}
+    fn flush(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
 
     fn take_profile(&mut self) -> String {
         let mut out = String::new();
-        let mut i = 0;
-        while i < self.prof_names.len() {
+        for i in 0..self.prof_names.len() {
             out.push_str(&format!("  {:<18} {:>8.2} ms {:>6} calls\n", self.prof_names[i], self.prof_ms[i], self.prof_calls[i]));
-            i += 1;
         }
         self.prof_names.clear();
         self.prof_ms.clear();
         self.prof_calls.clear();
         out
+    }
+}
+
+/// `y[i] += a[i] * b[i]`.
+#[inline(always)]
+fn mul_acc(_ks: &KernelSet, a: &[f32], b: &[f32], y: &mut [f32]) {
+    let n = y.len().min(a.len()).min(b.len());
+    let (a, b, y) = (&a[..n], &b[..n], &mut y[..n]);
+    for i in 0..n {
+        y[i] = crate::v8::fmadd(a[i], b[i], y[i]);
+    }
+}
+
+pub fn layer_norm_rows(x: &[f32], rows: usize, cols: usize, gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {
+    for r in 0..rows {
+        let row = &x[r * cols..(r + 1) * cols];
+        let mut mean = 0.0f32;
+        for &v in row {
+            mean += v;
+        }
+        mean /= cols as f32;
+        let mut var = 0.0f32;
+        for &v in row {
+            let d = v - mean;
+            var += d * d;
+        }
+        var /= cols as f32;
+        let inv = 1.0 / (var + eps).sqrt();
+        let o = &mut out[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            o[c] = (row[c] - mean) * inv * gamma[c] + beta[c];
+        }
+    }
+}
+
+/// Relative-position attention for query rows `i0 .. i0 + rows` (see Ops::rel_attention).
+#[allow(clippy::too_many_arguments)]
+pub fn rel_attention_rows(ks: &KernelSet, qkv: &[f32], pos: &[f32], u: &[f32], vb: &[f32], t: usize, heads: usize, dk: usize, i0: usize, rows: usize, out: &mut [f32]) {
+    let d = heads * dk;
+    let stride = 3 * d;
+    let scale = 1.0 / (dk as f32).sqrt();
+    let mut qu = vec![0.0f32; dk];
+    let mut qv = vec![0.0f32; dk];
+    let mut sc = vec![0.0f32; t];
+    let mut acc = vec![0.0f32; dk];
+    for r in 0..rows {
+        let i = i0 + r;
+        for h in 0..heads {
+            let q = &qkv[i * stride + h * dk..i * stride + (h + 1) * dk];
+            for e in 0..dk {
+                qu[e] = q[e] + u[h * dk + e];
+                qv[e] = q[e] + vb[h * dk + e];
+            }
+            let mut mx = f32::NEG_INFINITY;
+            for j in 0..t {
+                let kb = j * stride + d + h * dk;
+                let pb = (t - 1 - i + j) * d + h * dk;
+                let s = ((ks.dot)(&qu, &qkv[kb..kb + dk]) + (ks.dot)(&qv, &pos[pb..pb + dk])) * scale;
+                sc[j] = s;
+                if s > mx {
+                    mx = s;
+                }
+            }
+            let total = (ks.exp_sum)(&mut sc, mx);
+            acc.fill(0.0);
+            for j in 0..t {
+                let vbase = j * stride + 2 * d + h * dk;
+                (ks.axpy)(sc[j], &qkv[vbase..vbase + dk], &mut acc);
+            }
+            let inv = 1.0 / total;
+            for e in 0..dk {
+                out[r * d + h * dk + e] = acc[e] * inv;
+            }
+        }
     }
 }

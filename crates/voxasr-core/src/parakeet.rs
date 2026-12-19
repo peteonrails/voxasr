@@ -4,10 +4,10 @@
 //! the GGUF file's own; the math is NeMo's (see conformer.rs, tdt.rs).
 
 use crate::conformer::{ConformerLayer, Encoder, Norm, Subsampler};
-use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32};
+use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q8_0};
 use crate::mel::MelConfig;
-use crate::ops::{Ops, Weight};
-use crate::tdt::{Lstm, TdtHead};
+use crate::ops::{DType, Weight, WeightSink};
+use crate::tdt::{Lstm, PackedF32, TdtHead};
 
 pub struct Parakeet {
     pub encoder: Encoder,
@@ -18,28 +18,70 @@ pub struct Parakeet {
     pub vocab: Vec<String>,
 }
 
-fn mat(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn Ops, name: &str, dims: &[u64], rows: usize, cols: usize) -> Result<Weight, String> {
-    let i = g.expect(name, dims)?;
-    let t = &g.tensors[i];
-    if t.dtype == TYPE_F16 {
-        if let Some(w) = ops.weight_in_file(t.start, rows, cols) {
-            return Ok(w);
-        }
-        let bytes = g.tensor_vec(src, i)?;
-        let parts: [&[u8]; 1] = [&bytes];
-        Ok(ops.weight_f16(&parts, rows, cols))
-    } else if t.dtype == TYPE_F32 {
-        let v = gguf::to_f32(g, src, i)?;
-        Ok(ops.weight_f32(&v, rows, cols))
-    } else {
-        Err(format!("{}: unsupported type {}", name, t.dtype))
+fn dtype_of(t: u32) -> Option<DType> {
+    match t {
+        TYPE_F16 => Some(DType::F16),
+        TYPE_F32 => Some(DType::F32),
+        TYPE_Q8_0 => Some(DType::Q8_0),
+        _ => None,
     }
 }
 
-fn vecw(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn Ops, name: &str, n: usize) -> Result<Weight, String> {
+/// A matrix weight from tensors `idx` stacked by rows (all the same type):
+/// a view of the bulk-loaded file when the backend has one and the tensors
+/// are adjacent, else uploaded from the source (borrowed when it is mapped).
+fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, idx: &[usize], rows: usize, cols: usize) -> Result<Weight, String> {
+    let ty = g.tensors[idx[0]].dtype;
+    let same = idx.iter().all(|&i| g.tensors[i].dtype == ty);
+    let adjacent = idx.windows(2).all(|p| g.tensors[p[0]].start + g.tensors[p[0]].nbytes == g.tensors[p[1]].start);
+    let dtype = dtype_of(ty);
+    if same && adjacent && ty != TYPE_F32 {
+        if let Some(dt) = dtype {
+            if let Some(w) = ops.weight_in_file(g.tensors[idx[0]].start, rows, cols, dt) {
+                return Ok(w);
+            }
+        }
+    }
+    if same && (ty == TYPE_F16 || ty == TYPE_Q8_0) {
+        let mut owned: Vec<Vec<u8>> = Vec::new();
+        let mut borrowed: Vec<&[u8]> = Vec::new();
+        let all_borrowed = idx.iter().all(|&i| src.bytes(g.tensors[i].start as u64, g.tensors[i].nbytes).is_some());
+        if all_borrowed {
+            for &i in idx {
+                if let Some(b) = src.bytes(g.tensors[i].start as u64, g.tensors[i].nbytes) {
+                    borrowed.push(b);
+                }
+            }
+        } else {
+            for &i in idx {
+                owned.push(g.tensor_vec(src, i)?);
+            }
+            for o in &owned {
+                borrowed.push(o);
+            }
+        }
+        let r = if ty == TYPE_F16 { ops.weight_f16(&borrowed, rows, cols) } else { ops.weight_q8_0(&borrowed, rows, cols) };
+        return r.map_err(|e| format!("{}: {}", name, e));
+    }
+    if dtype.is_none() {
+        return Err(format!("{}: unsupported type {}", name, ty));
+    }
+    let mut all: Vec<f32> = Vec::with_capacity(rows * cols);
+    for &i in idx {
+        all.extend_from_slice(&gguf::to_f32(g, src, i)?);
+    }
+    ops.weight_f32(&all, rows, cols).map_err(|e| format!("{}: {}", name, e))
+}
+
+fn mat(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, dims: &[u64], rows: usize, cols: usize) -> Result<Weight, String> {
+    let i = g.expect(name, dims)?;
+    mat_from(g, src, ops, name, &[i], rows, cols)
+}
+
+fn vecw(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, n: usize) -> Result<Weight, String> {
     let i = g.expect(name, &[n as u64])?;
     let v = gguf::to_f32(g, src, i)?;
-    Ok(ops.weight_f32(&v, 1, n))
+    ops.weight_f32(&v, 1, n).map_err(|e| format!("{}: {}", name, e))
 }
 
 fn host(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Vec<f32>, String> {
@@ -47,7 +89,7 @@ fn host(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Ve
     gguf::to_f32(g, src, i)
 }
 
-fn norm(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn Ops, prefix: &str, d: usize) -> Result<Norm, String> {
+fn norm(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, prefix: &str, d: usize) -> Result<Norm, String> {
     Ok(Norm {
         gamma: vecw(g, src, ops, &format!("{}.weight", prefix), d)?,
         beta: vecw(g, src, ops, &format!("{}.bias", prefix), d)?,
@@ -58,9 +100,9 @@ fn key_usize(g: &Gguf, k: &str) -> Result<usize, String> {
     Ok(g.get_u64(k)? as usize)
 }
 
-/// Load the model. `host_head` also loads the TDT head's weights as F32 on
-/// the host, for decoding on the CPU.
-pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn Ops, host_head: bool) -> Result<Parakeet, String> {
+/// Load the model's weights into `ops`. `host_head` also loads the TDT
+/// head's weights as F32 on the host, for decoding on the CPU.
+pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_head: bool) -> Result<Parakeet, String> {
     if g.get_str("general.architecture")? != "parakeet" {
         return Err(String::from("not a parakeet model"));
     }
@@ -126,7 +168,7 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn Ops, host_head: bool
             }
             o += 1;
         }
-        ops.weight_f32(&dst, d, out_in)
+        ops.weight_f32(&dst, d, out_in).map_err(|e| format!("enc.pre_encode.out.weight: {}", e))?
     };
     let sub = Subsampler {
         channels: c,
@@ -152,26 +194,7 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn Ops, host_head: bool
         let qi = g.expect(&format!("{}.attn.linear_q.weight", p), &[d64, d64])?;
         let ki = g.expect(&format!("{}.attn.linear_k.weight", p), &[d64, d64])?;
         let vi = g.expect(&format!("{}.attn.linear_v.weight", p), &[d64, d64])?;
-        let all_f16 = g.tensors[qi].dtype == TYPE_F16 && g.tensors[ki].dtype == TYPE_F16 && g.tensors[vi].dtype == TYPE_F16;
-        let adjacent = g.tensors[qi].start + g.tensors[qi].nbytes == g.tensors[ki].start
-            && g.tensors[ki].start + g.tensors[ki].nbytes == g.tensors[vi].start;
-        let resident = if all_f16 && adjacent { ops.weight_in_file(g.tensors[qi].start, 3 * d, d) } else { None };
-        let qkv = if let Some(w) = resident {
-            w
-        } else if all_f16 {
-            let (qb, kb, vb) = (g.tensor_vec(src, qi)?, g.tensor_vec(src, ki)?, g.tensor_vec(src, vi)?);
-            let parts: [&[u8]; 3] = [&qb, &kb, &vb];
-            ops.weight_f16(&parts, 3 * d, d)
-        } else {
-            let mut all = gguf::to_f32(g, src, qi)?;
-            for &x in &gguf::to_f32(g, src, ki)? {
-                all.push(x);
-            }
-            for &x in &gguf::to_f32(g, src, vi)? {
-                all.push(x);
-            }
-            ops.weight_f32(&all, 3 * d, d)
-        };
+        let qkv = mat_from(g, src, ops, &format!("{}.attn.qkv", p), &[qi, ki, vi], 3 * d, d)?;
         // Fold BatchNorm (eval mode) into a per-channel scale and shift.
         let bw = host(g, src, &format!("{}.conv.bn.weight", p), &[d64])?;
         let bb = host(g, src, &format!("{}.conv.bn.bias", p), &[d64])?;
@@ -199,8 +222,8 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn Ops, host_head: bool
             norm_conv: norm(g, src, ops, &format!("{}.norm_conv", p), d)?,
             pw1: mat(g, src, ops, &format!("{}.conv.pointwise1.weight", p), &[1, d64, 2 * d64], 2 * d, d)?,
             dw: mat(g, src, ops, &format!("{}.conv.depthwise.weight", p), &[kconv as u64, 1, d64], d, kconv)?,
-            bn_scale: ops.weight_f32(&scale, 1, d),
-            bn_shift: ops.weight_f32(&shift, 1, d),
+            bn_scale: ops.weight_f32(&scale, 1, d)?,
+            bn_shift: ops.weight_f32(&shift, 1, d)?,
             pw2: mat(g, src, ops, &format!("{}.conv.pointwise2.weight", p), &[1, d64, d64], d, d)?,
             norm_ff2: norm(g, src, ops, &format!("{}.norm_ff2", p), d)?,
             ff2_up: mat(g, src, ops, &format!("{}.ff2.linear1.weight", p), &[d64, d_ff as u64], d_ff, d)?,
@@ -253,14 +276,13 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn Ops, host_head: bool
         max_symbols,
         embed: if host_head { host(g, src, "pred.embed.weight", &[h64, vocab_n as u64])? } else { Vec::new() },
         lstm,
-        pred_w: if host_head { host(g, src, "joint.pred.weight", &[h64, jh as u64])? } else { Vec::new() },
+        pred_w: if host_head { PackedF32::new(&host(g, src, "joint.pred.weight", &[h64, jh as u64])?, jh, hidden) } else { PackedF32::empty() },
         pred_b: if host_head { host(g, src, "joint.pred.bias", &[jh as u64])? } else { Vec::new() },
-        out_w: if host_head { host(g, src, "joint.out.weight", &[jh as u64, n_out])? } else { Vec::new() },
+        out_w: if host_head { PackedF32::new(&host(g, src, "joint.out.weight", &[jh as u64, n_out])?, n_out as usize, jh) } else { PackedF32::empty() },
         out_b: host(g, src, "joint.out.bias", &[n_out])?,
     };
     let joint_enc_w = mat(g, src, ops, "joint.enc.weight", &[d64, jh as u64], jh, d)?;
     let joint_enc_b = vecw(g, src, ops, "joint.enc.bias", jh)?;
-    ops.weights_done();
     let vocab = g.get_strings("tokenizer.ggml.tokens")?;
     if vocab.len() != vocab_n {
         return Err(String::from("vocabulary size does not match the predictor"));

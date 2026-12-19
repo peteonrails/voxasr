@@ -1,22 +1,51 @@
-//! The Vulkan layer under VkOps: contexts, buffers, dispatch and transfers
-//! over ash. It was voxvk, a C ABI for the Rattle build; it is now a plain
-//! Rust module and callers pass slices. It still deals in integers and
-//! opaque handles:
+//! The Vulkan layer under VkOps, on ash with libvulkan loaded at run time.
 //!
-//! - device enumeration: `vx_device_count`, `vx_device_info`
-//! - a context per device: `vx_open`, `vx_close`, `vx_error`
-//! - buffers: `vx_alloc`, `vx_address` (buffer device address), and
-//!   synchronous transfers `vx_write`, `vx_write_f32`, `vx_read_f32`
-//! - compute: `vx_begin`, `vx_dispatch(kernel id, push constants, grid)`,
-//!   `vx_submit` (waits, returns GPU time in ns)
+//! - [`Instance`]: one `VkInstance` (`Arc`); destroyed when the last device
+//!   context and listing that use it are gone.
+//! - [`DeviceCtx`]: one logical device (`Arc`): queue, pipelines, a lost
+//!   flag. The last drop waits for the device and destroys it.
+//! - [`Buffer`]: a buffer and its memory, freed on drop. Shaders reach it by
+//!   its device address, passed in push constants, so there are no
+//!   descriptor sets.
+//! - [`Stream`]: what one session records into: a command buffer, a fence
+//!   and a host-visible staging buffer. `submit` waits on the fence with a
+//!   finite timeout and maps Vulkan errors to [`EngineError`].
 //!
-//! Shaders reach buffers through device addresses passed in push constants,
-//! so there are no descriptor sets. Every dispatch is followed by a full
-//! compute-to-compute memory barrier.
+//! Every dispatch is followed by a full compute-to-compute memory barrier.
+//!
+//! Fault injection: `VOXASR_FAULT=device_lost@N` or `fence_timeout@N`
+//! (comma-separated for several) makes the Nth compute submission on a
+//! device fail as if the device were lost, or as if its fence never
+//! signalled. Transfers (weight loads, synchronous reads and writes) are not
+//! counted.
 
 use ash::vk;
 use std::ffi::CStr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use voxasr_core::ops::EngineError;
+
+pub const KERNEL_NAMES: [&str; 19] = [
+    "gemm_f16",
+    "gemm_f32",
+    "layernorm",
+    "glu",
+    "dwconv1d",
+    "attention",
+    "conv2d_s2",
+    "dwconv2d_s2",
+    "gemm_reduce",
+    "attention_long",
+    "gemv_f16",
+    "dec_step",
+    "argmax",
+    "gemm_small16",
+    "gemm_small32",
+    "gemm_small64",
+    "attention_flash",
+    "gemm_big4",
+    "gemm_big8",
+];
 
 const SPIRV: [&[u8]; 19] = [
     include_bytes!("../spv/gemm_f16.spv"),
@@ -41,94 +70,52 @@ const SPIRV: [&[u8]; 19] = [
 ];
 
 const PUSH_BYTES: u32 = 128;
-const STAGING_BYTES: u64 = 64 << 20;
 const PROF_SLOTS: u32 = 8192;
+/// The shortest fence wait before a submission counts as hung.
+const MIN_TIMEOUT_NS: u64 = 2_000_000_000;
+/// How long a drop waits for work a timed-out submission may still be running.
+const DROP_WAIT_NS: u64 = 2_000_000_000;
 
-struct DeviceDesc {
-    name: String,
-    kind: u64,
-    vendor: u64,
-    device: u64,
-    local_bytes: u64,
-    api: u64,
-}
-
-struct Buffer {
-    buf: vk::Buffer,
-    mem: vk::DeviceMemory,
-    size: u64,
-    addr: u64,
-}
-
-struct Ctx {
-    _entry: ash::Entry,
-    _instance: ash::Instance,
-    device: ash::Device,
-    queue: vk::Queue,
-    pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    xfer: vk::CommandBuffer,
-    fence: vk::Fence,
-    layout: vk::PipelineLayout,
-    pipelines: Vec<vk::Pipeline>,
-    mem_props: vk::PhysicalDeviceMemoryProperties,
-    buffers: Vec<Option<Buffer>>,
-    staging: Buffer,
-    staging_ptr: *mut u8,
-    queries: vk::QueryPool,
-    ts_period: f64,
-    ts_valid: bool,
-    recording: bool,
-    error: String,
-    /// Per-dispatch timestamps (VOXVK_PROFILE=1): kernel of each slot, and totals.
-    prof: bool,
-    prof_pool: vk::QueryPool,
-    prof_kernels: Vec<u32>,
-    prof_ns: [u64; 32],
-    prof_calls: [u64; 32],
-}
-
-// A context is only used under the CTXS lock.
-unsafe impl Send for Ctx {}
-
-static CTXS: Mutex<Vec<Option<Box<Ctx>>>> = Mutex::new(Vec::new());
-static DEVICES: Mutex<Option<Vec<DeviceDesc>>> = Mutex::new(None);
-
-fn new_instance(entry: &ash::Entry) -> Result<ash::Instance, String> {
-    let name = c"voxasr";
-    let app = vk::ApplicationInfo::default()
-        .application_name(name)
-        .engine_name(name)
-        .api_version(vk::API_VERSION_1_2);
-    let info = vk::InstanceCreateInfo::default().application_info(&app);
-    unsafe { entry.create_instance(&info, None) }.map_err(|e| format!("vkCreateInstance: {:?}", e))
-}
-
-/// One Vulkan instance per process, shared by enumeration and every
-/// context (creating one costs tens of milliseconds).
-static INSTANCE: Mutex<Option<(ash::Entry, ash::Instance)>> = Mutex::new(None);
-
-fn shared_instance() -> Result<(ash::Entry, ash::Instance), String> {
-    let mut g = INSTANCE.lock().unwrap();
-    if g.is_none() {
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("cannot load libvulkan: {:?}", e))?;
-        let instance = new_instance(&entry)?;
-        *g = Some((entry, instance));
+/// Map a Vulkan error to the engine's error, marking the device lost when it is.
+fn engine_err(ctx: &DeviceCtx, what: &str, e: vk::Result) -> EngineError {
+    match e {
+        vk::Result::ERROR_DEVICE_LOST => {
+            ctx.mark_lost();
+            EngineError::DeviceLost
+        }
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY => EngineError::OutOfDeviceMemory,
+        vk::Result::TIMEOUT => EngineError::Timeout,
+        _ => EngineError::Failed(format!("{}: {:?}", what, e)),
     }
-    let (e, i) = g.as_ref().unwrap();
-    Ok((e.clone(), i.clone()))
 }
 
-fn enumerate() -> Vec<DeviceDesc> {
-    let mut out = Vec::new();
-    let instance = match shared_instance() {
-        Ok((_, i)) => i,
-        Err(_) => return out,
-    };
-    if let Ok(pdevs) = unsafe { instance.enumerate_physical_devices() } {
-        for pd in pdevs {
-            let props = unsafe { instance.get_physical_device_properties(pd) };
-            let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
+// ---------------------------------------------------------------- instance
+
+pub struct Instance {
+    _entry: ash::Entry,
+    raw: ash::Instance,
+}
+
+impl Instance {
+    pub fn new() -> Result<Arc<Instance>, String> {
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("cannot load libvulkan: {:?}", e))?;
+        let name = c"voxasr";
+        let app = vk::ApplicationInfo::default().application_name(name).engine_name(name).api_version(vk::API_VERSION_1_2);
+        let info = vk::InstanceCreateInfo::default().application_info(&app);
+        let raw = unsafe { entry.create_instance(&info, None) }.map_err(|e| format!("vkCreateInstance: {:?}", e))?;
+        Ok(Arc::new(Instance { _entry: entry, raw }))
+    }
+
+    /// Every physical device, in the loader's order (that order is the index).
+    pub fn devices(&self) -> Vec<DeviceDesc> {
+        let mut out = Vec::new();
+        let Ok(pdevs) = (unsafe { self.raw.enumerate_physical_devices() }) else { return out };
+        for (index, pd) in pdevs.into_iter().enumerate() {
+            let mut idp = vk::PhysicalDeviceIDProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut idp);
+            unsafe { self.raw.get_physical_device_properties2(pd, &mut p2) };
+            let props = p2.properties;
+            let mem = unsafe { self.raw.get_physical_device_memory_properties(pd) };
             let mut local: u64 = 0;
             for h in 0..mem.memory_heap_count as usize {
                 if mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
@@ -144,53 +131,292 @@ fn enumerate() -> Vec<DeviceDesc> {
                 _ => 0,
             };
             out.push(DeviceDesc {
+                index: index as u32,
                 name,
                 kind,
-                vendor: props.vendor_id as u64,
-                device: props.device_id as u64,
+                vendor: props.vendor_id,
+                device_id: props.device_id,
                 local_bytes: local,
-                api: props.api_version as u64,
+                api: props.api_version,
+                driver_version: props.driver_version,
+                uuid: idp.device_uuid,
             });
         }
+        out
     }
-    out
 }
 
-fn with_devices<R>(f: impl FnOnce(&Vec<DeviceDesc>) -> R) -> R {
-    let mut g = DEVICES.lock().unwrap();
-    if g.is_none() {
-        *g = Some(enumerate());
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe { self.raw.destroy_instance(None) };
     }
-    f(g.as_ref().unwrap())
 }
 
-pub fn vx_device_count() -> u32 {
-    with_devices(|d| d.len() as u32)
+#[derive(Clone, Debug)]
+pub struct DeviceDesc {
+    pub index: u32,
+    pub name: String,
+    /// 0 other, 1 integrated, 2 discrete, 3 virtual, 4 CPU (software).
+    pub kind: u32,
+    pub vendor: u32,
+    pub device_id: u32,
+    pub local_bytes: u64,
+    pub api: u32,
+    pub driver_version: u32,
+    pub uuid: [u8; 16],
 }
 
-/// Fills `name` (NUL-terminated, truncated) and `props`:
-/// [kind (0 other, 1 integrated, 2 discrete, 3 virtual, 4 cpu), vendor id,
-/// device id, device-local bytes, api version]. Returns 0, or -1 if `index`
-/// is out of range.
-pub fn vx_device_info(index: u32, name: &mut [u8], props: &mut [u64]) -> i32 {
-    with_devices(|d| {
-        let Some(dev) = d.get(index as usize) else { return -1 };
-        if !name.is_empty() {
-            let bytes = dev.name.as_bytes();
-            let n = bytes.len().min(name.len() - 1);
-            name[..n].copy_from_slice(&bytes[..n]);
-            name[n] = 0;
+// ---------------------------------------------------------------- faults
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FaultKind {
+    DeviceLost,
+    FenceTimeout,
+}
+
+/// Parse `VOXASR_FAULT`: `kind@N[,kind@N...]`.
+pub fn parse_faults(s: &str) -> Result<Vec<(FaultKind, u64)>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',').map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        let Some((kind, n)) = part.split_once('@') else { return Err(format!("VOXASR_FAULT: '{}' is not kind@N", part)) };
+        let kind = match kind {
+            "device_lost" => FaultKind::DeviceLost,
+            "fence_timeout" => FaultKind::FenceTimeout,
+            _ => return Err(format!("VOXASR_FAULT: unknown fault '{}' (device_lost, fence_timeout)", kind)),
+        };
+        let n: u64 = n.parse().map_err(|_| format!("VOXASR_FAULT: bad count in '{}'", part))?;
+        if n == 0 {
+            return Err(String::from("VOXASR_FAULT: counts start at 1"));
         }
-        {
-            let vals = [dev.kind, dev.vendor, dev.device, dev.local_bytes, dev.api];
-            for (i, v) in vals.iter().enumerate() {
-                if i < props.len() {
-                    props[i] = *v;
+        out.push((kind, n));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- device
+
+pub struct DeviceCtx {
+    pub desc: DeviceDesc,
+    device: ash::Device,
+    queue: Mutex<vk::Queue>,
+    family: u32,
+    layout: vk::PipelineLayout,
+    pipelines: Vec<vk::Pipeline>,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    ts_period: f64,
+    ts_valid: bool,
+    lost: AtomicBool,
+    /// A fence wait timed out: work may still be running, so drops wait for
+    /// it (briefly) and leak what they can't safely free.
+    hung: AtomicBool,
+    /// Set when a hung stream could not be waited out: nothing more is freed.
+    leak: AtomicBool,
+    submits: AtomicU64,
+    faults: Vec<(FaultKind, u64)>,
+    prof: bool,
+    // Last, so it is dropped after the device.
+    _instance: Arc<Instance>,
+}
+
+impl DeviceCtx {
+    /// Open physical device `index` of `instance`.
+    pub fn open(instance: Arc<Instance>, index: u32) -> Result<Arc<DeviceCtx>, String> {
+        let faults = match std::env::var("VOXASR_FAULT") {
+            Ok(s) => parse_faults(&s)?,
+            Err(_) => Vec::new(),
+        };
+        let desc = match instance.devices().into_iter().find(|d| d.index == index) {
+            Some(d) => d,
+            None => return Err(format!("no Vulkan device {}", index)),
+        };
+        let raw = &instance.raw;
+        let pdevs = unsafe { raw.enumerate_physical_devices() }.map_err(|e| format!("{:?}", e))?;
+        let pd = pdevs[index as usize];
+        let props = unsafe { raw.get_physical_device_properties(pd) };
+        let qfs = unsafe { raw.get_physical_device_queue_family_properties(pd) };
+        // The first family with compute (on AMD the graphics queue, which gets
+        // the whole GPU); VOXVK_ASYNC_COMPUTE=1 picks a compute-only family.
+        let mut family = None;
+        let want_async = std::env::var("VOXVK_ASYNC_COMPUTE").map(|v| v == "1").unwrap_or(false);
+        for (i, q) in qfs.iter().enumerate() {
+            if want_async && q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+                family = Some(i as u32);
+                break;
+            }
+        }
+        if family.is_none() {
+            family = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).map(|i| i as u32);
+        }
+        let Some(family) = family else { return Err(String::from("no compute queue")) };
+        let ts_valid = qfs[family as usize].timestamp_valid_bits > 0 && props.limits.timestamp_compute_and_graphics == vk::TRUE;
+
+        let mut f12_query = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_query);
+        unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+        if f12_query.buffer_device_address != vk::TRUE {
+            return Err(String::from("device lacks bufferDeviceAddress"));
+        }
+        let prio = [1.0f32];
+        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        let dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut f12);
+        let device = unsafe { raw.create_device(pd, &dinfo, None) }.map_err(|e| format!("vkCreateDevice: {:?}", e))?;
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(PUSH_BYTES)];
+        let layout = match unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) } {
+            Ok(l) => l,
+            Err(e) => {
+                unsafe { device.destroy_device(None) };
+                return Err(format!("vkCreatePipelineLayout: {:?}", e));
+            }
+        };
+        let mut pipelines = Vec::new();
+        let mut failed = None;
+        for code in SPIRV.iter() {
+            match make_pipeline(&device, layout, code) {
+                Ok(p) => pipelines.push(p),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
                 }
             }
         }
-        0
-    })
+        if let Some(e) = failed {
+            unsafe {
+                for p in &pipelines {
+                    device.destroy_pipeline(*p, None);
+                }
+                device.destroy_pipeline_layout(layout, None);
+                device.destroy_device(None);
+            }
+            return Err(e);
+        }
+        let mem_props = unsafe { raw.get_physical_device_memory_properties(pd) };
+        Ok(Arc::new(DeviceCtx {
+            desc,
+            device,
+            queue: Mutex::new(queue),
+            family,
+            layout,
+            pipelines,
+            mem_props,
+            ts_period: props.limits.timestamp_period as f64,
+            ts_valid,
+            lost: AtomicBool::new(false),
+            hung: AtomicBool::new(false),
+            leak: AtomicBool::new(false),
+            submits: AtomicU64::new(0),
+            faults,
+            prof: std::env::var("VOXVK_PROFILE").map(|v| v == "1").unwrap_or(false),
+            _instance: instance,
+        }))
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    pub fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    fn check(&self) -> Result<(), EngineError> {
+        if self.is_lost() {
+            Err(EngineError::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A device-local buffer (`host` false) or a mapped host-visible one.
+    pub fn buffer(self: &Arc<Self>, size: u64, host: bool) -> Result<Buffer, EngineError> {
+        self.check()?;
+        let d = &self.device;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let info = vk::BufferCreateInfo::default().size(size.max(16)).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buf = unsafe { d.create_buffer(&info, None) }.map_err(|e| engine_err(self, "vkCreateBuffer", e))?;
+        let req = unsafe { d.get_buffer_memory_requirements(buf) };
+        let (want, prefer) = if host {
+            (vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT, vk::MemoryPropertyFlags::HOST_CACHED)
+        } else {
+            (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        };
+        let Some(ty) = find_memory(&self.mem_props, req.memory_type_bits, want, prefer) else {
+            unsafe { d.destroy_buffer(buf, None) };
+            return Err(EngineError::Unsupported(String::from("no suitable memory type")));
+        };
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut flags);
+        let mem = match unsafe { d.allocate_memory(&alloc, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { d.destroy_buffer(buf, None) };
+                return Err(engine_err(self, "vkAllocateMemory", e));
+            }
+        };
+        if let Err(e) = unsafe { d.bind_buffer_memory(buf, mem, 0) } {
+            unsafe {
+                d.destroy_buffer(buf, None);
+                d.free_memory(mem, None);
+            }
+            return Err(engine_err(self, "vkBindBufferMemory", e));
+        }
+        let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        let mut map = std::ptr::null_mut();
+        if host {
+            match unsafe { d.map_memory(mem, 0, size.max(16), vk::MemoryMapFlags::empty()) } {
+                Ok(p) => map = p as *mut u8,
+                Err(e) => {
+                    unsafe {
+                        d.destroy_buffer(buf, None);
+                        d.free_memory(mem, None);
+                    }
+                    return Err(engine_err(self, "vkMapMemory", e));
+                }
+            }
+        }
+        Ok(Buffer { ctx: self.clone(), buf, mem, size, addr, map })
+    }
+
+    /// Which fault, if any, the submission just counted should fake.
+    fn fault_for_next_submit(&self) -> Option<FaultKind> {
+        let n = self.submits.fetch_add(1, Ordering::AcqRel) + 1;
+        self.faults.iter().find(|f| f.1 == n).map(|f| f.0)
+    }
+}
+
+fn make_pipeline(device: &ash::Device, layout: vk::PipelineLayout, code: &[u8]) -> Result<vk::Pipeline, String> {
+    let words = ash::util::read_spv(&mut std::io::Cursor::new(code)).map_err(|e| format!("spirv: {:?}", e))?;
+    let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }.map_err(|e| format!("{:?}", e))?;
+    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+    let p = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) };
+    unsafe { device.destroy_shader_module(module, None) };
+    match p {
+        Ok(p) => Ok(p[0]),
+        Err((_, e)) => Err(format!("pipeline: {:?}", e)),
+    }
+}
+
+impl Drop for DeviceCtx {
+    fn drop(&mut self) {
+        if self.leak.load(Ordering::Acquire) {
+            // A submission never finished: destroying the device under it is
+            // not safe. Its memory goes back when the process exits.
+            return;
+        }
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for p in &self.pipelines {
+                self.device.destroy_pipeline(*p, None);
+            }
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_device(None);
+        }
+    }
 }
 
 fn find_memory(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags, prefer: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -209,90 +435,265 @@ fn find_memory(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::
     fallback
 }
 
-impl Ctx {
-    fn make_buffer(&self, size: u64, host: bool) -> Result<Buffer, String> {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST;
-        let info = vk::BufferCreateInfo::default().size(size.max(16)).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buf = unsafe { self.device.create_buffer(&info, None) }.map_err(|e| format!("vkCreateBuffer({}): {:?}", size, e))?;
-        let req = unsafe { self.device.get_buffer_memory_requirements(buf) };
-        let (want, prefer) = if host {
-            (vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT, vk::MemoryPropertyFlags::HOST_CACHED)
-        } else {
-            (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        };
-        let Some(ty) = find_memory(&self.mem_props, req.memory_type_bits, want, prefer) else {
-            unsafe { self.device.destroy_buffer(buf, None) };
-            return Err(String::from("no suitable memory type"));
-        };
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut flags);
-        let mem = match unsafe { self.device.allocate_memory(&alloc, None) } {
-            Ok(m) => m,
-            Err(e) => {
-                unsafe { self.device.destroy_buffer(buf, None) };
-                return Err(format!("vkAllocateMemory({} bytes): {:?}", req.size, e));
-            }
-        };
-        unsafe { self.device.bind_buffer_memory(buf, mem, 0) }.map_err(|e| format!("vkBindBufferMemory: {:?}", e))?;
-        let addr = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        Ok(Buffer { buf, mem, size, addr })
-    }
+// ---------------------------------------------------------------- buffer
 
-    fn run_xfer(&mut self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
-        let d = &self.device;
-        unsafe {
-            d.reset_command_buffer(self.xfer, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("{:?}", e))?;
-            d.begin_command_buffer(self.xfer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                .map_err(|e| format!("{:?}", e))?;
-            record(d, self.xfer);
-            d.end_command_buffer(self.xfer).map_err(|e| format!("{:?}", e))?;
-            let cmds = [self.xfer];
-            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-            d.queue_submit(self.queue, &[submit], self.fence).map_err(|e| format!("vkQueueSubmit: {:?}", e))?;
-            d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(|e| format!("vkWaitForFences: {:?}", e))?;
-            d.reset_fences(&[self.fence]).map_err(|e| format!("{:?}", e))?;
+pub struct Buffer {
+    ctx: Arc<DeviceCtx>,
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    pub size: u64,
+    pub addr: u64,
+    /// Host mapping, or null for device-local memory.
+    map: *mut u8,
+}
+
+// The mapping is only written through `&mut self`, and read through `&self`
+// only for bytes no submission is writing (the callers' protocol).
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
+
+impl Buffer {
+    /// Copy `data` into the mapped buffer at byte `offset`.
+    pub fn host_write(&mut self, offset: u64, data: &[u8]) -> Result<(), EngineError> {
+        if self.map.is_null() || !voxasr_core::extents::range_fits(self.size, offset, data.len() as u64) {
+            return Err(EngineError::Failed(String::from("host_write: not mapped or out of range")));
         }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.map.add(offset as usize), data.len()) };
         Ok(())
     }
 
-    fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String> {
-        let (dst, size) = match self.buffers.get(id as usize) {
-            Some(Some(b)) => (b.buf, b.size),
-            _ => return Err(format!("write: bad buffer {}", id)),
+    /// Copy bytes out of the mapped buffer at `offset`.
+    pub fn host_read(&self, offset: u64, out: &mut [u8]) -> Result<(), EngineError> {
+        if self.map.is_null() || !voxasr_core::extents::range_fits(self.size, offset, out.len() as u64) {
+            return Err(EngineError::Failed(String::from("host_read: not mapped or out of range")));
+        }
+        unsafe { std::ptr::copy_nonoverlapping(self.map.add(offset as usize), out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+
+    /// The mapped bytes `[offset, offset + len)`, for filling in place.
+    fn host_slice(&mut self, offset: usize, len: usize) -> Result<&mut [u8], String> {
+        if self.map.is_null() || !voxasr_core::extents::range_fits(self.size, offset as u64, len as u64) {
+            return Err(String::from("host_slice: not mapped or out of range"));
+        }
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.map.add(offset), len) })
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.ctx.leak.load(Ordering::Acquire) {
+            return;
+        }
+        unsafe {
+            if !self.map.is_null() {
+                self.ctx.device.unmap_memory(self.mem);
+            }
+            self.ctx.device.destroy_buffer(self.buf, None);
+            self.ctx.device.free_memory(self.mem, None);
+        }
+    }
+}
+
+pub fn f32_bytes(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+pub fn f32_bytes_mut(v: &mut [f32]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) }
+}
+
+// ---------------------------------------------------------------- stream
+
+/// Rates the timeout assumes before a device has been measured, in
+/// multiply-adds per nanosecond (so GMAC/s).
+fn prior_rate(kind: u32) -> f64 {
+    match kind {
+        2 => 1000.0,
+        1 => 150.0,
+        4 => 10.0,
+        _ => 50.0,
+    }
+}
+
+pub struct Stream {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    xfer: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// The fence has a submission that hasn't been waited out.
+    pending: bool,
+    pub staging: Buffer,
+    queries: vk::QueryPool,
+    prof_pool: vk::QueryPool,
+    prof_kernels: Vec<u32>,
+    prof_ns: [u64; 32],
+    prof_calls: [u64; 32],
+    recording: bool,
+    /// Work recorded in the open batch, for the fence timeout.
+    batch_macs: f64,
+    batch_dispatches: u64,
+    /// Measured device rate (MAC/ns), the slowest seen on a large batch.
+    rate: f64,
+    pub last_timeout_ns: u64,
+    // Last, so it is dropped after the handles above.
+    ctx: Arc<DeviceCtx>,
+}
+
+impl Stream {
+    pub fn new(ctx: &Arc<DeviceCtx>, staging_bytes: u64) -> Result<Stream, EngineError> {
+        ctx.check()?;
+        let d = &ctx.device;
+        let pool = unsafe {
+            d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(ctx.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+        }
+        .map_err(|e| engine_err(ctx, "vkCreateCommandPool", e))?;
+        let staging = match ctx.buffer(staging_bytes, true) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe { d.destroy_command_pool(pool, None) };
+                return Err(e);
+            }
         };
-        if offset > size || data.len() as u64 > size - offset {
-            return Err(String::from("write: out of range"));
+        // From here on, Stream's drop frees what was made.
+        let mut s = Stream {
+            pool,
+            cmd: vk::CommandBuffer::null(),
+            xfer: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            pending: false,
+            staging,
+            queries: vk::QueryPool::null(),
+            prof_pool: vk::QueryPool::null(),
+            prof_kernels: Vec::new(),
+            prof_ns: [0; 32],
+            prof_calls: [0; 32],
+            recording: false,
+            batch_macs: 0.0,
+            batch_dispatches: 0,
+            rate: prior_rate(ctx.desc.kind),
+            last_timeout_ns: 0,
+            ctx: ctx.clone(),
+        };
+        let cbs = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2)) }
+            .map_err(|e| engine_err(ctx, "vkAllocateCommandBuffers", e))?;
+        s.cmd = cbs[0];
+        s.xfer = cbs[1];
+        s.fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| engine_err(ctx, "vkCreateFence", e))?;
+        s.queries = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None) }
+            .map_err(|e| engine_err(ctx, "vkCreateQueryPool", e))?;
+        if ctx.prof && ctx.ts_valid {
+            s.prof_pool = unsafe { d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_SLOTS), None) }
+                .map_err(|e| engine_err(ctx, "vkCreateQueryPool", e))?;
+        }
+        Ok(s)
+    }
+
+    pub fn ctx(&self) -> &Arc<DeviceCtx> {
+        &self.ctx
+    }
+
+    pub fn recording(&self) -> bool {
+        self.recording
+    }
+
+    pub fn profiling(&self) -> bool {
+        self.prof_pool != vk::QueryPool::null()
+    }
+
+    /// Grow the staging buffer to at least `bytes` (not while recording).
+    pub fn ensure_staging(&mut self, bytes: u64) -> Result<(), EngineError> {
+        if self.staging.size >= bytes {
+            return Ok(());
+        }
+        if self.recording {
+            return Err(EngineError::Failed(String::from("staging grown while recording")));
+        }
+        let mut size = self.staging.size.max(1 << 20);
+        while size < bytes {
+            size *= 2;
+        }
+        self.staging = self.ctx.buffer(size, true)?;
+        Ok(())
+    }
+
+    /// Wait for the fence of the last submission and reset it.
+    fn wait(&mut self, timeout_ns: u64) -> Result<(), EngineError> {
+        let d = &self.ctx.device;
+        match unsafe { d.wait_for_fences(&[self.fence], true, timeout_ns) } {
+            Ok(()) => {}
+            Err(vk::Result::TIMEOUT) => {
+                // The queue may still be running it: the device is no longer
+                // trusted, and drops will wait for it before freeing.
+                self.ctx.hung.store(true, Ordering::Release);
+                self.ctx.mark_lost();
+                return Err(EngineError::Timeout);
+            }
+            Err(e) => return Err(engine_err(&self.ctx, "vkWaitForFences", e)),
+        }
+        self.pending = false;
+        unsafe { d.reset_fences(&[self.fence]) }.map_err(|e| engine_err(&self.ctx, "vkResetFences", e))
+    }
+
+    fn submit_raw(&mut self, cb: vk::CommandBuffer) -> Result<(), EngineError> {
+        let cmds = [cb];
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        let q = match self.ctx.queue.lock() {
+            Ok(q) => q,
+            Err(p) => p.into_inner(),
+        };
+        unsafe { self.ctx.device.queue_submit(*q, &[submit], self.fence) }.map_err(|e| engine_err(&self.ctx, "vkQueueSubmit", e))?;
+        self.pending = true;
+        Ok(())
+    }
+
+    /// Record `f` into the transfer command buffer, submit it and wait.
+    fn run_xfer(&mut self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), EngineError> {
+        self.ctx.check()?;
+        let d = self.ctx.device.clone();
+        unsafe {
+            d.reset_command_buffer(self.xfer, vk::CommandBufferResetFlags::empty()).map_err(|e| engine_err(&self.ctx, "reset", e))?;
+            d.begin_command_buffer(self.xfer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(|e| engine_err(&self.ctx, "begin", e))?;
+            f(&d, self.xfer);
+            d.end_command_buffer(self.xfer).map_err(|e| engine_err(&self.ctx, "end", e))?;
+        }
+        self.submit_raw(self.xfer)?;
+        // A transfer of at most the staging buffer: seconds mean a hang.
+        self.wait(MIN_TIMEOUT_NS * 5)
+    }
+
+    /// Copy `data` into `dst` at byte `offset`, through staging (synchronous).
+    pub fn write(&mut self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<(), EngineError> {
+        if !voxasr_core::extents::range_fits(dst.size, offset, data.len() as u64) {
+            return Err(EngineError::Failed(String::from("write: out of range")));
         }
         let mut done: usize = 0;
+        let chunk = self.staging.size as usize;
         while done < data.len() {
-            let n = (data.len() - done).min(STAGING_BYTES as usize);
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().add(done), self.staging_ptr, n) };
-            let src = self.staging.buf;
+            let n = (data.len() - done).min(chunk);
+            self.staging.host_write(0, &data[done..done + n])?;
+            let (src, dstb) = (self.staging.buf, dst.buf);
             let at = offset + done as u64;
             self.run_xfer(|d, cb| unsafe {
                 let region = vk::BufferCopy { src_offset: 0, dst_offset: at, size: n as u64 };
-                d.cmd_copy_buffer(cb, src, dst, &[region]);
+                d.cmd_copy_buffer(cb, src, dstb, &[region]);
             })?;
             done += n;
         }
         Ok(())
     }
 
-    fn read(&mut self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
-        let (src, size) = match self.buffers.get(id as usize) {
-            Some(Some(b)) => (b.buf, b.size),
-            _ => return Err(format!("read: bad buffer {}", id)),
-        };
-        if offset > size || out.len() as u64 > size - offset {
-            return Err(String::from("read: out of range"));
+    /// Copy bytes of `src` at `offset` into `out`, through staging (synchronous).
+    pub fn read(&mut self, src: &Buffer, offset: u64, out: &mut [u8]) -> Result<(), EngineError> {
+        if !voxasr_core::extents::range_fits(src.size, offset, out.len() as u64) {
+            return Err(EngineError::Failed(String::from("read: out of range")));
         }
         let mut done: usize = 0;
+        let chunk = self.staging.size as usize;
         while done < out.len() {
-            let n = (out.len() - done).min(STAGING_BYTES as usize);
-            let dst = self.staging.buf;
+            let n = (out.len() - done).min(chunk);
+            let (srcb, dst) = (src.buf, self.staging.buf);
             let at = offset + done as u64;
             self.run_xfer(|d, cb| unsafe {
                 let before = vk::MemoryBarrier::default()
@@ -300,502 +701,274 @@ impl Ctx {
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
                 d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[before], &[], &[]);
                 let region = vk::BufferCopy { src_offset: at, dst_offset: 0, size: n as u64 };
-                d.cmd_copy_buffer(cb, src, dst, &[region]);
+                d.cmd_copy_buffer(cb, srcb, dst, &[region]);
                 let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
                 d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
             })?;
-            unsafe { std::ptr::copy_nonoverlapping(self.staging_ptr, out.as_mut_ptr().add(done), n) };
+            self.staging.host_read(0, &mut out[done..done + n])?;
             done += n;
         }
         Ok(())
     }
-}
 
-fn open(index: u32) -> Result<Ctx, String> {
-    let (entry, instance) = shared_instance()?;
-    let pdevs = unsafe { instance.enumerate_physical_devices() }.map_err(|e| format!("{:?}", e))?;
-    let Some(&pd) = pdevs.get(index as usize) else { return Err(format!("no Vulkan device {}", index)) };
-    let props = unsafe { instance.get_physical_device_properties(pd) };
-    let qfs = unsafe { instance.get_physical_device_queue_family_properties(pd) };
-    // The first family with compute (on AMD the graphics queue, which gets
-    // the whole GPU); VOXVK_ASYNC_COMPUTE=1 picks a compute-only family.
-    let mut family = None;
-    let want_async = std::env::var("VOXVK_ASYNC_COMPUTE").map(|v| v == "1").unwrap_or(false);
-    for (i, q) in qfs.iter().enumerate() {
-        if want_async && q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
-            family = Some(i as u32);
-            break;
+    /// Start recording a batch.
+    pub fn begin(&mut self) -> Result<(), EngineError> {
+        self.ctx.check()?;
+        if self.recording {
+            return Ok(());
         }
-    }
-    if family.is_none() {
-        for (i, q) in qfs.iter().enumerate() {
-            if q.queue_flags.contains(vk::QueueFlags::COMPUTE) {
-                family = Some(i as u32);
-                break;
-            }
-        }
-    }
-    let Some(family) = family else { return Err(String::from("no compute queue")) };
-    let ts_valid = qfs[family as usize].timestamp_valid_bits > 0 && props.limits.timestamp_compute_and_graphics == vk::TRUE;
-
-    let mut f12_query = vk::PhysicalDeviceVulkan12Features::default();
-    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_query);
-    unsafe { instance.get_physical_device_features2(pd, &mut f2) };
-    if f12_query.buffer_device_address != vk::TRUE {
-        return Err(String::from("device lacks bufferDeviceAddress"));
-    }
-    let prio = [1.0f32];
-    let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
-    let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
-    let dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut f12);
-    let device = unsafe { instance.create_device(pd, &dinfo, None) }.map_err(|e| format!("vkCreateDevice: {:?}", e))?;
-    let queue = unsafe { device.get_device_queue(family, 0) };
-    let pool = unsafe {
-        device.create_command_pool(
-            &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-            None,
-        )
-    }
-    .map_err(|e| format!("{:?}", e))?;
-    let cbs = unsafe {
-        device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2))
-    }
-    .map_err(|e| format!("{:?}", e))?;
-    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("{:?}", e))?;
-    let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(PUSH_BYTES)];
-    let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }
-        .map_err(|e| format!("{:?}", e))?;
-    let mut pipelines = Vec::new();
-    for code in SPIRV.iter() {
-        let words = ash::util::read_spv(&mut std::io::Cursor::new(code)).map_err(|e| format!("spirv: {:?}", e))?;
-        let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
-            .map_err(|e| format!("{:?}", e))?;
-        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
-        let p = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|(_, e)| format!("pipeline: {:?}", e))?;
-        unsafe { device.destroy_shader_module(module, None) };
-        pipelines.push(p[0]);
-    }
-    let queries = unsafe { device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None) }
-        .map_err(|e| format!("{:?}", e))?;
-    let mem_props = unsafe { instance.get_physical_device_memory_properties(pd) };
-    let mut ctx = Ctx {
-        _entry: entry,
-        _instance: instance,
-        device,
-        queue,
-        pool,
-        cmd: cbs[0],
-        xfer: cbs[1],
-        fence,
-        layout,
-        pipelines,
-        mem_props,
-        buffers: vec![None],
-        staging: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), size: 0, addr: 0 },
-        staging_ptr: std::ptr::null_mut(),
-        queries,
-        ts_period: props.limits.timestamp_period as f64,
-        ts_valid,
-        recording: false,
-        error: String::new(),
-        prof: std::env::var("VOXVK_PROFILE").map(|v| v == "1").unwrap_or(false),
-        prof_pool: vk::QueryPool::null(),
-        prof_kernels: Vec::new(),
-        prof_ns: [0; 32],
-        prof_calls: [0; 32],
-    };
-    if ctx.prof && ctx.ts_valid {
-        ctx.prof_pool = unsafe { ctx.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_SLOTS), None) }
-            .map_err(|e| format!("{:?}", e))?;
-    } else {
-        ctx.prof = false;
-    }
-    let staging = ctx.make_buffer(STAGING_BYTES, true)?;
-    let ptr = unsafe { ctx.device.map_memory(staging.mem, 0, STAGING_BYTES, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("{:?}", e))?;
-    ctx.staging = staging;
-    ctx.staging_ptr = ptr as *mut u8;
-    Ok(ctx)
-}
-
-fn with_ctx<R>(h: u64, fail: R, f: impl FnOnce(&mut Ctx) -> R) -> R {
-    let mut g = CTXS.lock().unwrap();
-    match g.get_mut((h as usize).wrapping_sub(1)) {
-        Some(Some(c)) => f(c),
-        _ => fail,
-    }
-}
-
-/// Open device `index`. Returns a handle, or 0 on failure (see vx_open_error).
-pub fn vx_open(index: u32) -> u64 {
-    match open(index) {
-        Ok(ctx) => {
-            let mut g = CTXS.lock().unwrap();
-            g.push(Some(Box::new(ctx)));
-            g.len() as u64
-        }
-        Err(e) => {
-            *OPEN_ERROR.lock().unwrap() = e;
-            0
-        }
-    }
-}
-
-static OPEN_ERROR: Mutex<String> = Mutex::new(String::new());
-
-fn copy_str(s: &str, out: &mut [u8]) -> usize {
-    let n = s.len().min(out.len());
-    out[..n].copy_from_slice(&s.as_bytes()[..n]);
-    n
-}
-
-pub fn vx_open_error(out: &mut [u8]) -> usize {
-    let e = OPEN_ERROR.lock().unwrap();
-    copy_str(&e, out)
-}
-
-pub fn vx_error(h: u64, out: &mut [u8]) -> usize {
-    with_ctx(h, 0, |c| copy_str(&c.error, out))
-}
-
-pub fn vx_close(h: u64) {
-    let mut g = CTXS.lock().unwrap();
-    let Some(slot) = g.get_mut((h as usize).wrapping_sub(1)) else { return };
-    if let Some(c) = slot.take() {
+        let d = &self.ctx.device;
         unsafe {
-            let _ = c.device.device_wait_idle();
-            for b in c.buffers.iter().flatten() {
-                c.device.destroy_buffer(b.buf, None);
-                c.device.free_memory(b.mem, None);
+            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| engine_err(&self.ctx, "reset", e))?;
+            d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(|e| engine_err(&self.ctx, "vkBeginCommandBuffer", e))?;
+            // Make earlier transfers visible to the shaders.
+            let b = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[b], &[], &[]);
+            if self.ctx.ts_valid {
+                d.cmd_reset_query_pool(self.cmd, self.queries, 0, 2);
+                d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.queries, 0);
             }
-            c.device.unmap_memory(c.staging.mem);
-            c.device.destroy_buffer(c.staging.buf, None);
-            c.device.free_memory(c.staging.mem, None);
-            for p in &c.pipelines {
-                c.device.destroy_pipeline(*p, None);
+            if self.profiling() {
+                d.cmd_reset_query_pool(self.cmd, self.prof_pool, 0, PROF_SLOTS);
+                d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.prof_pool, 0);
+                self.prof_kernels.clear();
             }
-            c.device.destroy_pipeline_layout(c.layout, None);
-            c.device.destroy_query_pool(c.queries, None);
-            c.device.destroy_fence(c.fence, None);
-            c.device.destroy_command_pool(c.pool, None);
-            c.device.destroy_device(None);
         }
+        self.recording = true;
+        self.batch_macs = 0.0;
+        self.batch_dispatches = 0;
+        Ok(())
     }
-}
 
-/// Allocate a device-local buffer. Returns its id (> 0), or 0 on failure.
-pub fn vx_alloc(h: u64, bytes: u64) -> u32 {
-    with_ctx(h, 0, |c| match c.make_buffer(bytes, false) {
-        Ok(b) => {
-            c.buffers.push(Some(b));
-            (c.buffers.len() - 1) as u32
+    /// Record one dispatch of `kernel` with `push` (up to 32 words) as push
+    /// constants, followed by a compute-to-compute barrier. `macs` is the
+    /// work it does (for the fence timeout).
+    pub fn dispatch(&mut self, kernel: u32, push: &[u32], groups: [u32; 3], macs: f64) -> Result<(), EngineError> {
+        if !self.recording {
+            self.begin()?;
         }
-        Err(e) => {
-            c.error = e;
-            0
-        }
-    })
-}
-
-pub fn vx_address(h: u64, id: u32) -> u64 {
-    with_ctx(h, 0, |c| match c.buffers.get(id as usize) {
-        Some(Some(b)) => b.addr,
-        _ => 0,
-    })
-}
-
-pub fn vx_write(h: u64, id: u32, offset: u64, data: &[u8]) -> i32 {
-    with_ctx(h, -1, |c| match c.write(id, offset, data) {
-        Ok(()) => 0,
-        Err(e) => {
-            c.error = e;
-            -1
-        }
-    })
-}
-
-pub fn vx_write_f32(h: u64, id: u32, offset: u64, data: &[f32]) -> i32 {
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-    vx_write(h, id, offset, bytes)
-}
-
-pub fn vx_read_f32(h: u64, id: u32, offset: u64, data: &mut [f32]) -> i32 {
-    let out: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, data.len() * 4) };
-    with_ctx(h, -1, |c| match c.read(id, offset, out) {
-        Ok(()) => 0,
-        Err(e) => {
-            c.error = e;
-            -1
-        }
-    })
-}
-
-/// Start recording a batch of dispatches.
-pub fn vx_begin(h: u64) -> i32 {
-    with_ctx(h, -1, |c| unsafe {
-        let d = &c.device;
-        if d.reset_command_buffer(c.cmd, vk::CommandBufferResetFlags::empty()).is_err()
-            || d.begin_command_buffer(c.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).is_err()
-        {
-            c.error = String::from("vkBeginCommandBuffer failed");
-            return -1;
-        }
-        // Make earlier transfers visible to the shaders.
-        let b = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-        d.cmd_pipeline_barrier(c.cmd, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[b], &[], &[]);
-        if c.ts_valid {
-            d.cmd_reset_query_pool(c.cmd, c.queries, 0, 2);
-            d.cmd_write_timestamp(c.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, c.queries, 0);
-        }
-        if c.prof {
-            d.cmd_reset_query_pool(c.cmd, c.prof_pool, 0, PROF_SLOTS);
-            d.cmd_write_timestamp(c.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, c.prof_pool, 0);
-            c.prof_kernels.clear();
-        }
-        c.recording = true;
-        0
-    })
-}
-
-/// Record one dispatch of `kernel` with `push` (up to 32 words) as push
-/// constants, followed by a compute-to-compute barrier.
-pub fn vx_dispatch(h: u64, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32) -> i32 {
-    with_ctx(h, -1, |c| unsafe {
-        if !c.recording || kernel as usize >= c.pipelines.len() || push.len() * 4 > PUSH_BYTES as usize {
-            c.error = String::from("vx_dispatch: bad call");
-            return -1;
+        if kernel as usize >= self.ctx.pipelines.len() || push.len() * 4 > PUSH_BYTES as usize {
+            return Err(EngineError::Failed(String::from("dispatch: bad kernel or push constants")));
         }
         let mut words = [0u32; (PUSH_BYTES / 4) as usize];
         words[..push.len()].copy_from_slice(push);
-        let bytes = std::slice::from_raw_parts(words.as_ptr() as *const u8, PUSH_BYTES as usize);
-        let d = &c.device;
-        d.cmd_bind_pipeline(c.cmd, vk::PipelineBindPoint::COMPUTE, c.pipelines[kernel as usize]);
-        d.cmd_push_constants(c.cmd, c.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
-        d.cmd_dispatch(c.cmd, gx, gy, gz);
-        let b = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-        d.cmd_pipeline_barrier(c.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[b], &[], &[]);
-        if c.prof && (c.prof_kernels.len() as u32) + 1 < PROF_SLOTS {
-            c.prof_kernels.push(kernel);
-            d.cmd_write_timestamp(c.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, c.prof_pool, c.prof_kernels.len() as u32);
-        }
-        0
-    })
-}
-
-/// Per-kernel GPU nanoseconds and call counts since the last call
-/// (VOXVK_PROFILE=1 only): out[2*k] = ns, out[2*k+1] = calls.
-pub fn vx_kernel_times(h: u64, out: &mut [u64]) -> i32 {
-    with_ctx(h, -1, |c| {
-        if !c.prof {
-            return -1;
-        }
-        for k in 0..32 {
-            if 2 * k + 1 < out.len() {
-                out[2 * k] = c.prof_ns[k];
-                out[2 * k + 1] = c.prof_calls[k];
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, PUSH_BYTES as usize) };
+        let d = &self.ctx.device;
+        unsafe {
+            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.ctx.pipelines[kernel as usize]);
+            d.cmd_push_constants(self.cmd, self.ctx.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+            d.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
+            let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[b], &[], &[]);
+            if self.profiling() && (self.prof_kernels.len() as u32) + 1 < PROF_SLOTS {
+                self.prof_kernels.push(kernel);
+                d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.prof_pool, self.prof_kernels.len() as u32);
             }
         }
-        c.prof_ns = [0; 32];
-        c.prof_calls = [0; 32];
-        0
-    })
-}
+        self.batch_macs += macs;
+        self.batch_dispatches += 1;
+        Ok(())
+    }
 
-/// Submit the recorded batch and wait for it. Returns the GPU time in
-/// nanoseconds (0 if the queue has no timestamps), or -1 on error.
-pub fn vx_submit(h: u64) -> i64 {
-    with_ctx(h, -1, |c| unsafe {
-        if !c.recording {
-            c.error = String::from("vx_submit without vx_begin");
-            return -1;
+    /// Record a copy of `bytes` between `buf` at `offset` and staging at
+    /// `staging_offset` (`to_host`: buffer to staging). Barriers order it
+    /// after earlier shader writes and before later reads.
+    pub fn copy(&mut self, to_host: bool, buf: &Buffer, offset: u64, staging_offset: u64, bytes: u64) -> Result<(), EngineError> {
+        if !self.recording {
+            self.begin()?;
         }
-        c.recording = false;
-        let d = &c.device;
-        if c.ts_valid {
-            d.cmd_write_timestamp(c.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, c.queries, 1);
+        if !voxasr_core::extents::range_fits(buf.size, offset, bytes) || !voxasr_core::extents::range_fits(self.staging.size, staging_offset, bytes) {
+            return Err(EngineError::Failed(String::from("copy: out of range")));
         }
-        if let Err(e) = d.end_command_buffer(c.cmd) {
-            c.error = format!("vkEndCommandBuffer: {:?}", e);
-            return -1;
+        let d = &self.ctx.device;
+        unsafe {
+            let before = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[before], &[], &[]);
+            if to_host {
+                let region = vk::BufferCopy { src_offset: offset, dst_offset: staging_offset, size: bytes };
+                d.cmd_copy_buffer(self.cmd, buf.buf, self.staging.buf, &[region]);
+            } else {
+                let region = vk::BufferCopy { src_offset: staging_offset, dst_offset: offset, size: bytes };
+                d.cmd_copy_buffer(self.cmd, self.staging.buf, buf.buf, &[region]);
+            }
+            let after = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::HOST_READ);
+            d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
         }
-        let cmds = [c.cmd];
-        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-        if let Err(e) = d.queue_submit(c.queue, &[submit], c.fence) {
-            c.error = format!("vkQueueSubmit: {:?}", e);
-            return -1;
+        Ok(())
+    }
+
+    /// The fence timeout for the open batch: 20 times the time it should
+    /// take at the slowest rate seen (or a prior for the device type), and
+    /// never less than 2 s.
+    fn timeout_ns(&self) -> u64 {
+        let expected = self.batch_macs / self.rate + (self.batch_dispatches as f64) * 20_000.0;
+        let t = 20.0 * expected;
+        if t > MIN_TIMEOUT_NS as f64 {
+            t as u64
+        } else {
+            MIN_TIMEOUT_NS
         }
-        if let Err(e) = d.wait_for_fences(&[c.fence], true, u64::MAX) {
-            c.error = format!("vkWaitForFences: {:?}", e);
-            return -1;
+    }
+
+    /// Submit the recorded batch and wait for it. Returns the GPU time in
+    /// nanoseconds (0 when the queue has no timestamps).
+    pub fn submit(&mut self) -> Result<i64, EngineError> {
+        if !self.recording {
+            return Ok(0);
         }
-        let _ = d.reset_fences(&[c.fence]);
-        if c.prof && !c.prof_kernels.is_empty() {
-            let n = c.prof_kernels.len() + 1;
+        self.recording = false;
+        self.ctx.check()?;
+        let d = self.ctx.device.clone();
+        unsafe {
+            if self.ctx.ts_valid {
+                d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, 1);
+            }
+            d.end_command_buffer(self.cmd).map_err(|e| engine_err(&self.ctx, "vkEndCommandBuffer", e))?;
+        }
+        let fault = self.ctx.fault_for_next_submit();
+        if fault == Some(FaultKind::DeviceLost) {
+            self.ctx.mark_lost();
+            return Err(EngineError::DeviceLost);
+        }
+        self.submit_raw(self.cmd)?;
+        if fault == Some(FaultKind::FenceTimeout) {
+            // Report a timeout whatever the fence says; drops then wait for
+            // the work as they would after a real one.
+            self.last_timeout_ns = 0;
+            self.ctx.hung.store(true, Ordering::Release);
+            self.ctx.mark_lost();
+            return Err(EngineError::Timeout);
+        }
+        let timeout = self.timeout_ns();
+        self.last_timeout_ns = timeout;
+        self.wait(timeout)?;
+        if self.profiling() && !self.prof_kernels.is_empty() {
+            let n = self.prof_kernels.len() + 1;
             let mut ts = vec![0u64; n];
-            if d.get_query_pool_results(c.prof_pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {
-                for (i, k) in c.prof_kernels.iter().enumerate() {
-                    let dt = (ts[i + 1].wrapping_sub(ts[i]) as f64 * c.ts_period) as u64;
-                    c.prof_ns[*k as usize & 31] += dt;
-                    c.prof_calls[*k as usize & 31] += 1;
+            if unsafe { d.get_query_pool_results(self.prof_pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.is_ok() {
+                for (i, k) in self.prof_kernels.iter().enumerate() {
+                    let dt = (ts[i + 1].wrapping_sub(ts[i]) as f64 * self.ctx.ts_period) as u64;
+                    self.prof_ns[*k as usize & 31] += dt;
+                    self.prof_calls[*k as usize & 31] += 1;
                 }
             }
         }
-        if c.ts_valid {
+        let mut ns = 0i64;
+        if self.ctx.ts_valid {
             let mut ts = [0u64; 2];
-            if d.get_query_pool_results(c.queries, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {
-                return ((ts[1].wrapping_sub(ts[0])) as f64 * c.ts_period) as i64;
+            if unsafe { d.get_query_pool_results(self.queries, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.is_ok() {
+                ns = ((ts[1].wrapping_sub(ts[0])) as f64 * self.ctx.ts_period) as i64;
             }
         }
-        0
-    })
-}
-
-/// Copy `len` floats from `data` into the staging buffer at byte offset
-/// `offset` (host side only; pair with vx_copy in a batch).
-pub fn vx_stage_write(h: u64, offset: u64, data: &[f32]) -> i32 {
-    with_ctx(h, -1, |c| {
-        let bytes = (data.len() * 4) as u64;
-        if offset > STAGING_BYTES || bytes > STAGING_BYTES - offset {
-            c.error = String::from("vx_stage_write: out of range");
-            return -1;
-        }
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, c.staging_ptr.add(offset as usize), bytes as usize) };
-        0
-    })
-}
-
-/// Copy `len` floats out of the staging buffer at byte offset `offset`
-/// (host side only; valid after the batch that filled it was submitted).
-pub fn vx_stage_read(h: u64, offset: u64, out: &mut [f32]) -> i32 {
-    with_ctx(h, -1, |c| {
-        let bytes = (out.len() * 4) as u64;
-        if offset > STAGING_BYTES || bytes > STAGING_BYTES - offset {
-            c.error = String::from("vx_stage_read: out of range");
-            return -1;
-        }
-        unsafe { std::ptr::copy_nonoverlapping(c.staging_ptr.add(offset as usize), out.as_mut_ptr() as *mut u8, bytes as usize) };
-        0
-    })
-}
-
-/// Record, in the current batch, a copy of `bytes` between buffer `id` at
-/// `offset` and the staging buffer at `staging_offset`: `to_host` 0 copies
-/// staging -> buffer, 1 copies buffer -> staging. Barriers order it after
-/// earlier shader writes and before later shader reads.
-pub fn vx_copy(h: u64, to_host: u32, id: u32, offset: u64, staging_offset: u64, bytes: u64) -> i32 {
-    with_ctx(h, -1, |c| unsafe {
-        let (buf, size) = match c.buffers.get(id as usize) {
-            Some(Some(b)) => (b.buf, b.size),
-            _ => {
-                c.error = String::from("vx_copy: bad buffer");
-                return -1;
+        // Learn the device's rate from batches big enough to measure it.
+        if ns > 1_000_000 && self.batch_macs > 1e8 {
+            let r = self.batch_macs / ns as f64;
+            if r < self.rate {
+                self.rate = r;
             }
-        };
-        if !c.recording || offset > size || bytes > size - offset || staging_offset > STAGING_BYTES || bytes > STAGING_BYTES - staging_offset {
-            c.error = String::from("vx_copy: bad call");
-            return -1;
         }
-        let d = &c.device;
-        let before = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
-        d.cmd_pipeline_barrier(c.cmd, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[before], &[], &[]);
-        if to_host == 0 {
-            let region = vk::BufferCopy { src_offset: staging_offset, dst_offset: offset, size: bytes };
-            d.cmd_copy_buffer(c.cmd, c.staging.buf, buf, &[region]);
-        } else {
-            let region = vk::BufferCopy { src_offset: offset, dst_offset: staging_offset, size: bytes };
-            d.cmd_copy_buffer(c.cmd, buf, c.staging.buf, &[region]);
-        }
-        let after = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::HOST_READ);
-        d.cmd_pipeline_barrier(c.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
-        0
-    })
-}
+        Ok(ns)
+    }
 
-impl Ctx {
-    /// Read `bytes` of the file at `file_offset` straight into the staging
-    /// buffer (32 MB halves, four reader threads per half) and copy each
-    /// half to buffer `id` at `offset`, reading the next half while the GPU
-    /// copies the last.
-    fn file_to_buffer(&mut self, path: &str, file_offset: u64, bytes: u64, id: u32, offset: u64) -> Result<(), String> {
+    /// Read `bytes` of the file at `path` from `file_offset` into `dst` at
+    /// `offset`: the staging buffer in two halves, four parallel `pread`s
+    /// per half, the device copying one half while the next is read.
+    pub fn file_to_buffer(&mut self, path: &str, file_offset: u64, bytes: u64, dst: &Buffer, offset: u64) -> Result<(), String> {
         use std::os::unix::fs::FileExt;
-        let (dst, size) = match self.buffers.get(id as usize) {
-            Some(Some(b)) => (b.buf, b.size),
-            _ => return Err(format!("bad buffer {}", id)),
-        };
-        if offset > size || bytes > size - offset {
+        if !voxasr_core::extents::range_fits(dst.size, offset, bytes) {
             return Err(String::from("file_to_buffer: out of range"));
         }
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
-        let half = STAGING_BYTES / 2;
+        let half = self.staging.size / 2;
         let mut done: u64 = 0;
         let mut slot: u64 = 0;
-        let mut pending = false;
         while done < bytes {
             let n = (bytes - done).min(half);
             let base = (slot * half) as usize;
-            // Fill this half with four parallel reads.
             {
-                let stage = unsafe { std::slice::from_raw_parts_mut(self.staging_ptr.add(base), n as usize) };
+                let stage = self.staging.host_slice(base, n as usize)?;
                 let quarter = ((n as usize) + 3) / 4;
                 let file = &file;
-                let errors: Vec<std::io::Result<()>> = std::thread::scope(|s| {
+                let results: Vec<std::io::Result<()>> = std::thread::scope(|s| {
                     let mut handles = Vec::new();
                     for (i, part) in stage.chunks_mut(quarter.max(1)).enumerate() {
                         let at = file_offset + done + (i * quarter) as u64;
                         handles.push(s.spawn(move || file.read_exact_at(part, at)));
                     }
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(std::io::Error::other("reader panicked")))).collect()
                 });
-                for e in errors {
-                    e.map_err(|e| format!("{}: {}", path, e))?;
+                for r in results {
+                    r.map_err(|e| format!("{}: {}", path, e))?;
                 }
             }
-            let d = &self.device;
+            if self.pending {
+                self.wait(MIN_TIMEOUT_NS * 5).map_err(|e| e.to_string())?;
+            }
+            let d = self.ctx.device.clone();
+            let (src, dstb) = (self.staging.buf, dst.buf);
             unsafe {
-                if pending {
-                    d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(|e| format!("{:?}", e))?;
-                    d.reset_fences(&[self.fence]).map_err(|e| format!("{:?}", e))?;
-                }
                 d.reset_command_buffer(self.xfer, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("{:?}", e))?;
-                d.begin_command_buffer(self.xfer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                    .map_err(|e| format!("{:?}", e))?;
+                d.begin_command_buffer(self.xfer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("{:?}", e))?;
                 let region = vk::BufferCopy { src_offset: base as u64, dst_offset: offset + done, size: n };
-                d.cmd_copy_buffer(self.xfer, self.staging.buf, dst, &[region]);
+                d.cmd_copy_buffer(self.xfer, src, dstb, &[region]);
                 d.end_command_buffer(self.xfer).map_err(|e| format!("{:?}", e))?;
-                let cmds = [self.xfer];
-                let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-                d.queue_submit(self.queue, &[submit], self.fence).map_err(|e| format!("vkQueueSubmit: {:?}", e))?;
             }
-            pending = true;
+            self.submit_raw(self.xfer).map_err(|e| e.to_string())?;
             done += n;
             slot ^= 1;
         }
-        if pending {
-            unsafe {
-                self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(|e| format!("{:?}", e))?;
-                self.device.reset_fences(&[self.fence]).map_err(|e| format!("{:?}", e))?;
-            }
+        if self.pending {
+            self.wait(MIN_TIMEOUT_NS * 5).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
+
+    /// Per-kernel GPU ns and calls since the last call (VOXVK_PROFILE=1).
+    pub fn take_kernel_times(&mut self) -> Option<([u64; 32], [u64; 32])> {
+        if !self.profiling() {
+            return None;
+        }
+        let r = (self.prof_ns, self.prof_calls);
+        self.prof_ns = [0; 32];
+        self.prof_calls = [0; 32];
+        Some(r)
+    }
 }
 
-/// Load `bytes` of the file named by `path` (UTF-8, no NUL), starting at
-/// `file_offset`, into buffer `id` at `offset`. Returns 0 or -1.
-pub fn vx_file_to_buffer(h: u64, path: &str, file_offset: u64, bytes: u64, id: u32, offset: u64) -> i32 {
-    with_ctx(h, -1, |c| match c.file_to_buffer(path, file_offset, bytes, id, offset) {
-        Ok(()) => 0,
-        Err(e) => {
-            c.error = e;
-            -1
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let ctx = self.ctx.clone();
+        if ctx.leak.load(Ordering::Acquire) {
+            return;
         }
-    })
+        if self.pending {
+            // A submission timed out (or was abandoned): give it a moment to
+            // finish before freeing what it uses.
+            let ok = unsafe { ctx.device.wait_for_fences(&[self.fence], true, DROP_WAIT_NS) }.is_ok();
+            if !ok && ctx.hung.load(Ordering::Acquire) {
+                ctx.leak.store(true, Ordering::Release);
+                return;
+            }
+        }
+        let d = &ctx.device;
+        unsafe {
+            if self.prof_pool != vk::QueryPool::null() {
+                d.destroy_query_pool(self.prof_pool, None);
+            }
+            if self.queries != vk::QueryPool::null() {
+                d.destroy_query_pool(self.queries, None);
+            }
+            if self.fence != vk::Fence::null() {
+                d.destroy_fence(self.fence, None);
+            }
+            d.destroy_command_pool(self.pool, None);
+        }
+    }
 }

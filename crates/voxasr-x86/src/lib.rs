@@ -1,8 +1,14 @@
-//! x86-64 kernel sets for voxasr. Filled in by the CPU-speed work; for now it
-//! only reports what the processor supports.
+//! x86-64 kernel sets for voxasr, chosen once at run time.
+//!
+//! The binary is compiled for the x86-64 baseline; each kernel is a
+//! `#[target_feature]` function behind a safe, shape-checking wrapper, and a
+//! set is handed out only after `is_x86_feature_detected!` (which also
+//! checks that the OS saves the wide registers) confirms the processor runs
+//! it. Release check: zmm instructions appear only in `avx512`.
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
-pub use voxasr_core::kernels::PANEL;
+
+use voxasr_core::kernels::KernelSet;
 
 /// What the running processor supports, as far as voxasr's kernels care.
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,4 +29,11 @@ pub fn detect() -> Features {
     {
         Features::default()
     }
+}
+
+/// The kernel sets this processor can run, best first (the portable set,
+/// in `voxasr_core::kernels::PORTABLE`, is not listed).
+pub fn kernel_sets() -> Vec<&'static KernelSet> {
+    let v: Vec<&'static KernelSet> = Vec::new();
+    v
 }

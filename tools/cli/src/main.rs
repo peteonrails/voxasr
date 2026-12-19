@@ -1,116 +1,171 @@
 //! voxasr command line.
 //!
 //!   voxasr [options] <model.gguf> <audio.wav>...   print each transcript
-//!   voxasr --list-devices                          show compute devices
-//!   voxasr --selftest [--device vulkan:N]          check every GPU op against the CPU op
+//!   voxasr --list-devices                          show devices and CPU kernel sets
+//!   voxasr --inspect <model.gguf>                  show what a model file holds
+//!   voxasr --selftest [--device vulkan:N]          every op on every kernel set and the
+//!                                                  GPU, against the portable reference
 //!   voxasr --compare <model.gguf> <audio.wav>...   run CPU and GPU, compare encoder outputs
+//!   voxasr --bench-ops [--device D]                time each op at encoder sizes
+//!   voxasr --reload N <model.gguf> <audio.wav>     load, transcribe and drop N times;
+//!                                                  report RSS, open files and VRAM
 //!
 //! Options:
 //!   --device auto|cpu|vulkan|vulkan:N   compute device (env VOXASR_DEVICE, default auto)
 //!   --threads N                         CPU threads (env VOXASR_THREADS, default 8)
+//!   --kernels auto|portable|avx2|avx512 CPU kernel set (env VOXASR_KERNELS, default auto)
 //!   --repeat N                          run each file N times, report the fastest
 //!   --runs N                            one warmup, then N timed runs; print the median
 //!   --timings                           print timings to stderr
+//!   --fallback                          if the GPU is lost, reload on the CPU and retry
+//!
+//! Fault injection: VOXASR_FAULT=device_lost@N or fence_timeout@N fails the
+//! Nth GPU submission.
 
+use std::sync::Arc;
 use std::time::Instant;
-use voxasr::api::{ms, Engine};
-use voxasr::device;
+use voxasr::device::{self, Choice, Selected};
+use voxasr::selftest;
+use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript};
 
 fn usage() -> ! {
-    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--repeat N] [--timings] <model.gguf> <audio.wav>...");
-    eprintln!("       voxasr --list-devices");
+    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--fallback] <model.gguf> <audio.wav>...");
+    eprintln!("       voxasr --list-devices | --inspect <model> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
     std::process::exit(2);
 }
 
-fn list_devices() {
-    let devs = device::list();
+fn die(e: impl std::fmt::Display) -> ! {
+    eprintln!("voxasr: {}", e);
+    std::process::exit(1);
+}
+
+fn list_devices(rt: &Runtime) {
+    let f = voxasr::cpu_features();
+    println!("cpu: avx2+fma+f16c {}, avx512 {}, avx512-vnni {}", f.avx2_fma_f16c, f.avx512, f.avx512_vnni);
+    let sets: Vec<&str> = voxasr::available_kernels().iter().map(|k| k.name).collect();
+    println!("cpu kernel sets: {} (using {})", sets.join(", "), rt.kernels().name);
+    let devs = rt.devices();
     if devs.is_empty() {
         println!("no Vulkan devices (or no Vulkan loader)");
     }
     for d in &devs {
         println!(
-            "vulkan:{}  {}  [{} {}, vendor 0x{:04x} device 0x{:04x}, {} MiB device-local]",
+            "vulkan:{}  {}  [{} {}, vendor 0x{:04x} device 0x{:04x}, {} MiB device-local, driver 0x{:x}]",
             d.index,
             d.name,
             device::vendor_name(d.vendor),
             device::kind_name(d.kind),
             d.vendor,
             d.device_id,
-            d.local_bytes >> 20
+            d.local_bytes >> 20,
+            d.driver_version
         );
     }
     println!("cpu  (always available)");
-    match device::select(&device::Choice::Auto) {
-        Ok(device::Selected::Cpu) => println!("auto -> cpu"),
-        Ok(device::Selected::Vulkan(i, name)) => println!("auto -> vulkan:{} ({})", i, name),
+    match rt.select(&Choice::Auto) {
+        Ok(Selected::Cpu) => println!("auto -> cpu"),
+        Ok(Selected::Vulkan(d)) => println!("auto -> vulkan:{} ({})", d.index, d.name),
         Err(e) => println!("auto -> error: {}", e),
     }
 }
 
-fn selftest(choice: &device::Choice) {
-    let index = match device::select(choice) {
-        Ok(device::Selected::Vulkan(i, name)) => {
-            println!("selftest: cpu (reference) vs vulkan:{} ({})", i, name);
-            i
-        }
-        _ => {
-            eprintln!("voxasr: --selftest needs a Vulkan device");
-            std::process::exit(1);
-        }
-    };
-    let mut cpu = voxasr::cpu::CpuOps::new(8);
-    let mut gpu = match voxasr::vk::VkOps::new(index) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("voxasr: {}", e);
-            std::process::exit(1);
-        }
-    };
-    let results = voxasr::selftest::compare(&mut cpu, &mut gpu);
-    let mut worst = 0.0f32;
-    for (name, err) in &results {
-        let ok = *err < 1e-3;
-        println!("  {:<24} max rel err {:.2e}  {}", name, err, if ok { "ok" } else { "FAIL" });
-        if !(*err < worst) {
-            worst = *err;
-        }
-    }
-    if !(worst < 1e-3) {
-        std::process::exit(1);
+fn inspect(path: &str) {
+    let i = Runtime::inspect(path).unwrap_or_else(|e| die(e));
+    println!("{}: {} ({} head), {} tensors, {:.1} M parameters, {} bytes", path, i.architecture, i.head, i.tensors, i.params as f64 / 1e6, i.file_bytes);
+    for (t, b) in &i.dtype_bytes {
+        println!("  {:<6} {:>12} bytes", t, b);
     }
 }
 
-fn compare(files: &[String], threads: usize) {
-    let mut cpu = Engine::load(&files[0], &device::Choice::Cpu, threads).unwrap_or_else(|e| {
-        eprintln!("voxasr: {}", e);
-        std::process::exit(1)
-    });
-    let mut gpu = Engine::load_with(&files[0], &device::Choice::Vulkan(None), threads, true).unwrap_or_else(|e| {
-        eprintln!("voxasr: {}", e);
-        std::process::exit(1)
-    });
-    gpu.cpu_decode = true;
+type Outputs = Vec<(String, Vec<f32>, f32)>;
+
+/// The selftest cases on a CPU kernel set.
+fn cpu_outputs(ks: &'static voxasr::kernels::KernelSet, threads: usize) -> Result<Outputs, String> {
+    let par: Arc<dyn voxasr::par::Parallel> = Arc::new(voxasr::pool::Pool::new(threads));
+    let mut loader = voxasr::cpu::CpuLoader::new(par.clone());
+    let tw = selftest::build_weights(&mut loader, true).map_err(|e| e.to_string())?;
+    let mut ops = voxasr::cpu::CpuOps::new(loader.finish(), ks, par);
+    selftest::run(&mut ops, &tw).map_err(|e| e.to_string())
+}
+
+fn gpu_outputs(rt: &Runtime, index: u32) -> Result<Outputs, String> {
+    let inst = voxasr::vk::Instance::new()?;
+    let _ = rt;
+    let ctx = voxasr::vk::DeviceCtx::open(inst, index)?;
+    let mut loader = voxasr::vk::vk::VkLoader::new(&ctx).map_err(|e| e.to_string())?;
+    let tw = selftest::build_weights(&mut loader, voxasr::vk::vk::Q8_MATMUL).map_err(|e| e.to_string())?;
+    let mut ops = voxasr::vk::vk::VkOps::new(&ctx, loader.finish()).map_err(|e| e.to_string())?;
+    selftest::run(&mut ops, &tw).map_err(|e| e.to_string())
+}
+
+fn report(name: &str, reference: &Outputs, other: &Outputs) -> bool {
+    println!("{} vs portable:", name);
+    let mut ok = true;
+    for (case, err, tol) in selftest::compare(reference, other) {
+        let pass = err <= tol;
+        ok &= pass;
+        println!("  {:<28} max rel err {:.2e}  {}", case, err, if pass { "ok" } else { "FAIL" });
+    }
+    ok
+}
+
+fn selftest_all(rt: &Runtime, choice: &Choice, threads: usize) {
+    let reference = cpu_outputs(&voxasr::core::kernels::PORTABLE, threads).unwrap_or_else(|e| die(e));
+    let mut ok = true;
+    for ks in voxasr::available_kernels() {
+        if ks.name == "portable" {
+            // Threads change only the split, never a chain: one thread must agree too.
+            let one = cpu_outputs(ks, 1).unwrap_or_else(|e| die(e));
+            ok &= report("portable, 1 thread", &reference, &one);
+            continue;
+        }
+        let out = cpu_outputs(ks, threads).unwrap_or_else(|e| die(e));
+        ok &= report(&format!("cpu {}", ks.name), &reference, &out);
+    }
+    if *choice != Choice::Cpu {
+        match rt.select(&if *choice == Choice::Auto { Choice::Vulkan(None) } else { choice.clone() }) {
+            Ok(Selected::Vulkan(d)) => {
+                let out = gpu_outputs(rt, d.index).unwrap_or_else(|e| die(e));
+                ok &= report(&format!("vulkan:{} ({})", d.index, d.name), &reference, &out);
+            }
+            _ => {
+                if *choice != Choice::Auto {
+                    die("--selftest: no Vulkan device");
+                }
+                println!("(no Vulkan device: GPU kernels not checked)");
+            }
+        }
+    }
+    if !ok {
+        std::process::exit(1);
+    }
+    println!("selftest: all checks pass");
+}
+
+fn read_wav(path: &str) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| die(format!("{}: {}", path, e)));
+    voxasr::wav::parse(&bytes).unwrap_or_else(|e| die(format!("{}: {}", path, e)))
+}
+
+fn compare(rt: &Runtime, files: &[String]) {
+    let cpu = rt.load(&files[0], &Choice::Cpu).unwrap_or_else(|e| die(e));
+    let gpu = rt.load_with(&files[0], &Choice::Vulkan(None), true).unwrap_or_else(|e| die(e));
+    let mut cs = cpu.session().unwrap_or_else(|e| die(e));
+    let mut gs = gpu.session().unwrap_or_else(|e| die(e));
+    gs.cpu_decode = true;
     println!("compare: {} vs {}", cpu.device, gpu.device);
     let mut bad = false;
     for f in &files[1..] {
-        let bytes = std::fs::read(f).unwrap();
-        let pcm = voxasr::wav::parse(&bytes).unwrap();
-        let a = cpu.transcribe(&pcm).unwrap();
-        let b = gpu.transcribe(&pcm).unwrap();
-        let pa = cpu.last_projection();
-        let pb = gpu.last_projection();
-        let mut mx = 0.0f32;
-        let mut md = 0.0f32;
-        for i in 0..pa.len() {
-            mx = mx.max(pa[i].abs());
-            md = md.max((pa[i] - pb[i]).abs());
-        }
-        gpu.cpu_decode = false;
-        let c = gpu.transcribe(&pcm).unwrap();
-        gpu.cpu_decode = true;
+        let pcm = read_wav(f);
+        let a = cs.transcribe(&pcm).unwrap_or_else(|e| die(e));
+        let b = gs.transcribe(&pcm).unwrap_or_else(|e| die(e));
+        let err = selftest::rel_err(cs.last_projection(), gs.last_projection());
+        gs.cpu_decode = false;
+        let c = gs.transcribe(&pcm).unwrap_or_else(|e| die(e));
+        gs.cpu_decode = true;
         let same = a.text == b.text && b.text == c.text;
-        bad |= !same || !(md / mx < 1e-2);
-        println!("  {}: joint input max rel err {:.2e}, transcripts {}", f, md / mx, if same { "identical" } else { "DIFFER" });
+        bad |= !same || !(err < 1e-2);
+        println!("  {}: joint input max rel err {:.2e}, transcripts {}", f, err, if same { "identical" } else { "DIFFER" });
         if !same {
             println!("    cpu: {}\n    gpu: {}\n    gpu decode: {}", a.text, b.text, c.text);
         }
@@ -120,168 +175,211 @@ fn compare(files: &[String], threads: usize) {
     }
 }
 
+/// VmRSS in KiB, open file descriptors, and amdgpu VRAM in use (bytes), if readable.
+fn process_stats() -> (u64, usize, Option<u64>) {
+    let rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()))
+        .unwrap_or(0);
+    let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0);
+    let mut vram = None;
+    if let Ok(dir) = std::fs::read_dir("/sys/class/drm") {
+        for e in dir.flatten() {
+            let p = e.path().join("device/mem_info_vram_used");
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                if let Ok(v) = s.trim().parse::<u64>() {
+                    vram = Some(vram.unwrap_or(0) + v);
+                }
+            }
+        }
+    }
+    (rss, fds, vram)
+}
+
+fn reload_loop(rt: &Runtime, choice: &Choice, n: usize, model: &str, wav: &str) {
+    let pcm = read_wav(wav);
+    let (r0, f0, v0) = process_stats();
+    println!("before: rss {} KiB, fds {}, vram {:?} MiB", r0, f0, v0.map(|v| v >> 20));
+    for i in 0..n {
+        let m = rt.load(model, choice).unwrap_or_else(|e| die(e));
+        let mut s = m.session().unwrap_or_else(|e| die(e));
+        let t = s.transcribe(&pcm).unwrap_or_else(|e| die(e));
+        let (r1, f1, v1) = process_stats();
+        drop(s);
+        drop(m);
+        let (r2, f2, v2) = process_stats();
+        println!(
+            "round {}: loaded rss {} KiB fds {} vram {:?} MiB; dropped rss {} KiB fds {} vram {:?} MiB; {}",
+            i + 1,
+            r1,
+            f1,
+            v1.map(|v| v >> 20),
+            r2,
+            f2,
+            v2.map(|v| v >> 20),
+            t.text
+        );
+    }
+}
+
+/// Transcribe, and with `fallback`, reload on the CPU when the GPU is lost.
+fn transcribe(rt: &Runtime, model: &mut Arc<Model>, session: &mut voxasr::Session, path: &str, pcm: &[f32], fallback: bool) -> Result<Transcript, Error> {
+    match session.transcribe(pcm) {
+        Ok(t) => Ok(t),
+        Err(e) if fallback && e.device_lost() => {
+            eprintln!("voxasr: {} on {} ({}); reloading on the CPU", e, model.device, path);
+            let path0 = model_path();
+            *model = rt.load(&path0, &Choice::Cpu)?;
+            *session = model.session()?;
+            session.transcribe(pcm)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+static MODEL_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn model_path() -> String {
+    MODEL_PATH.get().cloned().unwrap_or_default()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mut device_s = match std::env::var("VOXASR_DEVICE") {
-        Ok(s) => s,
-        Err(_) => String::from("auto"),
-    };
-    let mut threads: usize = match std::env::var("VOXASR_THREADS") {
-        Ok(s) => s.parse().unwrap_or(8),
-        Err(_) => 8,
-    };
+    let mut device_s = std::env::var("VOXASR_DEVICE").unwrap_or_else(|_| String::from("auto"));
+    let mut threads: usize = std::env::var("VOXASR_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+    let mut kernels_s = std::env::var("VOXASR_KERNELS").unwrap_or_else(|_| String::from("auto"));
     let mut repeat = 1;
     let mut runs: usize = 0;
+    let mut reload: usize = 0;
     let mut timings = false;
+    let mut fallback = false;
     let mut files: Vec<String> = Vec::new();
-    let mut mode = 0;
+    let mut mode = "";
     let mut i = 1;
+    let mut list = false;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "--list-devices" {
-            list_devices();
-            return;
-        } else if a == "--selftest" {
-            mode = 1;
-        } else if a == "--bench-ops" {
-            mode = 3;
-        } else if a == "--compare" {
-            mode = 2;
-        } else if a == "--device" && i + 1 < args.len() {
-            device_s = args[i + 1].clone();
-            i += 1;
-        } else if a == "--threads" && i + 1 < args.len() {
-            threads = args[i + 1].parse().unwrap_or_else(|_| usage());
-            i += 1;
-        } else if a == "--runs" && i + 1 < args.len() {
-            runs = args[i + 1].parse().unwrap_or_else(|_| usage());
-            i += 1;
-        } else if a == "--repeat" && i + 1 < args.len() {
-            repeat = args[i + 1].parse().unwrap_or_else(|_| usage());
-            i += 1;
-        } else if a == "--timings" {
-            timings = true;
-        } else if a.starts_with("--") {
-            usage();
-        } else {
-            files.push(args[i].clone());
+        let next = |i: &mut usize| -> String {
+            if *i + 1 >= args.len() {
+                usage();
+            }
+            *i += 1;
+            args[*i].clone()
+        };
+        match a {
+            "--list-devices" => list = true,
+            "--selftest" => mode = "selftest",
+            "--bench-ops" => mode = "bench",
+            "--compare" => mode = "compare",
+            "--inspect" => mode = "inspect",
+            "--reload" => {
+                mode = "reload";
+                reload = next(&mut i).parse().unwrap_or_else(|_| usage());
+            }
+            "--device" => device_s = next(&mut i),
+            "--threads" => threads = next(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--kernels" => kernels_s = next(&mut i),
+            "--runs" => runs = next(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--repeat" => repeat = next(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--timings" => timings = true,
+            "--fallback" => fallback = true,
+            _ if a.starts_with("--") => usage(),
+            _ => files.push(args[i].clone()),
         }
         i += 1;
     }
-    let choice = match device::parse_choice(&device_s) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("voxasr: {}", e);
-            std::process::exit(2);
+    let choice = device::parse_choice(&device_s).unwrap_or_else(|e| die(e));
+    let kernels = voxasr::parse_kernels(&kernels_s).unwrap_or_else(|e| die(e));
+    if mode == "inspect" {
+        if files.is_empty() {
+            usage();
         }
-    };
-    if mode == 1 {
-        selftest(&choice);
+        for f in &files {
+            inspect(f);
+        }
         return;
     }
-    if mode == 3 {
-        let mut ops: Box<dyn voxasr::ops::Ops> = match device::select(&choice) {
-            Ok(device::Selected::Vulkan(i, _)) => Box::new(voxasr::vk::VkOps::new(i).unwrap()),
-            _ => Box::new(voxasr::cpu::CpuOps::new(threads)),
-        };
-        let t: usize = std::env::var("VOXASR_BENCH_T").ok().and_then(|v| v.parse().ok()).unwrap_or(61);
-        let t0 = Instant::now();
-        voxasr::selftest::bench(ops.as_mut(), t, std::env::var("VOXASR_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
-        eprintln!("bench-ops: T={} x20 in {:.1} ms", t, ms(t0));
-        eprint!("{}", ops.take_profile());
+    let rt = Runtime::new(RuntimeOptions { threads, kernels }).unwrap_or_else(|e| die(e));
+    if list {
+        list_devices(&rt);
         return;
+    }
+    match mode {
+        "selftest" => return selftest_all(&rt, &choice, threads),
+        "bench" => {
+            let t: usize = std::env::var("VOXASR_BENCH_T").ok().and_then(|v| v.parse().ok()).unwrap_or(61);
+            let reps: usize = std::env::var("VOXASR_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+            let t0 = Instant::now();
+            let r = match rt.select(&choice).unwrap_or_else(|e| die(e)) {
+                Selected::Vulkan(d) => {
+                    let ctx = voxasr::vk::DeviceCtx::open(voxasr::vk::Instance::new().unwrap_or_else(|e| die(e)), d.index).unwrap_or_else(|e| die(e));
+                    let mut l = voxasr::vk::vk::VkLoader::new(&ctx).unwrap_or_else(|e| die(e));
+                    let tw = selftest::build_weights(&mut l, false).unwrap_or_else(|e| die(e));
+                    let mut o = voxasr::vk::vk::VkOps::new(&ctx, l.finish()).unwrap_or_else(|e| die(e));
+                    selftest::bench(&mut o, &tw, t, reps)
+                }
+                Selected::Cpu => {
+                    std::env::set_var("VOXASR_PROFILE", "1");
+                    let mut l = voxasr::cpu::CpuLoader::new(rt.parallel());
+                    let tw = selftest::build_weights(&mut l, false).unwrap_or_else(|e| die(e));
+                    let mut o = voxasr::cpu::CpuOps::new(l.finish(), rt.kernels(), rt.parallel());
+                    selftest::bench(&mut o, &tw, t, reps)
+                }
+            };
+            r.unwrap_or_else(|e| die(e));
+            eprintln!("bench-ops: T={} x{} in {:.1} ms", t, reps, ms(t0));
+            return;
+        }
+        _ => {}
+    }
+    if kernels != KernelChoice::Auto && choice != Choice::Cpu && timings {
+        eprintln!("voxasr: --kernels applies to the CPU backend");
     }
     if files.len() < 2 {
         usage();
     }
-    if mode == 2 {
-        compare(&files, threads);
-        return;
+    let _ = MODEL_PATH.set(files[0].clone());
+    match mode {
+        "compare" => return compare(&rt, &files),
+        "reload" => return reload_loop(&rt, &choice, reload, &files[0], &files[1]),
+        _ => {}
     }
     let t0 = Instant::now();
-    let mut engine = match Engine::load(&files[0], &choice, threads) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("voxasr: {}", e);
-            std::process::exit(1);
-        }
-    };
-    eprintln!("voxasr: device {}, {} CPU threads, model loaded in {:.0} ms", engine.device, engine.threads, ms(t0));
-    let mut f = 1;
-    while f < files.len() {
-        let bytes = match std::fs::read(&files[f]) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("voxasr: {}: {}", files[f], e);
-                std::process::exit(1);
-            }
-        };
-        let pcm = match voxasr::wav::parse(&bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("voxasr: {}: {}", files[f], e);
-                std::process::exit(1);
-            }
-        };
+    let mut model = rt.load(&files[0], &choice).unwrap_or_else(|e| die(e));
+    let mut session = model.session().unwrap_or_else(|e| die(e));
+    eprintln!("voxasr: device {}, {} CPU threads, model loaded in {:.0} ms", model.device, rt.threads(), ms(t0));
+    for f in &files[1..] {
+        let pcm = read_wav(f);
+        let name = f.rsplit('/').next().unwrap_or(f.as_str());
         if runs > 0 {
-            let mut all: Vec<voxasr::api::Transcript> = Vec::new();
-            let mut r = 0;
-            while r <= runs {
-                match engine.transcribe(&pcm) {
-                    Ok(t) => {
-                        if r > 0 {
-                            all.push(t);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("voxasr: {}: {}", files[f], e);
-                        std::process::exit(1);
-                    }
+            let mut all: Vec<Transcript> = Vec::new();
+            for r in 0..=runs {
+                let t = transcribe(&rt, &mut model, &mut session, f, &pcm, fallback).unwrap_or_else(|e| die(format!("{}: {}", f, e)));
+                if r > 0 {
+                    all.push(t);
                 }
-                r += 1;
             }
-            all.sort_by(|a, b| a.timings.total_ms.partial_cmp(&b.timings.total_ms).unwrap());
+            all.sort_by(|a, b| a.timings.total_ms.total_cmp(&b.timings.total_ms));
             let med = &all[all.len() / 2];
-            let name = match files[f].rsplit('/').next() {
-                Some(n) => n,
-                None => files[f].as_str(),
-            };
             if timings {
-                eprintln!(
-                    "{}: median {:.2} ms (mel {:.2}, encode {:.2}, decode {:.2})",
-                    name, med.timings.total_ms, med.timings.mel_ms, med.timings.encode_ms, med.timings.decode_ms
-                );
-                eprint!("{}", engine.take_profile());
+                eprintln!("{}: median {:.2} ms (mel {:.2}, encode {:.2}, decode {:.2})", name, med.timings.total_ms, med.timings.mel_ms, med.timings.encode_ms, med.timings.decode_ms);
+                eprint!("{}", session.take_profile());
             }
             println!("voxasr\t{}\tmedian_ms\t{:.2}\tmin_ms\t{:.2}\t{}", name, med.timings.total_ms, all[0].timings.total_ms, med.text);
-            f += 1;
             continue;
         }
-        let mut best: Option<voxasr::api::Transcript> = None;
-        let mut r = 0;
-        while r < repeat {
-            match engine.transcribe(&pcm) {
-                Ok(t) => {
-                    let better = match &best {
-                        None => true,
-                        Some(b) => t.timings.total_ms < b.timings.total_ms,
-                    };
-                    if better {
-                        best = Some(t);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("voxasr: {}: {}", files[f], e);
-                    std::process::exit(1);
-                }
+        let mut best: Option<Transcript> = None;
+        for _ in 0..repeat.max(1) {
+            let t = transcribe(&rt, &mut model, &mut session, f, &pcm, fallback).unwrap_or_else(|e| die(format!("{}: {}", f, e)));
+            if best.as_ref().map(|b| t.timings.total_ms < b.timings.total_ms).unwrap_or(true) {
+                best = Some(t);
             }
-            r += 1;
         }
         if let Some(t) = best {
             if timings {
                 eprintln!(
                     "{}: {:.2} s audio, total {:.1} ms (mel {:.1}, encode {:.1}, decode {:.1}), {} tokens",
-                    files[f],
+                    f,
                     pcm.len() as f64 / 16000.0,
                     t.timings.total_ms,
                     t.timings.mel_ms,
@@ -289,16 +387,13 @@ fn main() {
                     t.timings.decode_ms,
                     t.tokens.len()
                 );
-            }
-            if timings {
-                eprint!("{}", engine.take_profile());
+                eprint!("{}", session.take_profile());
             }
             if files.len() > 2 {
-                println!("{}\t{}", files[f], t.text);
+                println!("{}\t{}", f, t.text);
             } else {
                 println!("{}", t.text);
             }
         }
-        f += 1;
     }
 }

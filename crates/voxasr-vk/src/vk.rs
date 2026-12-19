@@ -1,13 +1,22 @@
-//! The Vulkan backend. Weights are uploaded once into large device-local
-//! chunks and stay F16; activations are device buffers sized by the plan.
-//! Ops record dispatches into one command buffer, and `flush` submits the
-//! whole batch, so a transcription is one submit plus the reads.
+//! The Vulkan backend.
+//!
+//! - [`VkLoader`] receives the weights: the model file's tensor data is
+//!   streamed into one resident buffer (`load_bulk`) and matrices are views
+//!   into it; anything transformed at load (fused LSTM weights, folded
+//!   BatchNorm, reordered columns) goes into chunk buffers. F16 stays F16.
+//!   Q8_0 is repacked as int8 values followed by f16 scales and dequantized
+//!   in the shaders.
+//! - [`VkWeights`] is the immutable result, shared by every session.
+//! - [`VkOps`] is a session: its own command buffer, fence and staging
+//!   ([`Stream`]), and activation arenas. Ops record dispatches; `flush`
+//!   submits the batch, so a transcription is one submit plus the reads.
 
-use voxasr_core::ops::{s2_len, Act, Buf, DType, Ops, Weight};
-use crate::vkffi;
+use crate::ctx::{f32_bytes, f32_bytes_mut, Buffer, DeviceCtx, Stream, KERNEL_NAMES};
+use std::sync::Arc;
+use voxasr_core::ops::{s2_len, Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
 
-const K_GEMM_F16: u32 = 0;
-const K_GEMM_F32: u32 = 1;
+pub const K_GEMM_F16: u32 = 0;
+pub const K_GEMM_F32: u32 = 1;
 const K_LAYERNORM: u32 = 2;
 const K_GLU: u32 = 3;
 const K_DWCONV1D: u32 = 4;
@@ -16,6 +25,9 @@ const K_CONV2D: u32 = 6;
 const K_DWCONV2D: u32 = 7;
 const K_GEMM_REDUCE: u32 = 8;
 const K_ATTENTION_LONG: u32 = 9;
+pub const K_GEMV_F16: u32 = 10;
+pub const K_DEC_STEP: u32 = 11;
+pub const K_ARGMAX: u32 = 12;
 const ATT_SHORT_T: usize = 1024;
 const K_GEMM_SMALL16: u32 = 13;
 const K_GEMM_SMALL32: u32 = 14;
@@ -30,205 +42,152 @@ const K_GEMM_BIG8: u32 = 18;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
-const CHUNK_BYTES: u64 = 512 << 20;
-const ATT_MAX_T: usize = 6144;
+const CHUNK_BYTES: u64 = 64 << 20;
+pub const ATT_MAX_T: usize = 6144;
+/// Whether matmul takes Q8_0 weights.
+pub const Q8_MATMUL: bool = false;
+/// Bytes at the end of a session's staging buffer kept for the decoder.
+pub const DECODE_STAGING: u64 = 64 << 10;
 
-struct WeightLoc {
-    addr: u64,
-}
-
-pub struct VkOps {
-    pub(crate) h: u64,
-    chunk_id: u32,
-    chunk_addr: u64,
-    chunk_used: u64,
-    chunk_size: u64,
-    weights: Vec<WeightLoc>,
-    bufs: Vec<(u32, u64)>, // (vk buffer id, address)
-    recording: bool,
-    scratch: Option<(u32, u64, usize)>, // split-K partials: (vk id, address, floats)
-    /// The model file's tensor data, resident: (address, file offset it starts at, bytes).
-    bulk: Option<(u64, usize, usize)>,
-    pub gpu_ns: i64,
-    pub dispatches: usize,
-}
-
-fn text(buf: Vec<u8>) -> String {
-    match String::from_utf8(buf) {
-        Ok(s) => s,
-        Err(_) => String::from("?"),
-    }
-}
-
-fn push_addr(p: &mut Vec<u32>, a: u64) {
+pub(crate) fn push_addr(p: &mut Vec<u32>, a: u64) {
     p.push((a & 0xffff_ffff) as u32);
     p.push((a >> 32) as u32);
 }
 
-fn big_m() -> usize {
-    match std::env::var("VOXASR_BIG_M") {
-        Ok(v) => v.parse().unwrap_or(128),
-        Err(_) => 128,
-    }
-}
-
-fn big_tn() -> usize {
-    match std::env::var("VOXASR_BIG_TN") {
-        Ok(v) => v.parse().unwrap_or(4),
-        Err(_) => 4,
-    }
-}
-
-fn small_target() -> usize {
-    match std::env::var("VOXASR_SMALL_TARGET") {
-        Ok(v) => v.parse().unwrap_or(256),
-        Err(_) => 256,
-    }
+fn env_usize(k: &str, d: usize) -> usize {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
 fn ceil_div(a: usize, b: usize) -> u32 {
     ((a + b - 1) / b) as u32
 }
 
-impl VkOps {
-    pub fn new(index: u32) -> Result<VkOps, String> {
-        let h = vkffi::open(index);
-        if h == 0 {
-            let mut buf = vec![0u8; 512];
-            let n = vkffi::open_error(&mut buf);
-            buf.truncate(n);
-            return Err(format!("Vulkan device {}: {}", index, text(buf)));
-        }
-        Ok(VkOps { h, chunk_id: 0, chunk_addr: 0, chunk_used: 0, chunk_size: 0, weights: Vec::new(), bufs: Vec::new(), recording: false, scratch: None, bulk: None, gpu_ns: 0, dispatches: 0 })
-    }
+/// Every weight's device address (and its dtype-specific layout), plus the
+/// buffers that hold them.
+pub struct VkWeights {
+    addrs: Vec<u64>,
+    _bulk: Option<Buffer>,
+    _chunks: Vec<Buffer>,
+}
 
-    /// Upload bytes [start, start + len) of the file at `path` into one
-    /// resident buffer; weight_in_file then hands out views of it.
-    pub fn load_bulk(&mut self, path: &str, start: usize, len: usize) -> Result<(), String> {
-        let id = vkffi::alloc(self.h, len as u64);
-        if id == 0 {
-            return Err(String::from("cannot allocate the weight buffer"));
-        }
-        if vkffi::file_to_buffer(self.h, path, start as u64, len as u64, id, 0) != 0 {
-            let mut buf = vec![0u8; 512];
-            let n = vkffi::error(self.h, &mut buf);
-            buf.truncate(n);
-            return Err(format!("loading weights: {}", text(buf)));
-        }
-        self.bulk = Some((vkffi::address(self.h, id), start, len));
-        Ok(())
-    }
-
-    pub(crate) fn fail(&self, what: &str) -> ! {
-        let mut buf = vec![0u8; 512];
-        let n = vkffi::error(self.h, &mut buf);
-        buf.truncate(n);
-        panic!("vulkan {}: {}", what, text(buf));
-    }
-
-    /// Reserve `bytes` (256-aligned) of weight memory, returning (buffer id, offset, address).
-    fn reserve(&mut self, bytes: u64) -> (u32, u64, u64) {
-        let need = (bytes + 255) / 256 * 256;
-        if self.chunk_id == 0 || self.chunk_used + need > self.chunk_size {
-            let size = if need > CHUNK_BYTES { need } else { CHUNK_BYTES };
-            let id = vkffi::alloc(self.h, size);
-            if id == 0 {
-                self.fail("weight allocation");
-            }
-            self.chunk_id = id;
-            self.chunk_addr = vkffi::address(self.h, id);
-            self.chunk_used = 0;
-            self.chunk_size = size;
-        }
-        let off = self.chunk_used;
-        self.chunk_used += need;
-        (self.chunk_id, off, self.chunk_addr + off)
-    }
-
-    pub(crate) fn waddr(&self, w: &Weight) -> u64 {
-        self.weights[w.id as usize].addr
-    }
-
-    pub(crate) fn baddr(&self, b: Buf) -> u64 {
-        self.bufs[b.id as usize].1 + (b.off as u64) * 4
-    }
-
-    /// The voxvk id of an activation buffer.
-    pub(crate) fn vk_id(&self, b: Buf) -> u32 {
-        self.bufs[b.id as usize].0
-    }
-
-    pub(crate) fn begin_batch(&mut self) {
-        if !self.recording {
-            if vkffi::begin(self.h) != 0 {
-                self.fail("begin");
-            }
-            self.recording = true;
-        }
-    }
-
-    /// Record a copy between a buffer and the staging area in the open batch.
-    pub(crate) fn record_copy(&mut self, to_host: bool, b: Buf, staging_offset: u64, floats: usize) {
-        self.begin_batch();
-        let id = self.vk_id(b);
-        if vkffi::copy(self.h, if to_host { 1 } else { 0 }, id, (b.off * 4) as u64, staging_offset, (floats * 4) as u64) != 0 {
-            self.fail("copy");
-        }
-    }
-
-    pub(crate) fn dispatch(&mut self, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32) {
-        if !self.recording {
-            if vkffi::begin(self.h) != 0 {
-                self.fail("begin");
-            }
-            self.recording = true;
-        }
-        if vkffi::dispatch(self.h, kernel, push, gx, gy, gz) != 0 {
-            self.fail("dispatch");
-        }
-        self.dispatches += 1;
+impl VkWeights {
+    pub fn addr(&self, w: &Weight) -> u64 {
+        self.addrs[w.id as usize]
     }
 }
 
-impl Ops for VkOps {
-    fn name(&self) -> String {
-        String::from("vulkan")
+/// Builds [`VkWeights`] on a device.
+pub struct VkLoader {
+    ctx: Arc<DeviceCtx>,
+    stream: Stream,
+    addrs: Vec<u64>,
+    bulk: Option<(Buffer, usize, usize)>,
+    chunks: Vec<Buffer>,
+    chunk_used: u64,
+}
+
+impl VkLoader {
+    pub fn new(ctx: &Arc<DeviceCtx>) -> Result<VkLoader, EngineError> {
+        Ok(VkLoader { ctx: ctx.clone(), stream: Stream::new(ctx, 64 << 20)?, addrs: Vec::new(), bulk: None, chunks: Vec::new(), chunk_used: 0 })
     }
 
-    fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Weight {
-        assert!(cols % 2 == 0, "f16 weights need an even row length");
-        let mut total: u64 = 0;
-        for part in parts {
-            total += part.len() as u64;
+    pub fn ctx(&self) -> &Arc<DeviceCtx> {
+        &self.ctx
+    }
+
+    /// Upload bytes `[start, start + len)` of the file at `path` into one
+    /// resident buffer; `weight_in_file` then hands out views of it.
+    pub fn load_bulk(&mut self, path: &str, start: usize, len: usize) -> Result<(), String> {
+        let buf = self.ctx.buffer(len as u64, false).map_err(|e| format!("weight buffer: {}", e))?;
+        self.stream.file_to_buffer(path, start as u64, len as u64, &buf, 0).map_err(|e| format!("loading weights: {}", e))?;
+        self.bulk = Some((buf, start, len));
+        Ok(())
+    }
+
+    pub fn finish(self) -> Arc<VkWeights> {
+        Arc::new(VkWeights { addrs: self.addrs, _bulk: self.bulk.map(|b| b.0), _chunks: self.chunks })
+    }
+
+    /// Reserve `bytes` (256-aligned) of chunk memory: (chunk index, offset).
+    fn reserve(&mut self, bytes: u64) -> Result<(usize, u64), EngineError> {
+        let need = (bytes + 255) / 256 * 256;
+        let fits = match self.chunks.last() {
+            Some(c) => self.chunk_used + need <= c.size,
+            None => false,
+        };
+        if !fits {
+            let size = need.max(CHUNK_BYTES);
+            self.chunks.push(self.ctx.buffer(size, false)?);
+            self.chunk_used = 0;
         }
-        assert!(total == (rows * cols * 2) as u64, "weight_f16: size mismatch");
-        let (id, off, addr) = self.reserve(total);
+        let off = self.chunk_used;
+        self.chunk_used += need;
+        Ok((self.chunks.len() - 1, off))
+    }
+
+    fn upload(&mut self, parts: &[&[u8]], rows: usize, cols: usize, dtype: DType) -> Result<Weight, EngineError> {
+        let total: u64 = parts.iter().map(|p| p.len() as u64).sum();
+        let (ci, off) = self.reserve(total)?;
         let mut at = off;
         for part in parts {
-            if vkffi::write(self.h, id, at, part) != 0 {
-                self.fail("weight upload");
-            }
+            let chunk = &self.chunks[ci];
+            self.stream.write(chunk, at, part)?;
             at += part.len() as u64;
         }
-        let wid = self.weights.len() as u32;
-        self.weights.push(WeightLoc { addr });
-        Weight { id: wid, rows, cols, dtype: DType::F16 }
+        let id = self.addrs.len() as u32;
+        self.addrs.push(self.chunks[ci].addr + off);
+        Ok(Weight { id, rows, cols, dtype })
     }
+}
 
-    fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Weight {
-        assert!(data.len() == rows * cols, "weight_f32: size mismatch");
-        let (id, off, addr) = self.reserve((data.len() * 4) as u64);
-        if vkffi::write_f32(self.h, id, off, data) != 0 {
-            self.fail("weight upload");
+/// Q8_0 rows (ggml blocks) as the shaders read them: `rows * cols` int8
+/// values, row-major, then `rows * cols / 32` f16 scales.
+fn repack_q8(parts: &[&[u8]], rows: usize, cols: usize) -> Vec<u8> {
+    let nb = rows * cols / 32;
+    let mut out = vec![0u8; rows * cols + nb * 2];
+    let mut b = 0;
+    for part in parts {
+        for blk in part.chunks_exact(34) {
+            out[b * 32..b * 32 + 32].copy_from_slice(&blk[2..34]);
+            out[rows * cols + 2 * b] = blk[0];
+            out[rows * cols + 2 * b + 1] = blk[1];
+            b += 1;
         }
-        let wid = self.weights.len() as u32;
-        self.weights.push(WeightLoc { addr });
-        Weight { id: wid, rows, cols, dtype: DType::F32 }
+    }
+    out
+}
+
+impl WeightSink for VkLoader {
+    fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if cols % 2 != 0 || total != rows * cols * 2 {
+            return Err(EngineError::Failed(String::from("weight_f16: size mismatch")));
+        }
+        self.upload(parts, rows, cols, DType::F16)
     }
 
-    fn weight_in_file(&mut self, file_offset: usize, rows: usize, cols: usize) -> Option<Weight> {
-        let (addr, start, len) = match self.bulk {
-            Some(b) => b,
+    fn weight_f32(&mut self, data: &[f32], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        if data.len() != rows * cols {
+            return Err(EngineError::Failed(String::from("weight_f32: size mismatch")));
+        }
+        self.upload(&[f32_bytes(data)], rows, cols, DType::F32)
+    }
+
+    fn weight_q8_0(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if cols % 32 != 0 || total != rows * cols / 32 * 34 {
+            return Err(EngineError::Failed(String::from("weight_q8_0: size mismatch")));
+        }
+        let packed = repack_q8(parts, rows, cols);
+        self.upload(&[&packed], rows, cols, DType::Q8_0)
+    }
+
+    fn weight_in_file(&mut self, file_offset: usize, rows: usize, cols: usize, dtype: DType) -> Option<Weight> {
+        if dtype != DType::F16 {
+            return None;
+        }
+        let (addr, start, len) = match &self.bulk {
+            Some((b, s, l)) => (b.addr, *s, *l),
             None => return None,
         };
         if file_offset < start || !voxasr_core::extents::range_fits(len as u64, (file_offset - start) as u64, (rows * cols * 2) as u64) {
@@ -237,60 +196,214 @@ impl Ops for VkOps {
         if cols % 8 != 0 || (file_offset - start) % 16 != 0 {
             return None;
         }
-        let wid = self.weights.len() as u32;
-        self.weights.push(WeightLoc { addr: addr + (file_offset - start) as u64 });
-        Some(Weight { id: wid, rows, cols, dtype: DType::F16 })
+        let id = self.addrs.len() as u32;
+        self.addrs.push(addr + (file_offset - start) as u64);
+        Some(Weight { id, rows, cols, dtype: DType::F16 })
+    }
+}
+
+/// A Vulkan session.
+pub struct VkOps {
+    // First, so it is dropped (and waits for its last submission) before the
+    // buffers below are freed.
+    stream: Stream,
+    ctx: Arc<DeviceCtx>,
+    pub weights: Arc<VkWeights>,
+    bufs: Vec<Option<Buffer>>,
+    arenas: Vec<Vec<u32>>,
+    /// Split-K partials.
+    scratch: Option<Buffer>,
+    /// The first failure while recording, returned by the next flush or read.
+    error: Option<EngineError>,
+    pub gpu_ns: i64,
+    pub dispatches: usize,
+    big_m: usize,
+    big_tn: usize,
+    small_target: usize,
+}
+
+impl VkOps {
+    pub fn new(ctx: &Arc<DeviceCtx>, weights: Arc<VkWeights>) -> Result<VkOps, EngineError> {
+        Ok(VkOps {
+            stream: Stream::new(ctx, 1 << 20)?,
+            ctx: ctx.clone(),
+            weights,
+            bufs: Vec::new(),
+            arenas: Vec::new(),
+            scratch: None,
+            error: None,
+            gpu_ns: 0,
+            dispatches: 0,
+            big_m: env_usize("VOXASR_BIG_M", 128),
+            big_tn: env_usize("VOXASR_BIG_TN", 4),
+            small_target: env_usize("VOXASR_SMALL_TARGET", 256),
+        })
     }
 
-    fn weights_done(&mut self) {}
-
-    fn buffer(&mut self, len: usize) -> Buf {
-        let id = vkffi::alloc(self.h, (len * 4) as u64);
-        if id == 0 {
-            self.fail("buffer allocation");
-        }
-        let addr = vkffi::address(self.h, id);
-        let bid = self.bufs.len() as u32;
-        self.bufs.push((id, addr));
-        Buf { id: bid, len, off: 0 }
+    pub fn ctx(&self) -> &Arc<DeviceCtx> {
+        &self.ctx
     }
 
-    fn write(&mut self, b: Buf, data: &[f32]) {
-        assert!(data.len() <= b.len);
-        if self.recording {
-            self.flush();
-        }
-        if vkffi::write_f32(self.h, self.bufs[b.id as usize].0, 0, data) != 0 {
-            self.fail("write");
+    /// The fence timeout the last submission used, in ns.
+    pub fn last_timeout_ns(&self) -> u64 {
+        self.stream.last_timeout_ns
+    }
+
+    /// Make the staging buffer hold `bytes` for uploads plus the decoder's
+    /// area at its end.
+    pub fn ensure_staging(&mut self, bytes: u64) -> Result<(), EngineError> {
+        self.stream.ensure_staging(bytes + DECODE_STAGING)
+    }
+
+    /// Byte offset of the decoder's staging area.
+    pub fn decode_staging(&self) -> u64 {
+        self.stream.staging.size - DECODE_STAGING
+    }
+
+    pub fn stage_write(&mut self, offset: u64, data: &[f32]) -> Result<(), EngineError> {
+        self.stream.staging.host_write(offset, f32_bytes(data))
+    }
+
+    pub fn stage_read(&self, offset: u64, out: &mut [f32]) -> Result<(), EngineError> {
+        self.stream.staging.host_read(offset, f32_bytes_mut(out))
+    }
+
+    fn keep(&mut self, r: Result<(), EngineError>) {
+        if let Err(e) = r {
+            if self.error.is_none() {
+                self.error = Some(e);
+            }
         }
     }
 
-    fn upload(&mut self, b: Buf, data: &[f32]) {
-        assert!(data.len() <= b.len && data.len() * 4 <= (60 << 20), "upload too large for staging");
-        if self.recording {
-            self.flush();
+    fn buffer_of(&self, b: Buf) -> Option<&Buffer> {
+        self.bufs.get(b.id as usize).and_then(|o| o.as_ref())
+    }
+
+    pub fn waddr(&self, w: &Weight) -> u64 {
+        self.weights.addr(w)
+    }
+
+    pub fn baddr(&self, b: Buf) -> u64 {
+        match self.buffer_of(b) {
+            Some(buf) => buf.addr + (b.off as u64) * 4,
+            None => 0,
         }
-        if vkffi::stage_write(self.h, 0, data) != 0 {
-            self.fail("stage write");
+    }
+
+    /// Record a copy between a buffer and staging in the open batch.
+    pub fn record_copy(&mut self, to_host: bool, b: Buf, staging_offset: u64, floats: usize) {
+        let r = match self.bufs.get(b.id as usize).and_then(|o| o.as_ref()) {
+            Some(buf) => self.stream.copy(to_host, buf, (b.off * 4) as u64, staging_offset, (floats * 4) as u64),
+            None => Err(EngineError::Failed(String::from("copy: freed buffer"))),
+        };
+        self.keep(r);
+    }
+
+    pub fn dispatch(&mut self, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32, macs: f64) {
+        if self.error.is_some() {
+            return;
         }
+        let r = self.stream.dispatch(kernel, push, [gx, gy, gz], macs);
+        self.keep(r);
+        self.dispatches += 1;
+    }
+
+    /// Fail with the kept error, if any.
+    fn take_error(&mut self) -> Result<(), EngineError> {
+        match self.error.take() {
+            Some(e) => {
+                // Drop what was recorded with it.
+                if self.stream.recording() {
+                    let _ = self.stream.submit();
+                }
+                Err(e)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl Ops for VkOps {
+    fn name(&self) -> String {
+        format!("vulkan:{} ({})", self.ctx.desc.index, self.ctx.desc.name)
+    }
+
+    fn arena_create(&mut self) -> ArenaId {
+        self.arenas.push(Vec::new());
+        (self.arenas.len() - 1) as ArenaId
+    }
+
+    fn buffer(&mut self, arena: ArenaId, len: usize) -> Result<Buf, EngineError> {
+        let b = self.ctx.buffer((len * 4) as u64, false)?;
+        let id = self.bufs.len() as u32;
+        self.bufs.push(Some(b));
+        match self.arenas.get_mut(arena as usize) {
+            Some(a) => a.push(id),
+            None => return Err(EngineError::Failed(String::from("buffer: no such arena"))),
+        }
+        Ok(Buf { id, len, off: 0 })
+    }
+
+    fn arena_free(&mut self, arena: ArenaId) {
+        if self.stream.recording() {
+            // Nothing recorded may still use these buffers when they go.
+            let r = self.flush();
+            self.keep(r);
+        }
+        if let Some(a) = self.arenas.get_mut(arena as usize) {
+            for id in a.drain(..) {
+                self.bufs[id as usize] = None;
+            }
+        }
+    }
+
+    fn write(&mut self, b: Buf, data: &[f32]) -> Result<(), EngineError> {
+        if data.len() > b.len {
+            return Err(EngineError::Failed(String::from("write: too long")));
+        }
+        self.flush()?;
+        let Some(buf) = self.bufs.get(b.id as usize).and_then(|o| o.as_ref()) else {
+            return Err(EngineError::Failed(String::from("write: freed buffer")));
+        };
+        self.stream.write(buf, (b.off * 4) as u64, f32_bytes(data))
+    }
+
+    fn upload(&mut self, b: Buf, data: &[f32]) -> Result<(), EngineError> {
+        if data.len() > b.len {
+            return Err(EngineError::Failed(String::from("upload: too long")));
+        }
+        if (data.len() as u64) * 4 + DECODE_STAGING > self.stream.staging.size {
+            return self.write(b, data);
+        }
+        self.flush()?;
+        self.stream.staging.host_write(0, f32_bytes(data))?;
         self.record_copy(false, b, 0, data.len());
+        Ok(())
     }
 
-    fn read(&mut self, b: Buf, out: &mut [f32]) {
-        assert!(out.len() <= b.len);
-        if self.recording {
-            self.flush();
+    fn read(&mut self, b: Buf, out: &mut [f32]) -> Result<(), EngineError> {
+        if out.len() > b.len {
+            return Err(EngineError::Failed(String::from("read: too long")));
         }
-        if vkffi::read_f32(self.h, self.bufs[b.id as usize].0, 0, out) != 0 {
-            self.fail("read");
-        }
+        self.flush()?;
+        let Some(buf) = self.bufs.get(b.id as usize).and_then(|o| o.as_ref()) else {
+            return Err(EngineError::Failed(String::from("read: freed buffer")));
+        };
+        self.stream.read(buf, (b.off * 4) as u64, f32_bytes_mut(out))
     }
 
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
         let n = w.rows;
         let k = w.cols;
-        assert!(voxasr_core::extents::gemm_fits(x.len, out.len, m, k, n), "matmul: buffer too small");
-        assert!(m > 0 && k > 0 && k % 8 == 0, "matmul: K must be a positive multiple of 8");
+        if !voxasr_core::extents::gemm_fits(x.len, out.len, m, k, n) || m == 0 || k % 8 != 0 {
+            self.keep(Err(EngineError::Failed(format!("matmul: bad shape m={} k={} n={}", m, k, n))));
+            return;
+        }
+        if w.dtype == DType::Q8_0 {
+            self.keep(Err(EngineError::Unsupported(String::from("Q8_0 matmul on Vulkan"))));
+            return;
+        }
         let mut flags: u32 = match act {
             Act::None => 0,
             Act::Relu => 2,
@@ -311,8 +424,8 @@ impl Ops for VkOps {
             flags |= 8;
         }
         let small = w.dtype == DType::F16 && m <= SMALL_M;
-        let big = w.dtype == DType::F16 && m >= big_m();
-        let big_tn = big_tn();
+        let big = w.dtype == DType::F16 && m >= self.big_m;
+        let big_tn = self.big_tn;
         let (col_tile, row_tile, k_quantum) = if small {
             (64, m, 128)
         } else if big {
@@ -321,43 +434,38 @@ impl Ops for VkOps {
             (64, 64, 32)
         };
         let groups = ceil_div(n, col_tile) as usize * ceil_div(m, row_tile) as usize;
-        let target = if small { small_target() } else { TARGET_GROUPS };
+        let target = if small { self.small_target } else { TARGET_GROUPS };
         let mut splits = 1;
         if groups < target {
-            splits = (target + groups - 1) / groups;
-            if splits > k / (2 * k_quantum) {
-                splits = k / (2 * k_quantum);
-            }
-            if splits < 1 {
-                splits = 1;
-            }
+            splits = ((target + groups - 1) / groups).min(k / (2 * k_quantum)).max(1);
         }
         let kchunk = ((k + splits - 1) / splits + k_quantum - 1) / k_quantum * k_quantum;
-
         let splits = (k + kchunk - 1) / kchunk;
         if splits > 1 {
-            let need = splits * m * n;
-            let grow = match self.scratch {
-                Some((_, _, have)) => have < need,
+            let need = (splits * m * n * 4) as u64;
+            let grow = match &self.scratch {
+                Some(s) => s.size < need,
                 None => true,
             };
             if grow {
-                if self.recording {
-                    self.flush();
+                if self.stream.recording() {
+                    if let Err(e) = self.flush() {
+                        self.keep(Err(e));
+                        return;
+                    }
                 }
-                let id = vkffi::alloc(self.h, (need * 4) as u64);
-                if id == 0 {
-                    self.fail("scratch allocation");
+                match self.ctx.buffer(need, false) {
+                    Ok(b) => self.scratch = Some(b),
+                    Err(e) => {
+                        self.keep(Err(e));
+                        return;
+                    }
                 }
-                self.scratch = Some((id, vkffi::address(self.h, id), need));
             }
             // The partial pass writes raw sums to the scratch buffer.
-            let scratch_addr = match self.scratch {
-                Some((_, a, _)) => a,
-                None => 0,
-            };
-            p[4] = (scratch_addr & 0xffff_ffff) as u32;
-            p[5] = (scratch_addr >> 32) as u32;
+            let sa = self.scratch.as_ref().map(|s| s.addr).unwrap_or(0);
+            p[4] = (sa & 0xffff_ffff) as u32;
+            p[5] = (sa >> 32) as u32;
         }
         p.push(m as u32);
         p.push(n as u32);
@@ -368,9 +476,10 @@ impl Ops for VkOps {
         p.push(n as u32);
         p.push(kchunk as u32);
         p.push(accumulate.to_bits());
+        let macs = (m * n * k) as f64;
         if big {
             let kernel = if big_tn == 8 { K_GEMM_BIG8 } else { K_GEMM_BIG4 };
-            self.dispatch(kernel, &p, ceil_div(n, 16 * big_tn), ceil_div(m, 128), splits as u32);
+            self.dispatch(kernel, &p, ceil_div(n, 16 * big_tn), ceil_div(m, 128), splits as u32, macs);
         } else if small {
             let kernel = if m <= 16 {
                 K_GEMM_SMALL16
@@ -379,13 +488,10 @@ impl Ops for VkOps {
             } else {
                 K_GEMM_SMALL64
             };
-            self.dispatch(kernel, &p, ceil_div(n, 64), 1, splits as u32);
+            self.dispatch(kernel, &p, ceil_div(n, 64), 1, splits as u32, macs);
         } else {
-            let kernel = match w.dtype {
-                DType::F16 => K_GEMM_F16,
-                DType::F32 => K_GEMM_F32,
-            };
-            self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32);
+            let kernel = if w.dtype == DType::F16 { K_GEMM_F16 } else { K_GEMM_F32 };
+            self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32, macs);
         }
         if splits > 1 {
             let mut r: Vec<u32> = Vec::with_capacity(12);
@@ -400,13 +506,16 @@ impl Ops for VkOps {
             r.push(flags);
             r.push(n as u32);
             r.push(accumulate.to_bits());
-            self.dispatch(K_GEMM_REDUCE, &r, ceil_div(m * n, 256), 1, 1);
+            self.dispatch(K_GEMM_REDUCE, &r, ceil_div(m * n, 256), 1, 1, (m * n * splits) as f64);
         }
     }
 
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32) {
-        assert!(voxasr_core::extents::fits(x.len, rows, cols) && voxasr_core::extents::fits(out.len, rows, cols));
-        assert!(gamma.rows * gamma.cols >= cols && beta.rows * beta.cols >= cols);
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, rows, cols) && fits(out.len, rows, cols) && gamma.rows * gamma.cols >= cols && beta.rows * beta.cols >= cols) {
+            self.keep(Err(EngineError::Failed(String::from("layer_norm: bad shape"))));
+            return;
+        }
         let mut p: Vec<u32> = Vec::with_capacity(11);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
@@ -415,22 +524,29 @@ impl Ops for VkOps {
         p.push(rows as u32);
         p.push(cols as u32);
         p.push(eps.to_bits());
-        self.dispatch(K_LAYERNORM, &p, rows as u32, 1, 1);
+        self.dispatch(K_LAYERNORM, &p, rows as u32, 1, 1, (rows * cols) as f64);
     }
 
     fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
-        assert!(voxasr_core::extents::fits(x.len, rows, 2 * cols) && voxasr_core::extents::fits(out.len, rows, cols));
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, rows, 2 * cols) && fits(out.len, rows, cols)) {
+            self.keep(Err(EngineError::Failed(String::from("glu: bad shape"))));
+            return;
+        }
         let mut p: Vec<u32> = Vec::with_capacity(6);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
         p.push(rows as u32);
         p.push(cols as u32);
-        self.dispatch(K_GLU, &p, ceil_div(rows * cols, 256), 1, 1);
+        self.dispatch(K_GLU, &p, ceil_div(rows * cols, 256), 1, 1, (rows * cols) as f64);
     }
 
     fn dwconv1d_bn_silu(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, scale: &Weight, shift: &Weight) {
-        assert!(voxasr_core::extents::fits(x.len, t, c) && voxasr_core::extents::fits(out.len, t, c));
-        assert!(w.rows == c && scale.rows * scale.cols >= c && shift.rows * shift.cols >= c);
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, t, c) && fits(out.len, t, c) && w.rows == c && scale.rows * scale.cols >= c && shift.rows * shift.cols >= c) {
+            self.keep(Err(EngineError::Failed(String::from("dwconv1d: bad shape"))));
+            return;
+        }
         let mut p: Vec<u32> = Vec::with_capacity(13);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
@@ -440,15 +556,20 @@ impl Ops for VkOps {
         p.push(t as u32);
         p.push(c as u32);
         p.push(w.cols as u32);
-        self.dispatch(K_DWCONV1D, &p, ceil_div(t * c, 256), 1, 1);
+        self.dispatch(K_DWCONV1D, &p, ceil_div(t * c, 256), 1, 1, (t * c * w.cols) as f64);
     }
 
     fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize) {
-        assert!(t <= ATT_MAX_T, "clip too long for the Vulkan attention kernel");
-        assert!(dk <= 256 && t > 0);
+        use voxasr_core::extents::fits;
         let d = heads * dk;
-        assert!(voxasr_core::extents::fits(qkv.len, t, 3 * d) && voxasr_core::extents::fits(pos.len, 2 * t - 1, d) && voxasr_core::extents::fits(out.len, t, d));
-        assert!(u.rows * u.cols >= d && v.rows * v.cols >= d);
+        if t == 0 || t > ATT_MAX_T || dk > 256 {
+            self.keep(Err(EngineError::Unsupported(format!("attention over {} frames (at most {})", t, ATT_MAX_T))));
+            return;
+        }
+        if !(fits(qkv.len, t, 3 * d) && fits(pos.len, 2 * t - 1, d) && fits(out.len, t, d) && u.rows * u.cols >= d && v.rows * v.cols >= d) {
+            self.keep(Err(EngineError::Failed(String::from("rel_attention: bad shape"))));
+            return;
+        }
         let mut p: Vec<u32> = Vec::with_capacity(13);
         push_addr(&mut p, self.baddr(qkv));
         push_addr(&mut p, self.baddr(pos));
@@ -458,18 +579,22 @@ impl Ops for VkOps {
         p.push(t as u32);
         p.push(heads as u32);
         p.push(dk as u32);
+        let macs = (3 * t * t * d) as f64;
         if dk == 128 && t >= FLASH_T {
-            self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1);
+            self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1, macs);
         } else {
             let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
-            self.dispatch(kernel, &p, t as u32, heads as u32, 1);
+            self.dispatch(kernel, &p, t as u32, heads as u32, 1, macs);
         }
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
+        use voxasr_core::extents::fits;
         let c = w.rows;
-        assert!(w.cols == 9 && bias.cols >= c);
-        assert!(voxasr_core::extents::fits(x.len, t_in, f_in) && voxasr_core::extents::fits(out.len, s2_len(t_in), s2_len(f_in) * c));
+        if !(w.cols == 9 && bias.cols >= c && fits(x.len, t_in, f_in) && fits(out.len, s2_len(t_in), s2_len(f_in) * c)) {
+            self.keep(Err(EngineError::Failed(String::from("conv2d_s2: bad shape"))));
+            return;
+        }
         let mut p: Vec<u32> = Vec::with_capacity(11);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
@@ -478,12 +603,16 @@ impl Ops for VkOps {
         p.push(t_in as u32);
         p.push(f_in as u32);
         p.push(c as u32);
-        self.dispatch(K_CONV2D, &p, ceil_div(s2_len(t_in) * s2_len(f_in) * c, 256), 1, 1);
+        let n = s2_len(t_in) * s2_len(f_in) * c;
+        self.dispatch(K_CONV2D, &p, ceil_div(n, 256), 1, 1, (n * 9) as f64);
     }
 
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
-        assert!(w.rows == c && w.cols == 9 && bias.cols >= c);
-        assert!(voxasr_core::extents::fits(x.len, t_in, f_in * c) && voxasr_core::extents::fits(out.len, s2_len(t_in), s2_len(f_in) * c));
+        use voxasr_core::extents::fits;
+        if !(w.rows == c && w.cols == 9 && bias.cols >= c && fits(x.len, t_in, f_in * c) && fits(out.len, s2_len(t_in), s2_len(f_in) * c)) {
+            self.keep(Err(EngineError::Failed(String::from("dwconv2d_s2: bad shape"))));
+            return;
+        }
         let mut p: Vec<u32> = Vec::with_capacity(11);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
@@ -492,41 +621,28 @@ impl Ops for VkOps {
         p.push(t_in as u32);
         p.push(f_in as u32);
         p.push(c as u32);
-        self.dispatch(K_DWCONV2D, &p, ceil_div(s2_len(t_in) * s2_len(f_in) * c, 256), 1, 1);
+        let n = s2_len(t_in) * s2_len(f_in) * c;
+        self.dispatch(K_DWCONV2D, &p, ceil_div(n, 256), 1, 1, (n * 9) as f64);
     }
 
-    fn flush(&mut self) {
-        if self.recording {
-            let ns = vkffi::submit(self.h);
-            self.recording = false;
-            if ns < 0 {
-                self.fail("submit");
-            }
-            self.gpu_ns += ns;
-        }
+    fn flush(&mut self) -> Result<(), EngineError> {
+        self.take_error()?;
+        let ns = self.stream.submit()?;
+        self.gpu_ns += ns;
+        Ok(())
     }
 
     fn take_profile(&mut self) -> String {
         let mut s = format!("  gpu {:.2} ms over {} dispatches\n", (self.gpu_ns as f64) / 1e6, self.dispatches);
-        let mut kt = vec![0u64; 64];
-        if vkffi::kernel_times(self.h, &mut kt) == 0 {
-            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_l", "gemv_f16", "dec_step", "argmax", "gemm_small16", "gemm_small32", "gemm_small64", "attention_flash", "gemm_big4", "gemm_big8"];
-            let mut k = 0;
-            while k < names.len() {
-                if kt[2 * k + 1] > 0 {
-                    s.push_str(&format!("    {:<12} {:>8.2} ms {:>6} calls\n", names[k], (kt[2 * k] as f64) / 1e6, kt[2 * k + 1]));
+        if let Some((ns, calls)) = self.stream.take_kernel_times() {
+            for (k, name) in KERNEL_NAMES.iter().enumerate() {
+                if calls[k] > 0 {
+                    s.push_str(&format!("    {:<15} {:>8.2} ms {:>6} calls\n", name, (ns[k] as f64) / 1e6, calls[k]));
                 }
-                k += 1;
             }
         }
         self.gpu_ns = 0;
         self.dispatches = 0;
         s
-    }
-}
-
-impl Drop for VkOps {
-    fn drop(&mut self) {
-        vkffi::close(self.h);
     }
 }

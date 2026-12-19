@@ -6,7 +6,7 @@
 //! Per layer: x += 0.5 FF1(LN x); x += MHSA_relpos(LN x); x += Conv(LN x);
 //! x += 0.5 FF2(LN x); x = LN x.
 
-use crate::ops::{s2_len, Act, Buf, Ops, Weight};
+use crate::ops::{s2_len, Act, ArenaId, Buf, EngineError, Ops, Weight};
 
 pub struct Norm {
     pub gamma: Weight,
@@ -68,6 +68,8 @@ pub struct Encoder {
 
 /// Activation buffers for every length up to `cap_mel` mel frames.
 pub struct Plan {
+    /// The arena that holds every buffer below.
+    pub arena: ArenaId,
     pub cap_mel: usize,
     pub mel: Buf,
     pub s1: Buf,
@@ -109,7 +111,8 @@ pub fn rel_positions(t: usize, d: usize, out: &mut [f32]) {
 }
 
 impl Encoder {
-    pub fn plan(&self, ops: &mut dyn Ops, cap_mel: usize) -> Plan {
+    /// Buffers for clips up to `cap_mel` frames, in a new arena of `ops`.
+    pub fn plan(&self, ops: &mut dyn Ops, cap_mel: usize) -> Result<Plan, EngineError> {
         let c = self.sub.channels;
         let f1 = s2_len(self.n_mels);
         let f2 = s2_len(f1);
@@ -122,24 +125,32 @@ impl Encoder {
         if 3 * d > wide {
             wide = 3 * d;
         }
-        Plan {
-            cap_mel,
-            mel: ops.buffer(cap_mel * self.n_mels),
-            s1: ops.buffer(t1 * f1 * c),
-            s2a: ops.buffer(t2 * f2 * c),
-            s2b: ops.buffer(t2 * f2 * c),
-            s3a: ops.buffer(t * f3 * c),
-            s3b: ops.buffer(t * f3 * c),
-            x: ops.buffer(t * d),
-            x2: ops.buffer(t * d),
-            h: ops.buffer(t * d),
-            big: ops.buffer(t * wide),
-            pos_in: ops.buffer((2 * t - 1) * d),
-            pos_p: ops.buffer((2 * t - 1) * d),
-            att: ops.buffer(t * d),
-            glu: ops.buffer(t * d),
-            cv: ops.buffer(t * d),
+        let a = ops.arena_create();
+        let plan = (|| -> Result<Plan, EngineError> {
+            Ok(Plan {
+                arena: a,
+                cap_mel,
+                mel: ops.buffer(a, cap_mel * self.n_mels)?,
+                s1: ops.buffer(a, t1 * f1 * c)?,
+                s2a: ops.buffer(a, t2 * f2 * c)?,
+                s2b: ops.buffer(a, t2 * f2 * c)?,
+                s3a: ops.buffer(a, t * f3 * c)?,
+                s3b: ops.buffer(a, t * f3 * c)?,
+                x: ops.buffer(a, t * d)?,
+                x2: ops.buffer(a, t * d)?,
+                h: ops.buffer(a, t * d)?,
+                big: ops.buffer(a, t * wide)?,
+                pos_in: ops.buffer(a, (2 * t - 1) * d)?,
+                pos_p: ops.buffer(a, (2 * t - 1) * d)?,
+                att: ops.buffer(a, t * d)?,
+                glu: ops.buffer(a, t * d)?,
+                cv: ops.buffer(a, t * d)?,
+            })
+        })();
+        if plan.is_err() {
+            ops.arena_free(a);
         }
+        plan
     }
 
     /// Queue the encoder for `n_mel` frames already written to `plan.mel`.

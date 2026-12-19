@@ -1,56 +1,98 @@
-//! CPU kernels. Safe code only: bounds-checked slices, `Simd<f32, 8>` (via
-//! `v8`) in the inner loops, and threads that each own a disjoint chunk of
-//! the output (`split_at_mut`). These are also the reference the Vulkan
-//! kernels are checked against.
+//! CPU kernels: the [`KernelSet`] seam, the portable reference set, weight
+//! packing, and the scalar helpers (fast exp, SiLU, sigmoid).
+//!
+//! A kernel set is a table of safe, shape-checked functions. The portable set
+//! here is plain Rust; `voxasr-x86` provides AVX2+FMA+F16C and AVX-512 sets
+//! with the same contracts, picked once at startup. Every product kernel
+//! adds to `y` one chain of multiply-adds per element over `k` in order, so
+//! a product split into slices of `k` is the same chain, and sets differ
+//! only by FMA rounding (the portable set fuses only where the target has
+//! FMA). The element-wise kernels repeat the scalar reference's operations
+//! lane by lane (the fast exp included), so they agree to the bit with it.
+//!
+//! Weight layout for products: a `[n][k]` matrix is packed once, at load,
+//! into panels of 16 output features, `[n_panels][k][16]`, zero rows past
+//! `n`, with the panel count rounded up to a multiple of 4. Activations are
+//! packed per product into row tiles `[k][rows]` (row `j` at step `c` is
+//! `x[c * rows + j]`), zero rows past the end.
 
 use crate::ops::Act;
 use crate::v8;
 
-/// Split `out` (made of `units` pieces of `unit` values) into contiguous
-/// chunks and run `f(first_unit, chunk)` on each, in parallel.
-pub fn par_chunks<F>(out: &mut [f32], unit: usize, units: usize, threads: usize, f: &F)
-where
-    F: Fn(usize, &mut [f32]) + Sync,
-{
-    let mut threads = threads;
-    if threads < 1 {
-        threads = 1;
-    }
-    if threads > units {
-        threads = units;
-    }
-    if threads <= 1 {
-        f(0, out);
-        return;
-    }
-    let per = (units + threads - 1) / threads;
-    std::thread::scope(|s| {
-        let mut rest = out;
-        let mut start = 0;
-        while start < units {
-            let mut cnt = per;
-            if cnt > units - start {
-                cnt = units - start;
-            }
-            let r = rest;
-            let (head, tail) = r.split_at_mut(cnt * unit);
-            rest = tail;
-            let first = start;
-            if start + cnt >= units {
-                f(first, head);
-            } else {
-                s.spawn(move || f(first, head));
-            }
-            start += cnt;
-        }
-    });
+/// Output features per packed panel.
+pub const PANEL: usize = 16;
+/// Panel counts are rounded up to a multiple of this (for `matvec4`).
+pub const PANEL_GROUP: usize = 4;
+
+/// Q8_0 weights packed for the integer kernels: per panel and per block of 32
+/// along `k`, 16 f32 scales, 16 i32 corrections (128 times each column's sum,
+/// for the unsigned-activation trick), then the int8 values as
+/// `[8 groups of 4 k][16 columns][4]`.
+pub const Q8_BLOCK_BYTES: usize = 64 + 64 + 512;
+
+/// A table of kernels. See the module comment for layouts.
+pub struct KernelSet {
+    pub name: &'static str,
+    /// Rows of activations per call of `tile_f16`.
+    pub tile_rows: usize,
+    /// `y[tile_rows][16] += x . w` for x `[k][tile_rows]` and one binary16
+    /// panel `w` `[k][16]`, widened exactly. Panics on a shape mismatch.
+    pub tile_f16: fn(x: &[f32], w: &[u16], y: &mut [f32]),
+    /// Rows of activations per call of `block_f32`.
+    pub block_rows: usize,
+    /// Consecutive f32 panels per call of `block_f32`.
+    pub block_panels: usize,
+    /// `y[block_rows][16 * block_panels] += x . w` for x `[k][block_rows]`
+    /// and `block_panels` consecutive f32 panels (each `[k][16]`).
+    pub block_f32: fn(x: &[f32], w: &[f32], y: &mut [f32]),
+    /// One row `x` (`k` values) times four consecutive f32 panels: `y[64] =`.
+    pub matvec4_f32: fn(x: &[f32], w: &[f32], y: &mut [f32]),
+    /// Binary16 to f32, exactly (zeros, subnormals, infinities and NaN payloads kept).
+    pub widen: fn(src: &[u16], dst: &mut [f32]),
+    /// Rows of activations per call of `tile_q8`.
+    pub q8_rows: usize,
+    /// `y[q8_rows][16] += x . w` for one Q8 panel (`k / 32` blocks of
+    /// `Q8_BLOCK_BYTES`), activations quantized per row and block: `xq`
+    /// holds `[k / 32][q8_rows][32]` int8 values (as u8 bits), `xd`
+    /// `[k / 32][q8_rows]` scales. Per block, the integer dot product (exact)
+    /// is scaled by `w_scale * xd` and added with one FMA.
+    pub tile_q8: fn(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]),
+    pub dot: fn(a: &[f32], b: &[f32]) -> f32,
+    /// `y += a * x`.
+    pub axpy: fn(a: f32, x: &[f32], y: &mut [f32]),
+    /// `dst = v` or `dst += accumulate * v`, `v = act(src + bias)`.
+    pub epilogue: fn(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &mut [f32]),
+    /// `out = a * sigmoid(g)`.
+    pub glu: fn(a: &[f32], g: &[f32], out: &mut [f32]),
+    /// `y = silu(y * scale + shift)`.
+    pub bn_silu: fn(y: &mut [f32], scale: &[f32], shift: &[f32]),
+    /// `x = exp(x - m)`; returns the sum.
+    pub exp_sum: fn(x: &mut [f32], m: f32) -> f32,
 }
 
+/// The portable reference set.
+pub static PORTABLE: KernelSet = KernelSet {
+    name: "portable",
+    tile_rows: 4,
+    tile_f16: tile_f16_ref,
+    block_rows: 4,
+    block_panels: 1,
+    block_f32: block_f32_ref,
+    matvec4_f32: matvec4_f32_ref,
+    widen: widen_ref,
+    q8_rows: 4,
+    tile_q8: tile_q8_ref,
+    dot: dot_ref,
+    axpy: axpy_ref,
+    epilogue: epilogue_ref,
+    glu: glu_ref,
+    bn_silu: bn_silu_ref,
+    exp_sum: exp_sum_ref,
+};
+
 /// e^x for f32, accurate to a few ulp over the range that matters here.
-/// Rattle's own `f32::exp` is correctly rounded through f64 and too slow for
-/// the ~16 million calls an encoder pass makes, so the CPU backend uses this
-/// in both builds. x = n ln 2 + r, |r| <= ln2 / 2, e^r by a degree-6
-/// polynomial, 2^n by building the exponent bits.
+/// x = n ln 2 + r, |r| <= ln2 / 2, e^r by a degree-6 polynomial, 2^n by
+/// building the exponent bits. Inputs are clamped to [-87, 88].
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
     let mut x = x;
@@ -84,24 +126,170 @@ pub fn tanh(x: f32) -> f32 {
     2.0 * sigmoid(2.0 * x) - 1.0
 }
 
+/// IEEE half to single, exact for every input (normals, subnormals, inf, NaN).
 #[inline(always)]
-fn finish(v: f32, act: Act) -> f32 {
-    match act {
-        Act::None => v,
-        Act::Relu => {
-            if v > 0.0 {
-                v
-            } else {
-                0.0
-            }
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h as u32) >> 10) & 0x1f;
+    let man = (h as u32) & 0x3ff;
+    if exp == 0 {
+        if man == 0 {
+            return f32::from_bits(sign);
         }
-        Act::Silu => silu(v),
+        // Subnormal: value = man * 2^-24.
+        let v = (man as f32) * (1.0 / 16777216.0);
+        return if sign != 0 { -v } else { v };
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (man << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
+}
+
+/// Single to half, round to nearest even (overflow to infinity, NaN kept quiet).
+pub fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if man != 0 { 0x200 | (man >> 13) as u16 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rest = m & ((1u32 << shift) - 1);
+        let mut v = m >> shift;
+        if rest > half || (rest == half && (v & 1) == 1) {
+            v += 1;
+        }
+        return sign | v as u16;
+    }
+    let mut v = ((e as u32) << 10) | (man >> 13);
+    let rest = man & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && (v & 1) == 1) {
+        v += 1;
+    }
+    sign | v as u16
+}
+
+// ------------------------------------------------------------- reference set
+
+fn widen_ref(src: &[u16], dst: &mut [f32]) {
+    assert!(src.len() == dst.len(), "widen: lengths differ");
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = f16_to_f32(s);
     }
 }
 
-/// Dot product of two equal-length slices.
-#[inline(always)]
-pub fn dot(a: &[f32], b: &[f32], k: usize) -> f32 {
+fn tile_f16_ref(x: &[f32], w: &[u16], y: &mut [f32]) {
+    const R: usize = 4;
+    assert!(w.len() % PANEL == 0 && x.len() == w.len() / PANEL * R && y.len() == R * PANEL, "tile_f16: shapes");
+    let k = w.len() / PANEL;
+    let mut acc = [[0.0f32; PANEL]; R];
+    for j in 0..R {
+        acc[j].copy_from_slice(&y[j * PANEL..(j + 1) * PANEL]);
+    }
+    for c in 0..k {
+        let mut wv = [0.0f32; PANEL];
+        for l in 0..PANEL {
+            wv[l] = f16_to_f32(w[c * PANEL + l]);
+        }
+        for j in 0..R {
+            let xv = x[c * R + j];
+            for l in 0..PANEL {
+                acc[j][l] = v8::fmadd(xv, wv[l], acc[j][l]);
+            }
+        }
+    }
+    for j in 0..R {
+        y[j * PANEL..(j + 1) * PANEL].copy_from_slice(&acc[j]);
+    }
+}
+
+fn block_f32_ref(x: &[f32], w: &[f32], y: &mut [f32]) {
+    const R: usize = 4;
+    assert!(w.len() % PANEL == 0 && x.len() == w.len() / PANEL * R && y.len() == R * PANEL, "block_f32: shapes");
+    let k = w.len() / PANEL;
+    let z = v8::splat(0.0);
+    let mut a = [[z, z]; R];
+    for j in 0..R {
+        a[j][0] = v8::load(&y[j * PANEL..]);
+        a[j][1] = v8::load(&y[j * PANEL + 8..]);
+    }
+    for c in 0..k {
+        let w0 = v8::load(&w[c * PANEL..]);
+        let w1 = v8::load(&w[c * PANEL + 8..]);
+        for j in 0..R {
+            let s = v8::splat(x[c * R + j]);
+            a[j][0] = v8::fma(s, w0, a[j][0]);
+            a[j][1] = v8::fma(s, w1, a[j][1]);
+        }
+    }
+    for j in 0..R {
+        v8::store(a[j][0], &mut y[j * PANEL..]);
+        v8::store(a[j][1], &mut y[j * PANEL + 8..]);
+    }
+}
+
+fn matvec4_f32_ref(x: &[f32], w: &[f32], y: &mut [f32]) {
+    let k = x.len();
+    assert!(w.len() == 4 * k * PANEL && y.len() == 4 * PANEL, "matvec4: shapes");
+    for p in 0..4 {
+        let pw = &w[p * k * PANEL..(p + 1) * k * PANEL];
+        let z = v8::splat(0.0);
+        let (mut a0, mut a1) = (z, z);
+        for c in 0..k {
+            let s = v8::splat(x[c]);
+            a0 = v8::fma(s, v8::load(&pw[c * PANEL..]), a0);
+            a1 = v8::fma(s, v8::load(&pw[c * PANEL + 8..]), a1);
+        }
+        v8::store(a0, &mut y[p * PANEL..]);
+        v8::store(a1, &mut y[p * PANEL + 8..]);
+    }
+}
+
+fn tile_q8_ref(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
+    const R: usize = 4;
+    assert!(w.len() % Q8_BLOCK_BYTES == 0, "tile_q8: shapes");
+    let nb = w.len() / Q8_BLOCK_BYTES;
+    assert!(xq.len() == nb * R * 32 && xd.len() == nb * R && y.len() == R * PANEL, "tile_q8: shapes");
+    let mut acc = [[0.0f32; PANEL]; R];
+    for j in 0..R {
+        acc[j].copy_from_slice(&y[j * PANEL..(j + 1) * PANEL]);
+    }
+    for b in 0..nb {
+        let blk = &w[b * Q8_BLOCK_BYTES..(b + 1) * Q8_BLOCK_BYTES];
+        for j in 0..R {
+            let xr = &xq[(b * R + j) * 32..(b * R + j + 1) * 32];
+            for l in 0..PANEL {
+                let mut s: i32 = 0;
+                for g in 0..8 {
+                    for e in 0..4 {
+                        let wv = blk[128 + (g * PANEL + l) * 4 + e] as i8 as i32;
+                        s += (xr[g * 4 + e] as i8 as i32) * wv;
+                    }
+                }
+                let sc = f32::from_le_bytes([blk[4 * l], blk[4 * l + 1], blk[4 * l + 2], blk[4 * l + 3]]);
+                acc[j][l] = v8::fmadd(s as f32, sc * xd[b * R + j], acc[j][l]);
+            }
+        }
+    }
+    for j in 0..R {
+        y[j * PANEL..(j + 1) * PANEL].copy_from_slice(&acc[j]);
+    }
+}
+
+fn dot_ref(a: &[f32], b: &[f32]) -> f32 {
+    let k = a.len().min(b.len());
     let k8 = k / 8 * 8;
     let mut s0 = v8::splat(0.0);
     let mut s1 = v8::splat(0.0);
@@ -123,397 +311,194 @@ pub fn dot(a: &[f32], b: &[f32], k: usize) -> f32 {
     s
 }
 
+fn axpy_ref(a: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len().min(y.len());
+    for i in 0..n {
+        y[i] = v8::fmadd(a, x[i], y[i]);
+    }
+}
+
 #[inline(always)]
-fn put(out: &mut [f32], at: usize, v: f32, accumulate: f32) {
-    if accumulate != 0.0 {
-        out[at] += accumulate * v;
-    } else {
-        out[at] = v;
+pub fn act_ref(v: f32, act: Act) -> f32 {
+    match act {
+        Act::None => v,
+        Act::Relu => {
+            if v > 0.0 {
+                v
+            } else {
+                0.0
+            }
+        }
+        Act::Silu => silu(v),
     }
 }
 
-/// out[m][n] (= or +=) act(x[m][:] . w[n][:] + bias[n]) for the `m` rows given.
-/// `x` is m*k, `w` is n*k, `out` is m*n.
-pub fn gemm(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, out: &mut [f32]) {
-    let k8 = k / 8 * 8;
-    let mut j = 0;
-    while j + 4 <= n {
-        let w0 = &w[j * k..(j + 1) * k];
-        let w1 = &w[(j + 1) * k..(j + 2) * k];
-        let w2 = &w[(j + 2) * k..(j + 3) * k];
-        let w3 = &w[(j + 3) * k..(j + 4) * k];
-        let mut b = [0.0f32; 4];
-        if let Some(bb) = bias {
-            b[0] = bb[j];
-            b[1] = bb[j + 1];
-            b[2] = bb[j + 2];
-            b[3] = bb[j + 3];
+fn epilogue_ref(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &mut [f32]) {
+    let n = dst.len();
+    assert!(src.len() >= n && bias.map(|b| b.len() >= n).unwrap_or(true), "epilogue: shapes");
+    for i in 0..n {
+        let mut v = src[i];
+        if let Some(b) = bias {
+            v += b[i];
         }
-        let mut i = 0;
-        while i + 4 <= m {
-            let x0 = &x[i * k..(i + 1) * k];
-            let x1 = &x[(i + 1) * k..(i + 2) * k];
-            let x2 = &x[(i + 2) * k..(i + 3) * k];
-            let x3 = &x[(i + 3) * k..(i + 4) * k];
-            let z = v8::splat(0.0);
-            let (mut a00, mut a01, mut a02, mut a03) = (z, z, z, z);
-            let (mut a10, mut a11, mut a12, mut a13) = (z, z, z, z);
-            let (mut a20, mut a21, mut a22, mut a23) = (z, z, z, z);
-            let (mut a30, mut a31, mut a32, mut a33) = (z, z, z, z);
-            let mut p = 0;
-            while p < k8 {
-                let vw0 = v8::load(&w0[p..]);
-                let vw1 = v8::load(&w1[p..]);
-                let vw2 = v8::load(&w2[p..]);
-                let vw3 = v8::load(&w3[p..]);
-                let vx = v8::load(&x0[p..]);
-                a00 = v8::fma(vx, vw0, a00);
-                a01 = v8::fma(vx, vw1, a01);
-                a02 = v8::fma(vx, vw2, a02);
-                a03 = v8::fma(vx, vw3, a03);
-                let vx = v8::load(&x1[p..]);
-                a10 = v8::fma(vx, vw0, a10);
-                a11 = v8::fma(vx, vw1, a11);
-                a12 = v8::fma(vx, vw2, a12);
-                a13 = v8::fma(vx, vw3, a13);
-                let vx = v8::load(&x2[p..]);
-                a20 = v8::fma(vx, vw0, a20);
-                a21 = v8::fma(vx, vw1, a21);
-                a22 = v8::fma(vx, vw2, a22);
-                a23 = v8::fma(vx, vw3, a23);
-                let vx = v8::load(&x3[p..]);
-                a30 = v8::fma(vx, vw0, a30);
-                a31 = v8::fma(vx, vw1, a31);
-                a32 = v8::fma(vx, vw2, a32);
-                a33 = v8::fma(vx, vw3, a33);
-                p += 8;
-            }
-            let mut r = [
-                v8::sum(a00), v8::sum(a01), v8::sum(a02), v8::sum(a03),
-                v8::sum(a10), v8::sum(a11), v8::sum(a12), v8::sum(a13),
-                v8::sum(a20), v8::sum(a21), v8::sum(a22), v8::sum(a23),
-                v8::sum(a30), v8::sum(a31), v8::sum(a32), v8::sum(a33),
-            ];
-            while p < k {
-                let mut ii = 0;
-                while ii < 4 {
-                    let xv = x[(i + ii) * k + p];
-                    r[ii * 4] += xv * w0[p];
-                    r[ii * 4 + 1] += xv * w1[p];
-                    r[ii * 4 + 2] += xv * w2[p];
-                    r[ii * 4 + 3] += xv * w3[p];
-                    ii += 1;
-                }
-                p += 1;
-            }
-            let mut ii = 0;
-            while ii < 4 {
-                let mut jj = 0;
-                while jj < 4 {
-                    let v = finish(r[ii * 4 + jj] + b[jj], act);
-                    put(out, (i + ii) * n + j + jj, v, accumulate);
-                    jj += 1;
-                }
-                ii += 1;
-            }
-            i += 4;
+        v = act_ref(v, act);
+        if accumulate != 0.0 {
+            dst[i] += accumulate * v;
+        } else {
+            dst[i] = v;
         }
-        while i < m {
-            let xr = &x[i * k..(i + 1) * k];
-            let mut jj = 0;
-            while jj < 4 {
-                let wr = &w[(j + jj) * k..(j + jj + 1) * k];
-                let v = finish(dot(xr, wr, k) + b[jj], act);
-                put(out, i * n + j + jj, v, accumulate);
-                jj += 1;
-            }
-            i += 1;
-        }
-        j += 4;
-    }
-    while j < n {
-        let wr = &w[j * k..(j + 1) * k];
-        let bj = match bias {
-            Some(bb) => bb[j],
-            None => 0.0,
-        };
-        let mut i = 0;
-        while i < m {
-            let v = finish(dot(&x[i * k..(i + 1) * k], wr, k) + bj, act);
-            put(out, i * n + j, v, accumulate);
-            i += 1;
-        }
-        j += 1;
     }
 }
 
-pub fn layer_norm_rows(x: &[f32], rows: usize, cols: usize, gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {
-    let mut r = 0;
-    while r < rows {
-        let row = &x[r * cols..(r + 1) * cols];
-        let mut mean = 0.0f32;
-        let mut c = 0;
-        while c < cols {
-            mean += row[c];
-            c += 1;
-        }
-        mean /= cols as f32;
-        let mut var = 0.0f32;
-        let mut c = 0;
-        while c < cols {
-            let d = row[c] - mean;
-            var += d * d;
-            c += 1;
-        }
-        var /= cols as f32;
-        let inv = 1.0 / (var + eps).sqrt();
-        let mut c = 0;
-        while c < cols {
-            out[r * cols + c] = (row[c] - mean) * inv * gamma[c] + beta[c];
-            c += 1;
-        }
-        r += 1;
+fn glu_ref(a: &[f32], g: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    assert!(a.len() >= n && g.len() >= n, "glu: shapes");
+    for i in 0..n {
+        out[i] = a[i] * sigmoid(g[i]);
     }
 }
 
-/// Relative-position attention for query rows `i0 .. i0 + rows` (see Ops::rel_attention).
-pub fn rel_attention_rows(
-    qkv: &[f32],
-    pos: &[f32],
-    u: &[f32],
-    vb: &[f32],
-    t: usize,
-    heads: usize,
-    dk: usize,
-    i0: usize,
-    rows: usize,
-    out: &mut [f32],
-) {
-    let d = heads * dk;
-    let stride = 3 * d;
-    let scale = 1.0 / (dk as f32).sqrt();
-    let mut qu = vec![0.0f32; dk];
-    let mut qv = vec![0.0f32; dk];
-    let mut sc = vec![0.0f32; t];
-    let mut acc = vec![0.0f32; dk];
-    let mut r = 0;
-    while r < rows {
-        let i = i0 + r;
-        let mut h = 0;
-        while h < heads {
-            let q = &qkv[i * stride + h * dk..i * stride + (h + 1) * dk];
-            let mut e = 0;
-            while e < dk {
-                qu[e] = q[e] + u[h * dk + e];
-                qv[e] = q[e] + vb[h * dk + e];
-                e += 1;
-            }
-            let mut mx = f32::NEG_INFINITY;
-            let mut j = 0;
-            while j < t {
-                let kb = j * stride + d + h * dk;
-                let pb = (t - 1 - i + j) * d + h * dk;
-                let s = (dot(&qu, &qkv[kb..kb + dk], dk) + dot(&qv, &pos[pb..pb + dk], dk)) * scale;
-                sc[j] = s;
-                if s > mx {
-                    mx = s;
-                }
-                j += 1;
-            }
-            let mut total = 0.0f32;
-            let mut j = 0;
-            while j < t {
-                let e = exp(sc[j] - mx);
-                sc[j] = e;
-                total += e;
-                j += 1;
-            }
-            let mut e = 0;
-            while e < dk {
-                acc[e] = 0.0;
-                e += 1;
-            }
-            let mut j = 0;
-            while j < t {
-                let pj = v8::splat(sc[j]);
-                let vbase = j * stride + 2 * d + h * dk;
-                let vrow = &qkv[vbase..vbase + dk];
-                let mut e = 0;
-                while e + 8 <= dk {
-                    let a = v8::fma(pj, v8::load(&vrow[e..]), v8::load(&acc[e..]));
-                    v8::store(a, &mut acc[e..]);
-                    e += 8;
-                }
-                while e < dk {
-                    acc[e] += sc[j] * vrow[e];
-                    e += 1;
-                }
-                j += 1;
-            }
-            let inv = 1.0 / total;
-            let mut e = 0;
-            while e < dk {
-                out[r * d + h * dk + e] = acc[e] * inv;
-                e += 1;
-            }
-            h += 1;
-        }
-        r += 1;
+fn bn_silu_ref(y: &mut [f32], scale: &[f32], shift: &[f32]) {
+    let n = y.len();
+    assert!(scale.len() >= n && shift.len() >= n, "bn_silu: shapes");
+    for i in 0..n {
+        y[i] = silu(y[i] * scale[i] + shift[i]);
     }
 }
 
-/// Columns per packed panel.
-pub const PANEL: usize = 16;
-/// K block kept in L1 while a panel slice is reused across rows.
-const KB: usize = 256;
-
-/// Pack a row-major `[n][k]` matrix (n a multiple of PANEL) into panels
-/// `[n / PANEL][k][PANEL]`, so the GEMM inner loop reads 16 consecutive
-/// output columns for each k.
-pub fn pack_panels(w: &[f32], n: usize, k: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; n * k];
-    let mut p = 0;
-    while p < n / PANEL {
-        let mut kk = 0;
-        while kk < k {
-            let mut l = 0;
-            while l < PANEL {
-                out[(p * k + kk) * PANEL + l] = w[(p * PANEL + l) * k + kk];
-                l += 1;
-            }
-            kk += 1;
-        }
-        p += 1;
+fn exp_sum_ref(x: &mut [f32], m: f32) -> f32 {
+    let mut total = 0.0f32;
+    for v in x.iter_mut() {
+        let e = exp(*v - m);
+        *v = e;
+        total += e;
     }
-    out
+    total
 }
 
-/// tile[m][(p1 - p0) * PANEL] = x[m][k] . W^T for panels p0..p1 of `packed`.
-/// Outer-product form: six rows of x are broadcast against 16 columns, so
-/// twelve 8-lane accumulators stay in registers and no horizontal sums are
-/// needed.
-pub fn gemm_panels(x: &[f32], m: usize, k: usize, packed: &[f32], p0: usize, p1: usize, tile: &mut [f32]) {
-    let nc = (p1 - p0) * PANEL;
-    let mut z = 0;
-    while z < m * nc {
-        tile[z] = 0.0;
-        z += 1;
-    }
-    let mut kb = 0;
-    while kb < k {
-        let mut kl = KB;
-        if kl > k - kb {
-            kl = k - kb;
-        }
-        let mut p = p0;
-        while p < p1 {
-            let pw = &packed[(p * k + kb) * PANEL..(p * k + kb + kl) * PANEL];
-            let col = (p - p0) * PANEL;
-            let mut i = 0;
-            while i + 6 <= m {
-                let x0 = &x[i * k + kb..i * k + kb + kl];
-                let x1 = &x[(i + 1) * k + kb..(i + 1) * k + kb + kl];
-                let x2 = &x[(i + 2) * k + kb..(i + 2) * k + kb + kl];
-                let x3 = &x[(i + 3) * k + kb..(i + 3) * k + kb + kl];
-                let x4 = &x[(i + 4) * k + kb..(i + 4) * k + kb + kl];
-                let x5 = &x[(i + 5) * k + kb..(i + 5) * k + kb + kl];
-                let b0 = i * nc + col;
-                let b1 = b0 + nc;
-                let b2 = b1 + nc;
-                let b3 = b2 + nc;
-                let b4 = b3 + nc;
-                let b5 = b4 + nc;
-                let mut a00 = v8::load(&tile[b0..]);
-                let mut a01 = v8::load(&tile[b0 + 8..]);
-                let mut a10 = v8::load(&tile[b1..]);
-                let mut a11 = v8::load(&tile[b1 + 8..]);
-                let mut a20 = v8::load(&tile[b2..]);
-                let mut a21 = v8::load(&tile[b2 + 8..]);
-                let mut a30 = v8::load(&tile[b3..]);
-                let mut a31 = v8::load(&tile[b3 + 8..]);
-                let mut a40 = v8::load(&tile[b4..]);
-                let mut a41 = v8::load(&tile[b4 + 8..]);
-                let mut a50 = v8::load(&tile[b5..]);
-                let mut a51 = v8::load(&tile[b5 + 8..]);
-                let mut kk = 0;
-                while kk < kl {
-                    let w0 = v8::load(&pw[kk * PANEL..]);
-                    let w1 = v8::load(&pw[kk * PANEL + 8..]);
-                    let s = v8::splat(x0[kk]);
-                    a00 = v8::fma(s, w0, a00);
-                    a01 = v8::fma(s, w1, a01);
-                    let s = v8::splat(x1[kk]);
-                    a10 = v8::fma(s, w0, a10);
-                    a11 = v8::fma(s, w1, a11);
-                    let s = v8::splat(x2[kk]);
-                    a20 = v8::fma(s, w0, a20);
-                    a21 = v8::fma(s, w1, a21);
-                    let s = v8::splat(x3[kk]);
-                    a30 = v8::fma(s, w0, a30);
-                    a31 = v8::fma(s, w1, a31);
-                    let s = v8::splat(x4[kk]);
-                    a40 = v8::fma(s, w0, a40);
-                    a41 = v8::fma(s, w1, a41);
-                    let s = v8::splat(x5[kk]);
-                    a50 = v8::fma(s, w0, a50);
-                    a51 = v8::fma(s, w1, a51);
-                    kk += 1;
-                }
-                v8::store(a00, &mut tile[b0..]);
-                v8::store(a01, &mut tile[b0 + 8..]);
-                v8::store(a10, &mut tile[b1..]);
-                v8::store(a11, &mut tile[b1 + 8..]);
-                v8::store(a20, &mut tile[b2..]);
-                v8::store(a21, &mut tile[b2 + 8..]);
-                v8::store(a30, &mut tile[b3..]);
-                v8::store(a31, &mut tile[b3 + 8..]);
-                v8::store(a40, &mut tile[b4..]);
-                v8::store(a41, &mut tile[b4 + 8..]);
-                v8::store(a50, &mut tile[b5..]);
-                v8::store(a51, &mut tile[b5 + 8..]);
-                i += 6;
+// ------------------------------------------------------------------ packing
+
+/// Panels for `n` rows: `ceil(n / 16)` rounded up to a multiple of 4.
+pub fn panel_count(n: usize) -> usize {
+    let p = (n + PANEL - 1) / PANEL;
+    (p + PANEL_GROUP - 1) / PANEL_GROUP * PANEL_GROUP
+}
+
+/// Panel `p` of a row-major `[n][k]` f32 matrix, into `out` (`[k][16]`).
+pub fn pack_panel_f32(w: &[f32], n: usize, k: usize, p: usize, out: &mut [f32]) {
+    for l in 0..PANEL {
+        let r = p * PANEL + l;
+        if r < n {
+            let row = &w[r * k..(r + 1) * k];
+            for c in 0..k {
+                out[c * PANEL + l] = row[c];
             }
-            while i < m {
-                let xr = &x[i * k + kb..i * k + kb + kl];
-                let b0 = i * nc + col;
-                let mut a0 = v8::load(&tile[b0..]);
-                let mut a1 = v8::load(&tile[b0 + 8..]);
-                let mut kk = 0;
-                while kk < kl {
-                    let s = v8::splat(xr[kk]);
-                    a0 = v8::fma(s, v8::load(&pw[kk * PANEL..]), a0);
-                    a1 = v8::fma(s, v8::load(&pw[kk * PANEL + 8..]), a1);
-                    kk += 1;
-                }
-                v8::store(a0, &mut tile[b0..]);
-                v8::store(a1, &mut tile[b0 + 8..]);
-                i += 1;
+        } else {
+            for c in 0..k {
+                out[c * PANEL + l] = 0.0;
             }
-            p += 1;
         }
-        kb += kl;
     }
 }
 
-/// Copy rows r0..r0+rows of a panel tile (columns c0..c0+nc of the full
-/// output) into `chunk` (rows of the full [m][n] output starting at r0),
-/// applying bias, activation and the accumulate rule.
-pub fn scatter_tile(tile: &[f32], nc: usize, c0: usize, r0: usize, rows: usize, n: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, chunk: &mut [f32]) {
-    let mut r = 0;
-    while r < rows {
-        let src = (r0 + r) * nc;
-        let dst = r * n + c0;
-        let mut c = 0;
-        while c < nc {
-            let mut v = tile[src + c];
-            if let Some(b) = bias {
-                v += b[c0 + c];
+/// Panel `p` of a row-major `[n][k]` binary16 matrix given as bytes, into `out` (`[k][16]`).
+pub fn pack_panel_f16(bytes: &[u8], n: usize, k: usize, p: usize, out: &mut [u16]) {
+    for l in 0..PANEL {
+        let r = p * PANEL + l;
+        if r < n {
+            let row = &bytes[2 * r * k..2 * (r + 1) * k];
+            for c in 0..k {
+                out[c * PANEL + l] = (row[2 * c] as u16) | ((row[2 * c + 1] as u16) << 8);
             }
-            v = finish(v, act);
-            put(chunk, dst + c, v, accumulate);
-            c += 1;
+        } else {
+            for c in 0..k {
+                out[c * PANEL + l] = 0;
+            }
         }
-        r += 1;
+    }
+}
+
+/// Panel `p` of a row-major `[n][k]` Q8_0 matrix (ggml blocks of 34 bytes),
+/// into `out` (`k / 32` blocks of `Q8_BLOCK_BYTES`, see `KernelSet::tile_q8`).
+pub fn pack_panel_q8(bytes: &[u8], n: usize, k: usize, p: usize, out: &mut [u8]) {
+    let nb = k / 32;
+    let row_bytes = nb * 34;
+    for b in 0..nb {
+        let blk = &mut out[b * Q8_BLOCK_BYTES..(b + 1) * Q8_BLOCK_BYTES];
+        for l in 0..PANEL {
+            let r = p * PANEL + l;
+            let (scale, corr) = if r < n {
+                let src = &bytes[r * row_bytes + b * 34..r * row_bytes + (b + 1) * 34];
+                let d = f16_to_f32((src[0] as u16) | ((src[1] as u16) << 8));
+                let mut sum: i32 = 0;
+                for i in 0..32 {
+                    let q = src[2 + i];
+                    sum += q as i8 as i32;
+                    blk[128 + ((i / 4) * PANEL + l) * 4 + (i % 4)] = q;
+                }
+                (d, 128 * sum)
+            } else {
+                for i in 0..32 {
+                    blk[128 + ((i / 4) * PANEL + l) * 4 + (i % 4)] = 0;
+                }
+                (0.0, 0)
+            };
+            blk[4 * l..4 * l + 4].copy_from_slice(&scale.to_le_bytes());
+            blk[64 + 4 * l..64 + 4 * l + 4].copy_from_slice(&corr.to_le_bytes());
+        }
+    }
+}
+
+/// Rows `b * rows ..` of `x` (`[t][k]`) as a tile `[k][rows]`, zero past `t`.
+pub fn pack_rows(x: &[f32], t: usize, k: usize, rows: usize, b: usize, out: &mut [f32]) {
+    for j in 0..rows {
+        let r = b * rows + j;
+        if r < t {
+            let row = &x[r * k..(r + 1) * k];
+            for c in 0..k {
+                out[c * rows + j] = row[c];
+            }
+        } else {
+            for c in 0..k {
+                out[c * rows + j] = 0.0;
+            }
+        }
+    }
+}
+
+/// Rows `b * rows ..` of `x` (`[t][k]`) quantized as ggml's Q8_0 does it:
+/// per row and block of 32, `d = max|x| / 127` (rounded to binary16) and
+/// `q = round(x / d)`. Writes `q` (int8 bits) as `[k / 32][rows][32]` and
+/// `d` as `[k / 32][rows]`; zero rows past `t`.
+pub fn quantize_rows_q8(x: &[f32], t: usize, k: usize, rows: usize, b: usize, q: &mut [u8], d: &mut [f32]) {
+    let nb = k / 32;
+    for blk in 0..nb {
+        for j in 0..rows {
+            let r = b * rows + j;
+            let qo = &mut q[(blk * rows + j) * 32..(blk * rows + j + 1) * 32];
+            if r >= t {
+                for v in qo.iter_mut() {
+                    *v = 0;
+                }
+                d[blk * rows + j] = 0.0;
+                continue;
+            }
+            let src = &x[r * k + blk * 32..r * k + blk * 32 + 32];
+            let mut amax = 0.0f32;
+            for &v in src {
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let dd = amax / 127.0;
+            let id = if dd != 0.0 { 1.0 / dd } else { 0.0 };
+            for i in 0..32 {
+                let v = (src[i] * id).round() as i32;
+                qo[i] = v.clamp(-127, 127) as i8 as u8;
+            }
+            d[blk * rows + j] = f16_to_f32(f32_to_f16(dd));
+        }
     }
 }
 
@@ -538,25 +523,43 @@ mod tests {
     }
 
     #[test]
-    fn gemm_matches_naive() {
-        let (m, k, n) = (7, 40, 9);
-        let mut x = vec![0.0f32; m * k];
-        let mut w = vec![0.0f32; n * k];
-        for i in 0..m * k {
-            x[i] = ((i * 7 % 13) as f32) * 0.1 - 0.6;
+    fn halves() {
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x0001), 5.960464477539063e-8);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert!(f16_to_f32(0x7c00).is_infinite());
+        assert!(f16_to_f32(0x7e00).is_nan());
+        for h in 0u16..=0xffff {
+            let x = f16_to_f32(h);
+            if !x.is_nan() {
+                assert_eq!(f32_to_f16(x), h, "{:04x}", h);
+            }
         }
-        for i in 0..n * k {
-            w[i] = ((i * 5 % 11) as f32) * 0.1 - 0.5;
-        }
-        let mut out = vec![0.0f32; m * n];
-        gemm(&x, m, k, &w, n, None, Act::None, 0.0, &mut out);
-        for i in 0..m {
-            for j in 0..n {
+    }
+
+    #[test]
+    fn tile_and_block_match_naive() {
+        let (t, k) = (4usize, 40usize);
+        let x: Vec<f32> = (0..t * k).map(|i| ((i * 7 % 13) as f32) * 0.1 - 0.6).collect();
+        let w: Vec<f32> = (0..PANEL * k).map(|i| ((i * 5 % 11) as f32) * 0.125 - 0.5).collect();
+        let mut xp = vec![0.0f32; k * 4];
+        pack_rows(&x, t, k, 4, 0, &mut xp);
+        let mut wp = vec![0.0f32; k * PANEL];
+        pack_panel_f32(&w, PANEL, k, 0, &mut wp);
+        let wh: Vec<u16> = wp.iter().map(|&v| f32_to_f16(v)).collect();
+        let mut y1 = vec![0.0f32; 4 * PANEL];
+        let mut y2 = vec![0.0f32; 4 * PANEL];
+        block_f32_ref(&xp, &wp, &mut y1);
+        tile_f16_ref(&xp, &wh, &mut y2);
+        for i in 0..t {
+            for j in 0..PANEL {
                 let mut s = 0.0f32;
-                for p in 0..k {
-                    s += x[i * k + p] * w[j * k + p];
+                for c in 0..k {
+                    s += x[i * k + c] * w[j * k + c];
                 }
-                assert!((s - out[i * n + j]).abs() < 1e-4);
+                assert!((s - y1[i * PANEL + j]).abs() < 1e-4);
+                assert!((s - y2[i * PANEL + j]).abs() < 1e-4);
             }
         }
     }

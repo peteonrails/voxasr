@@ -1,0 +1,14 @@
+#version 460
+#include "common.glsl"
+// y[i] = act(x[i]): 0 none, 1 relu, 2 silu, 3 sigmoid.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 x; uvec2 y; uint n; uint act; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    float v = FBuf(p.x).v[i];
+    if (p.act == 1u) v = max(v, 0.0);
+    else if (p.act == 2u) v = silu(v);
+    else if (p.act == 3u) v = sigm(v);
+    FBuf(p.y).v[i] = v;
+}

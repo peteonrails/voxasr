@@ -14,7 +14,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4Buf { uve
 
 layout(push_constant) uniform P {
     uvec2 a; uvec2 b; uvec2 c; uvec2 bias;
-    uint M; uint N; uint K; uint flags;   // flags: 1 bias, (act << 1) 0 none 1 relu 2 silu, 8 accumulate
+    uint M; uint N; uint K; uint flags;   // flags: 1 bias, (act << 1) 0 none 1 relu 2 silu 3 sigmoid, 8 accumulate
     uint lda; uint ldb; uint ldc; uint kchunk;
     float alpha;
     uvec2 bscale;   // Q8_0: the scales (B then holds the int8 values)
@@ -125,6 +125,7 @@ void main() {
             if ((p.flags & 1u) != 0u) v += Bias.v[gn];
             if (act == 1u) v = max(v, 0.0);
             else if (act == 2u) v = silu(v);
+            else if (act == 3u) v = sigm(v);
             uint at = gm * p.ldc + gn;
             if ((p.flags & 8u) != 0u) C.v[at] += p.alpha * v;
             else C.v[at] = v;

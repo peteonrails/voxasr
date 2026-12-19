@@ -267,6 +267,7 @@ fn epilogue(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &
         Act::None => 0,
         Act::Relu => 1,
         Act::Silu => 2,
+        Act::Sigmoid => 3,
     };
     let n8 = n / 8 * 8;
     unsafe { epilogue_k(src.as_ptr(), bias.map(|b| b.as_ptr()).unwrap_or(std::ptr::null()), a, accumulate, dst.as_mut_ptr(), n8) };
@@ -296,6 +297,7 @@ unsafe fn epilogue_k(src: *const f32, bias: *const f32, act: u32, accumulate: f3
         v = match act {
             1 => _mm256_max_ps(v, _mm256_setzero_ps()),
             2 => silu8(v),
+            3 => sigmoid8(v),
             _ => v,
         };
         if accumulate != 0.0 {

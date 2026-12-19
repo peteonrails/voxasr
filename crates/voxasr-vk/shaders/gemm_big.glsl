@@ -146,6 +146,7 @@ void main() {
                 if ((p.flags & 1u) != 0u) v += FBuf(p.bias).v[gn];
                 if (act == 1u) v = max(v, 0.0);
                 else if (act == 2u) v = silu(v);
+                else if (act == 3u) v = sigm(v);
                 uint at = gm * p.ldc + gn;
                 if ((p.flags & 8u) != 0u) C.v[at] += p.alpha * v;
                 else C.v[at] = v;

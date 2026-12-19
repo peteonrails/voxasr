@@ -74,6 +74,12 @@ pub const ATT_LENS: [usize; 7] = [1, 2, 23, 60, 61, 130, 455];
 /// (length, window) pairs where the window cuts in.
 pub const ATT_WINDOWED: [(usize, usize); 3] = [(130, 1), (455, 64), (700, 256)];
 
+/// Plain attention cases (t, heads, head width, future): Sortformer's
+/// transformer (8 x 24) at one row, odd lengths and its largest default
+/// length (378), with and without a mask, and wider heads.
+pub const PLAIN_ATT: [(usize, usize, usize, Option<usize>); 7] =
+    [(1, 8, 24, None), (2, 8, 24, None), (37, 8, 24, None), (190, 8, 24, None), (378, 8, 24, None), (378, 8, 24, Some(7)), (61, 2, 64, Some(0))];
+
 /// Weights with some binary16 zeros and subnormals mixed in.
 fn weight_values(rng: &mut Rng, n: usize, scale: f32) -> Vec<f32> {
     let mut v = rng.fill(n, scale);
@@ -222,6 +228,35 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
     let xc2 = rng.fill(ti2 * fi2 * c, 1.0);
     let olen2 = s2_len(ti2) * s2_len(fi2) * c;
     out.push((String::from("dwconv2d_s2"), case(ops, &xc2, olen2, &mut |o, i, r| o.dwconv2d_s2(i, r, ti2, fi2, c, &w[12], &w[13]))?, 1e-3));
+    // Sortformer's ops: the sigmoid epilogue, plain attention, activate.
+    for &m in [1usize, 13, 70].iter() {
+        let x = rng.fill(m * MAT_K, 1.0);
+        let r = case(ops, &x, m * MAT_N, &mut |o, i, r| o.matmul(i, &w[0], Some(&w[1]), r, m, Act::Sigmoid, 0.0))?;
+        out.push((format!("matmul f16 sigmoid m={}", m), r, 1e-3));
+    }
+    for &m in [4usize, 37].iter() {
+        let x = rng.fill(m * 1024, 1.0);
+        if w.len() > 15 {
+            let r = case(ops, &x, m * 1024, &mut |o, i, r| o.matmul(i, &w[15], None, r, m, Act::Sigmoid, 0.0))?;
+            out.push((format!("matmul q8_0 dequantized sigmoid m={}", m), r, 1e-3));
+        }
+    }
+    for &(t, heads, dk, future) in PLAIN_ATT.iter() {
+        let d = heads * dk;
+        let qkv = rng.fill(t * 3 * d, 1.5);
+        let r = case(ops, &qkv, t * d, &mut |o, i, r| o.attention(i, r, t, heads, dk, future))?;
+        let name = match future {
+            Some(f) => format!("attention t={} heads={} dk={} future={}", t, heads, dk, f),
+            None => format!("attention t={} heads={} dk={}", t, heads, dk),
+        };
+        out.push((name, r, 1e-3));
+    }
+    for (act, name) in [(Act::Relu, "relu"), (Act::Sigmoid, "sigmoid"), (Act::Silu, "silu")] {
+        let mut x = rng.fill(4099, 8.0);
+        x[7] = 90.0;
+        x[8] = -90.0;
+        out.push((format!("activate {} n=4099", name), case(ops, &x, 4099, &mut |o, i, r| o.activate(i, r, 4099, act))?, 1e-3));
+    }
     Ok(out)
 }
 

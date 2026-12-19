@@ -22,6 +22,9 @@ const K_GEMM_SMALL32: u32 = 14;
 const K_GEMM_SMALL64: u32 = 15;
 /// Up to this many rows, an F16 matmul uses the bandwidth-bound kernel.
 const SMALL_M: usize = 16;
+const K_ATTENTION_FLASH: u32 = 16;
+/// From this length on, attention uses the query-blocked online-softmax kernel.
+const FLASH_T: usize = 128;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -393,8 +396,12 @@ impl Ops for VkOps {
         p.push(t as u32);
         p.push(heads as u32);
         p.push(dk as u32);
-        let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
-        self.dispatch(kernel, &p, t as u32, heads as u32, 1);
+        if dk == 128 && t >= FLASH_T {
+            self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1);
+        } else {
+            let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
+            self.dispatch(kernel, &p, t as u32, heads as u32, 1);
+        }
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
@@ -439,9 +446,9 @@ impl Ops for VkOps {
 
     fn take_profile(&mut self) -> String {
         let mut s = format!("  gpu {:.2} ms over {} dispatches\n", (self.gpu_ns as f64) / 1e6, self.dispatches);
-        let mut kt = vec![0u64; 32];
+        let mut kt = vec![0u64; 64];
         if vkffi::kernel_times(self.h, &mut kt) == 0 {
-            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_l", "gemv_f16", "dec_step", "argmax", "gemm_small16", "gemm_small32", "gemm_small64"];
+            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce", "attention_l", "gemv_f16", "dec_step", "argmax", "gemm_small16", "gemm_small32", "gemm_small64", "attention_flash"];
             let mut k = 0;
             while k < names.len() {
                 if kt[2 * k + 1] > 0 {

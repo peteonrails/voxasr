@@ -19,7 +19,7 @@ use ash::vk;
 use std::ffi::CStr;
 use std::sync::Mutex;
 
-const SPIRV: [&[u8]; 16] = [
+const SPIRV: [&[u8]; 17] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/layernorm.spv")),
@@ -36,6 +36,7 @@ const SPIRV: [&[u8]; 16] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_small16.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_small32.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_small64.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention_flash.spv")),
 ];
 
 const PUSH_BYTES: u32 = 128;
@@ -82,8 +83,8 @@ struct Ctx {
     prof: bool,
     prof_pool: vk::QueryPool,
     prof_kernels: Vec<u32>,
-    prof_ns: [u64; 16],
-    prof_calls: [u64; 16],
+    prof_ns: [u64; 32],
+    prof_calls: [u64; 32],
 }
 
 // A context is only used under the CTXS lock.
@@ -395,8 +396,8 @@ fn open(index: u32) -> Result<Ctx, String> {
         prof: std::env::var("VOXVK_PROFILE").map(|v| v == "1").unwrap_or(false),
         prof_pool: vk::QueryPool::null(),
         prof_kernels: Vec::new(),
-        prof_ns: [0; 16],
-        prof_calls: [0; 16],
+        prof_ns: [0; 32],
+        prof_calls: [0; 32],
     };
     if ctx.prof && ctx.ts_valid {
         ctx.prof_pool = unsafe { ctx.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_SLOTS), None) }
@@ -605,14 +606,14 @@ pub extern "C" fn vx_kernel_times(h: u64, ptr: *mut u64, len: usize) -> i32 {
             return -1;
         }
         let out = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-        for k in 0..16 {
+        for k in 0..32 {
             if 2 * k + 1 < out.len() {
                 out[2 * k] = c.prof_ns[k];
                 out[2 * k + 1] = c.prof_calls[k];
             }
         }
-        c.prof_ns = [0; 16];
-        c.prof_calls = [0; 16];
+        c.prof_ns = [0; 32];
+        c.prof_calls = [0; 32];
         0
     })
 }
@@ -652,8 +653,8 @@ pub extern "C" fn vx_submit(h: u64) -> i64 {
             if d.get_query_pool_results(c.prof_pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {
                 for (i, k) in c.prof_kernels.iter().enumerate() {
                     let dt = (ts[i + 1].wrapping_sub(ts[i]) as f64 * c.ts_period) as u64;
-                    c.prof_ns[*k as usize & 15] += dt;
-                    c.prof_calls[*k as usize & 15] += 1;
+                    c.prof_ns[*k as usize & 31] += dt;
+                    c.prof_calls[*k as usize & 31] += 1;
                 }
             }
         }

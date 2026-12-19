@@ -172,7 +172,7 @@ pub fn compare(a: &mut dyn Ops, b: &mut dyn Ops) -> Vec<(String, f32)> {
     out.push((String::from("dwconv1d_bn_silu"), e));
 
     // Relative-position attention at several lengths.
-    let lens = [23usize, 60, 61];
+    let lens = [23usize, 60, 61, 130, 455];
     for &t in lens.iter() {
     let heads = 8;
     let dk = 128;

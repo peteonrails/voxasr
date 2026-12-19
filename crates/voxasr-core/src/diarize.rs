@@ -21,10 +21,12 @@
 //! still need) and the mel frames from the next chunk's left context on.
 //!
 //! **Output.** Each update carries the speaker probabilities of the frames
-//! it committed (80 ms each) and the turns among them: a slot is active
-//! while its probability is above the threshold. A turn still running at
-//! the end of an update is cut at `committed_ms` and continues, from that
-//! time, in the next update.
+//! it committed (80 ms each) and the turns that ended or grew in them: a
+//! slot is active while its probability is above the threshold. A turn
+//! still running at `committed_ms` is reported with `open` set and
+//! `t1_ms = committed_ms`; later updates report it again with the same slot
+//! and `t0_ms` and a later end, and the latest report replaces the earlier
+//! ones (the last one has `open` clear).
 //!
 //! **Snapshots.** [`Stream::snapshot`] is plain data: versioned, tied to the
 //! model by an id, and enough to continue the stream in another process
@@ -60,8 +62,11 @@ pub struct Turn {
     pub t1_ms: i64,
     /// Speaker slot, 0-based in order of first speech.
     pub slot: u32,
-    /// Mean probability of the slot over the turn.
+    /// Mean probability of the slot over the turn so far.
     pub p: f32,
+    /// The turn runs on past `t1_ms` (= the update's `committed_ms`); a
+    /// later update reports it again with the same `t0_ms`.
+    pub open: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,7 +77,8 @@ pub struct Update {
     pub first_frame: u64,
     /// Probabilities of the newly committed frames, `[frames][n_spk]`.
     pub probs: Vec<f32>,
-    /// Turns (or their pieces) inside the newly committed frames.
+    /// Turns that ended in the newly committed frames, and turns still open
+    /// at `committed_ms` (see [`Turn::open`]).
     pub turns: Vec<Turn>,
 }
 
@@ -114,7 +120,7 @@ pub struct Stream {
 }
 
 const MAGIC: &[u8; 4] = b"VXSF";
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 impl Stream {
     pub fn new(model: &Sortformer, cfg: Config, model_id: u64) -> Stream {
@@ -310,11 +316,10 @@ impl Stream {
         let end = self.frames_out;
         for k in 0..self.n_spk {
             if let Some(o) = self.open[k].take() {
-                if end > o.start {
-                    up.turns.push(self.turn(o, end, k));
-                }
+                up.turns.push(self.turn(o, end, k, false));
             }
         }
+        up.turns.sort_by_key(|t| (t.t0_ms, t.slot));
         up.committed_ms = self.committed_ms();
         Ok(up)
     }
@@ -353,9 +358,9 @@ impl Stream {
         Ok(())
     }
 
-    fn turn(&self, o: Open, end: u64, slot: usize) -> Turn {
+    fn turn(&self, o: Open, end: u64, slot: usize, open: bool) -> Turn {
         let ms = self.frame_ms() as i64;
-        Turn { t0_ms: o.start as i64 * ms, t1_ms: end as i64 * ms, slot: slot as u32, p: (o.sum / o.n.max(1) as f64) as f32 }
+        Turn { t0_ms: o.start as i64 * ms, t1_ms: end as i64 * ms, slot: slot as u32, p: (o.sum / o.n.max(1) as f64) as f32, open }
     }
 
     /// Append committed frames' probabilities and the turns that end in them.
@@ -375,9 +380,7 @@ impl Stream {
                         None => self.open[k] = Some(Open { start: f, sum: v as f64, n: 1 }),
                     }
                 } else if let Some(o) = self.open[k].take() {
-                    if f > o.start {
-                        up.turns.push(self.turn(o, f, k));
-                    }
+                    up.turns.push(self.turn(o, f, k, false));
                 }
             }
         }
@@ -385,15 +388,12 @@ impl Stream {
         up.probs.extend_from_slice(probs);
     }
 
-    /// Cut turns still running at the commit point; they continue from it.
+    /// Report turns still running at the commit point, as open.
     fn close_pieces(&mut self, up: &mut Update) {
         let end = self.frames_out;
         for k in 0..self.n_spk {
             if let Some(o) = self.open[k] {
-                if end > o.start {
-                    up.turns.push(self.turn(o, end, k));
-                    self.open[k] = Some(Open { start: end, sum: 0.0, n: 0 });
-                }
+                up.turns.push(self.turn(o, end, k, true));
             }
         }
         up.turns.sort_by_key(|t| (t.t0_ms, t.slot));

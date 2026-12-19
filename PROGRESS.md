@@ -422,3 +422,26 @@ file, default preset); its RTTMs for the parity corpus are in
 - Positions: each layer's projected relative positions depend only on the
   sequence length, so a stream projects the table for its longest sequence
   once and every chunk reads the middle rows (bit-identical).
+
+### Numerics against the reference (flipped 80 ms frames, mode B, CPU AVX-512)
+
+Flipped = frames whose binarized slots differ from the reference RTTM's.
+
+| variant | humans2 | mix4 | zoomhard | IS1009a (14 min) | TS3003a (25 min) |
+|---|---|---|---|---|---|
+| base (as shipped) | 0 | 0 | 15 | 80 | 64 |
+| activations rounded to F16 before F16 products (ggml's CPU F16 matmul) | 0 | 0 | 22 | 86 | 38 |
+| ggml-style Q8 rounding of the subsampling output layer's input, (channel, freq) blocks | 0 | 0 | 446 | - | - |
+| small Q8_0 matrices (the 4x192 head) kept Q8 with quantized activations | 1 (an extra 0.1 s label) | - | 36 | - | - |
+
+- Base matches the reference exactly through chunk 13 of IS1009a and chunk 8
+  of TS3003a, then drifts by 0.3-0.8% of frames; the flipped frames sit near
+  the threshold (median margin 0.004 on zoomhard).
+- So the reference keeps the head and the subsampling output layer at
+  higher precision than Q8 x Q8 (as voxasr does: small matrices and the
+  reordered output layer are F32). F16 rounding is within the noise either
+  way and is not used.
+- Conclusion: the residual is threshold noise, not a modelling difference.
+  Q8_0 activation quantization turns last-bit differences (summation order in
+  layer norms and softmax) into whole quantization steps, and our own kernel
+  sets differ from each other by as much as from the reference.

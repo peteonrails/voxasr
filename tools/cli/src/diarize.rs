@@ -37,16 +37,15 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
-/// Turns sorted by start, with the pieces an update boundary cut merged.
+/// Whole turns sorted by start: an open turn is reported again by later
+/// updates with the same slot and start, and the latest report wins.
 fn merge(mut turns: Vec<Turn>) -> Vec<Turn> {
-    turns.sort_by_key(|t| (t.slot, t.t0_ms));
+    turns.sort_by_key(|t| (t.slot, t.t0_ms, t.t1_ms));
     let mut out: Vec<Turn> = Vec::with_capacity(turns.len());
     for t in turns {
         if let Some(last) = out.last_mut() {
-            if last.slot == t.slot && last.t1_ms == t.t0_ms {
-                let (a, b) = ((last.t1_ms - last.t0_ms) as f32, (t.t1_ms - t.t0_ms) as f32);
-                last.p = (last.p * a + t.p * b) / (a + b);
-                last.t1_ms = t.t1_ms;
+            if last.slot == t.slot && last.t0_ms == t.t0_ms {
+                *last = t;
                 continue;
             }
         }

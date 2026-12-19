@@ -190,7 +190,7 @@ model.diarizer(DiarizeParams { mode, preset, threshold })
   snapshot() -> Vec<u8>          (versioned, tied to the model file)
   restore(&[u8])                 (same model, same params; any process)
   committed_ms(), samples_fed()
-Turn { t0_ms, t1_ms, slot, p }   slot 0.. in order of first speech
+Turn { t0_ms, t1_ms, slot, p, open }   slot 0.. in order of first speech
 ```
 
 - **Timeline.** Times are on the stream's own clock: 0 is the first sample
@@ -202,12 +202,18 @@ Turn { t0_ms, t1_ms, slot, p }   slot 0.. in order of first speech
   of each feed as a short chunk (all but the last 80 ms plus 16 ms of STFT
   window), unless it is shorter than `min_chunk_ms` (default 2 s).
 - **Turns.** A slot is active while its probability is above `threshold`
-  (0.5). `turns` holds the turns inside the newly committed frames; a turn
-  still running at `committed_ms` is cut there and continues, from exactly
-  that time, in the next update (merge abutting turns of one slot to get
-  whole turns). `probs` gives every committed frame's four probabilities
-  (80 ms frames from `first_frame`), for callers that weigh activity
-  themselves (e.g. a line's dominant slot).
+  (0.5). `turns` holds the turns that ended in the newly committed frames
+  and those still running at `committed_ms`, which carry `open` and end at
+  `committed_ms`. Later updates report an open turn again with the same slot
+  and `t0_ms` and a later `t1_ms`; the latest report replaces the earlier
+  ones. `probs` gives every committed frame's four probabilities (80 ms
+  frames from `first_frame`), for callers that weigh activity themselves
+  (e.g. a line's dominant slot).
+- **What mode A leaves pending.** A feed commits through the last whole
+  80 ms frame that has its 80 ms of right context and 16 ms of STFT window
+  after it, so `committed_ms` trails the audio fed by 96-176 ms, plus any
+  remainder shorter than `min_chunk_ms` (use 0 to commit every whole frame
+  that can be). The rest is committed by the next feed or by `flush`.
 - **Slots.** The cache keeps each speaker's voice between chunks, so slot k
   means the same voice for the life of the stream (E0's 101-minute re-slot
   is a model failure, not a reset). At most four slots; a fifth voice is

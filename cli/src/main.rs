@@ -137,6 +137,8 @@ fn main() {
             return;
         } else if a == "--selftest" {
             mode = 1;
+        } else if a == "--bench-ops" {
+            mode = 3;
         } else if a == "--compare" {
             mode = 2;
         } else if a == "--device" && i + 1 < args.len() {
@@ -166,6 +168,18 @@ fn main() {
     };
     if mode == 1 {
         selftest(&choice);
+        return;
+    }
+    if mode == 3 {
+        let mut ops: Box<dyn voxasr::ops::Ops> = match device::select(&choice) {
+            Ok(device::Selected::Vulkan(i, _)) => Box::new(voxasr::vk::VkOps::new(i).unwrap()),
+            _ => Box::new(voxasr::cpu::CpuOps::new(threads)),
+        };
+        let t = 61;
+        let t0 = Instant::now();
+        voxasr::selftest::bench(ops.as_mut(), t, 20);
+        eprintln!("bench-ops: T={} x20 in {:.1} ms", t, ms(t0));
+        eprint!("{}", ops.take_profile());
         return;
     }
     if files.len() < 2 {

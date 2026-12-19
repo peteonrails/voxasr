@@ -19,7 +19,7 @@ use ash::vk;
 use std::ffi::CStr;
 use std::sync::Mutex;
 
-const SPIRV: [&[u8]; 8] = [
+const SPIRV: [&[u8]; 9] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/layernorm.spv")),
@@ -28,10 +28,12 @@ const SPIRV: [&[u8]; 8] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/conv2d_s2.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/dwconv2d_s2.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_reduce.spv")),
 ];
 
 const PUSH_BYTES: u32 = 128;
 const STAGING_BYTES: u64 = 64 << 20;
+const PROF_SLOTS: u32 = 8192;
 
 struct DeviceDesc {
     name: String,
@@ -69,6 +71,12 @@ struct Ctx {
     ts_valid: bool,
     recording: bool,
     error: String,
+    /// Per-dispatch timestamps (VOXVK_PROFILE=1): kernel of each slot, and totals.
+    prof: bool,
+    prof_pool: vk::QueryPool,
+    prof_kernels: Vec<u32>,
+    prof_ns: [u64; 16],
+    prof_calls: [u64; 16],
 }
 
 // A context is only used under the CTXS lock.
@@ -375,7 +383,18 @@ fn open(index: u32) -> Result<Ctx, String> {
         ts_valid,
         recording: false,
         error: String::new(),
+        prof: std::env::var("VOXVK_PROFILE").map(|v| v == "1").unwrap_or(false),
+        prof_pool: vk::QueryPool::null(),
+        prof_kernels: Vec::new(),
+        prof_ns: [0; 16],
+        prof_calls: [0; 16],
     };
+    if ctx.prof && ctx.ts_valid {
+        ctx.prof_pool = unsafe { ctx.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_SLOTS), None) }
+            .map_err(|e| format!("{:?}", e))?;
+    } else {
+        ctx.prof = false;
+    }
     let staging = ctx.make_buffer(STAGING_BYTES, true)?;
     let ptr = unsafe { ctx.device.map_memory(staging.mem, 0, STAGING_BYTES, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("{:?}", e))?;
     ctx.staging = staging;
@@ -529,6 +548,11 @@ pub extern "C" fn vx_begin(h: u64) -> i32 {
             d.cmd_reset_query_pool(c.cmd, c.queries, 0, 2);
             d.cmd_write_timestamp(c.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, c.queries, 0);
         }
+        if c.prof {
+            d.cmd_reset_query_pool(c.cmd, c.prof_pool, 0, PROF_SLOTS);
+            d.cmd_write_timestamp(c.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, c.prof_pool, 0);
+            c.prof_kernels.clear();
+        }
         c.recording = true;
         0
     })
@@ -555,6 +579,31 @@ pub extern "C" fn vx_dispatch(h: u64, kernel: u32, push_ptr: *const u32, push_le
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
         d.cmd_pipeline_barrier(c.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[b], &[], &[]);
+        if c.prof && (c.prof_kernels.len() as u32) + 1 < PROF_SLOTS {
+            c.prof_kernels.push(kernel);
+            d.cmd_write_timestamp(c.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, c.prof_pool, c.prof_kernels.len() as u32);
+        }
+        0
+    })
+}
+
+/// Per-kernel GPU nanoseconds and call counts since the last call
+/// (VOXVK_PROFILE=1 only): out[2*k] = ns, out[2*k+1] = calls.
+#[no_mangle]
+pub extern "C" fn vx_kernel_times(h: u64, ptr: *mut u64, len: usize) -> i32 {
+    with_ctx(h, -1, |c| {
+        if !c.prof {
+            return -1;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        for k in 0..16 {
+            if 2 * k + 1 < out.len() {
+                out[2 * k] = c.prof_ns[k];
+                out[2 * k + 1] = c.prof_calls[k];
+            }
+        }
+        c.prof_ns = [0; 16];
+        c.prof_calls = [0; 16];
         0
     })
 }
@@ -588,6 +637,17 @@ pub extern "C" fn vx_submit(h: u64) -> i64 {
             return -1;
         }
         let _ = d.reset_fences(&[c.fence]);
+        if c.prof && !c.prof_kernels.is_empty() {
+            let n = c.prof_kernels.len() + 1;
+            let mut ts = vec![0u64; n];
+            if d.get_query_pool_results(c.prof_pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {
+                for (i, k) in c.prof_kernels.iter().enumerate() {
+                    let dt = (ts[i + 1].wrapping_sub(ts[i]) as f64 * c.ts_period) as u64;
+                    c.prof_ns[*k as usize & 15] += dt;
+                    c.prof_calls[*k as usize & 15] += 1;
+                }
+            }
+        }
         if c.ts_valid {
             let mut ts = [0u64; 2];
             if d.get_query_pool_results(c.queries, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).is_ok() {

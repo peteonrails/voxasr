@@ -220,3 +220,44 @@ pub fn compare(a: &mut dyn Ops, b: &mut dyn Ops) -> Vec<(String, f32)> {
     out.push((String::from("dwconv2d_s2"), e));
     out
 }
+
+/// Run each encoder op `reps` times at the sizes of a T-frame encoder layer
+/// (one submit per op type), for profiling a backend.
+pub fn bench(o: &mut dyn Ops, t: usize, reps: usize) {
+    let mut rng = Rng::new(7);
+    let d = 1024;
+    let x = o.buffer(2 * t * 4096);
+    let y = o.buffer(2 * t * 4096);
+    let qkv = o.buffer(t * 3 * d);
+    let pos = o.buffer((2 * t - 1) * d);
+    let xs = rng.fill(2 * t * 4096, 1.0);
+    o.write(x, &xs);
+    o.write(qkv, &rng.fill(t * 3 * d, 1.0));
+    o.write(pos, &rng.fill((2 * t - 1) * d, 1.0));
+    let w1 = o.weight_f16(&[&to_f16_bytes(&rng.fill(4096 * d, 0.03))], 4096, d);
+    let w2 = o.weight_f16(&[&to_f16_bytes(&rng.fill(d * d, 0.03))], d, d);
+    let g = o.weight_f32(&rng.fill(d, 1.0), 1, d);
+    let b = o.weight_f32(&rng.fill(d, 1.0), 1, d);
+    let dw = o.weight_f32(&rng.fill(d * 9, 0.3), d, 9);
+    let u = o.weight_f32(&rng.fill(d, 0.1), 8, 128);
+    let mut kind = 0;
+    while kind < 7 {
+        let mut r = 0;
+        while r < reps {
+            match kind {
+                0 => o.matmul(x, &w1, None, y, t, Act::Silu, 0.0),
+                1 => o.matmul(x, &w2, None, y, t, Act::None, 1.0),
+                2 => o.layer_norm(x, y, t, d, &g, &b, 1e-5),
+                3 => o.dwconv1d_bn_silu(x, y, t, d, &dw, &g, &b),
+                4 => o.rel_attention(qkv, pos, &u, &u, y, t, 8, 128),
+                5 => o.glu(x, y, t, d),
+                _ => o.matmul(x, &w2, None, y, 2 * t - 1, Act::None, 0.0),
+            }
+            r += 1;
+        }
+        o.flush();
+        let names = ["ff up 1024->4096 silu", "proj 1024->1024 acc", "layer_norm", "dwconv1d", "rel_attention", "glu", "pos 1024->1024, 2T-1 rows"];
+        eprint!("{:<24} {}", names[kind], o.take_profile());
+        kind += 1;
+    }
+}

@@ -18,6 +18,7 @@ unsafe extern "C" {
     safe fn vx_begin(h: u64) -> i32;
     safe fn vx_dispatch(h: u64, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32) -> i32;
     safe fn vx_submit(h: u64) -> i64;
+    safe fn vx_kernel_times(h: u64, out: &mut [u64]) -> i32;
 }
 
 pub fn device_count() -> u32 {
@@ -61,4 +62,7 @@ pub fn dispatch(h: u64, kernel: u32, push: &[u32], gx: u32, gy: u32, gz: u32) ->
 }
 pub fn submit(h: u64) -> i64 {
     vx_submit(h)
+}
+pub fn kernel_times(h: u64, out: &mut [u64]) -> i32 {
+    vx_kernel_times(h, out)
 }

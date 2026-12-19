@@ -182,7 +182,7 @@ impl Frontend {
 
     /// Features as [n_frames][n_mels], row-major. `out` must hold
     /// n_frames(audio.len()) * n_mels values.
-    pub fn compute(&self, audio: &[f32], out: &mut [f32]) {
+    pub fn compute(&self, audio: &[f32], out: &mut [f32], threads: usize) {
         let n_fft = self.cfg.n_fft;
         let hop = self.cfg.hop;
         let n_mels = self.cfg.n_mels;
@@ -200,41 +200,48 @@ impl Frontend {
             i += 1;
         }
         let pad = n_fft / 2;
-        let mut re = vec![0.0f64; n_fft];
-        let mut im = vec![0.0f64; n_fft];
-        let mut power = vec![0.0f64; n_bins];
         let guard = 1.0f64 / 16777216.0;
-        let mut t = 0;
-        while t < frames {
-            // Frame t covers padded[t*hop .. t*hop + n_fft], padded = pad zeros + x + pad zeros.
-            let mut k = 0;
-            while k < n_fft {
-                let pos = t * hop + k;
-                let v = if pos >= pad && pos - pad < n { x[pos - pad] } else { 0.0 };
-                re[k] = v * self.window[k];
-                im[k] = 0.0;
-                k += 1;
-            }
-            self.fft(&mut re, &mut im);
-            let mut b = 0;
-            while b < n_bins {
-                power[b] = re[b] * re[b] + im[b] * im[b];
-                b += 1;
-            }
-            let mut m = 0;
-            while m < n_mels {
-                let mut acc = 0.0f64;
-                let row = m * n_bins;
+        let xr = &x;
+        // Frames are independent: split them across threads.
+        let frame = |first: usize, chunk: &mut [f32]| {
+            let mut re = vec![0.0f64; n_fft];
+            let mut im = vec![0.0f64; n_fft];
+            let mut power = vec![0.0f64; n_bins];
+            let rows = chunk.len() / n_mels;
+            let mut r = 0;
+            while r < rows {
+                let t = first + r;
+                // Frame t covers padded[t*hop .. t*hop + n_fft], padded = pad zeros + x + pad zeros.
+                let mut k = 0;
+                while k < n_fft {
+                    let pos = t * hop + k;
+                    let v = if pos >= pad && pos - pad < n { xr[pos - pad] } else { 0.0 };
+                    re[k] = v * self.window[k];
+                    im[k] = 0.0;
+                    k += 1;
+                }
+                self.fft(&mut re, &mut im);
                 let mut b = 0;
                 while b < n_bins {
-                    acc += (self.filters[row + b] as f64) * power[b];
+                    power[b] = re[b] * re[b] + im[b] * im[b];
                     b += 1;
                 }
-                out[t * n_mels + m] = (acc + guard).ln() as f32;
-                m += 1;
+                let mut m = 0;
+                while m < n_mels {
+                    let mut acc = 0.0f64;
+                    let row = m * n_bins;
+                    let mut b = 0;
+                    while b < n_bins {
+                        acc += (self.filters[row + b] as f64) * power[b];
+                        b += 1;
+                    }
+                    chunk[r * n_mels + m] = (acc + guard).ln() as f32;
+                    m += 1;
+                }
+                r += 1;
             }
-            t += 1;
-        }
+        };
+        crate::kernels::par_chunks(&mut out[..frames * n_mels], n_mels, frames, threads, &frame);
         // Per-feature normalization (unbiased std, +1e-5 on the std).
         let mut m = 0;
         while m < n_mels {

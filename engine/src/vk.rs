@@ -14,6 +14,9 @@ const K_DWCONV1D: u32 = 4;
 const K_ATTENTION: u32 = 5;
 const K_CONV2D: u32 = 6;
 const K_DWCONV2D: u32 = 7;
+const K_GEMM_REDUCE: u32 = 8;
+/// Split K until a GEMM has about this many workgroups.
+const TARGET_GROUPS: usize = 320;
 
 const CHUNK_BYTES: u64 = 512 << 20;
 const ATT_MAX_T: usize = 6144;
@@ -31,6 +34,7 @@ pub struct VkOps {
     weights: Vec<WeightLoc>,
     bufs: Vec<(u32, u64)>, // (vk buffer id, address)
     recording: bool,
+    scratch: Option<(u32, u64, usize)>, // split-K partials: (vk id, address, floats)
     pub gpu_ns: i64,
     pub dispatches: usize,
 }
@@ -53,7 +57,7 @@ impl VkOps {
             buf.truncate(n);
             return Err(format!("Vulkan device {}: {}", index, String::from_utf8(buf).unwrap_or_default()));
         }
-        Ok(VkOps { h, chunk_id: 0, chunk_addr: 0, chunk_used: 0, chunk_size: 0, weights: Vec::new(), bufs: Vec::new(), recording: false, gpu_ns: 0, dispatches: 0 })
+        Ok(VkOps { h, chunk_id: 0, chunk_addr: 0, chunk_used: 0, chunk_size: 0, weights: Vec::new(), bufs: Vec::new(), recording: false, scratch: None, gpu_ns: 0, dispatches: 0 })
     }
 
     fn fail(&self, what: &str) -> ! {
@@ -177,6 +181,7 @@ impl Ops for VkOps {
         let n = w.rows;
         let k = w.cols;
         assert!(x.len >= m * k && out.len >= m * n, "matmul: buffer too small");
+        assert!(m > 0 && k > 0);
         let mut flags: u32 = match act {
             Act::None => 0,
             Act::Relu => 2,
@@ -196,6 +201,43 @@ impl Ops for VkOps {
         if accumulate != 0.0 {
             flags |= 8;
         }
+        let groups = ceil_div(n, 64) as usize * ceil_div(m, 64) as usize;
+        let mut splits = 1;
+        if groups < TARGET_GROUPS {
+            splits = (TARGET_GROUPS + groups - 1) / groups;
+            if splits > k / 128 {
+                splits = k / 128;
+            }
+            if splits < 1 {
+                splits = 1;
+            }
+        }
+        let kchunk = ((k + splits - 1) / splits + 15) / 16 * 16;
+        let splits = (k + kchunk - 1) / kchunk;
+        if splits > 1 {
+            let need = splits * m * n;
+            let grow = match self.scratch {
+                Some((_, _, have)) => have < need,
+                None => true,
+            };
+            if grow {
+                if self.recording {
+                    self.flush();
+                }
+                let id = vkffi::alloc(self.h, (need * 4) as u64);
+                if id == 0 {
+                    self.fail("scratch allocation");
+                }
+                self.scratch = Some((id, vkffi::address(self.h, id), need));
+            }
+            // The partial pass writes raw sums to the scratch buffer.
+            let scratch_addr = match self.scratch {
+                Some((_, a, _)) => a,
+                None => 0,
+            };
+            p[4] = (scratch_addr & 0xffff_ffff) as u32;
+            p[5] = (scratch_addr >> 32) as u32;
+        }
         p.push(m as u32);
         p.push(n as u32);
         p.push(k as u32);
@@ -203,13 +245,28 @@ impl Ops for VkOps {
         p.push(k as u32);
         p.push(k as u32);
         p.push(n as u32);
-        p.push(0);
+        p.push(kchunk as u32);
         p.push(accumulate.to_bits());
         let kernel = match w.dtype {
             DType::F16 => K_GEMM_F16,
             DType::F32 => K_GEMM_F32,
         };
-        self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), 1);
+        self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32);
+        if splits > 1 {
+            let mut r: Vec<u32> = Vec::with_capacity(12);
+            r.push(p[4]);
+            r.push(p[5]);
+            push_addr(&mut r, self.baddr(out));
+            r.push(p[6]);
+            r.push(p[7]);
+            r.push(m as u32);
+            r.push(n as u32);
+            r.push(splits as u32);
+            r.push(flags);
+            r.push(n as u32);
+            r.push(accumulate.to_bits());
+            self.dispatch(K_GEMM_REDUCE, &r, ceil_div(m * n, 256), 1, 1);
+        }
     }
 
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32) {
@@ -293,8 +350,26 @@ impl Ops for VkOps {
             if ns < 0 {
                 self.fail("submit");
             }
-            self.gpu_ns = ns;
+            self.gpu_ns += ns;
         }
+    }
+
+    fn take_profile(&mut self) -> String {
+        let mut s = format!("  gpu {:.2} ms over {} dispatches\n", (self.gpu_ns as f64) / 1e6, self.dispatches);
+        let mut kt = vec![0u64; 32];
+        if vkffi::kernel_times(self.h, &mut kt) == 0 {
+            let names = ["gemm_f16", "gemm_f32", "layernorm", "glu", "dwconv1d", "attention", "conv2d_s2", "dwconv2d_s2", "gemm_reduce"];
+            let mut k = 0;
+            while k < names.len() {
+                if kt[2 * k + 1] > 0 {
+                    s.push_str(&format!("    {:<12} {:>8.2} ms {:>6} calls\n", names[k], (kt[2 * k] as f64) / 1e6, kt[2 * k + 1]));
+                }
+                k += 1;
+            }
+        }
+        self.gpu_ns = 0;
+        self.dispatches = 0;
+        s
     }
 }
 

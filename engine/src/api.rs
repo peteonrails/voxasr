@@ -123,7 +123,8 @@ impl Engine {
         }
         self.ensure(n_mel);
         let n_mels = self.model.mel.n_mels;
-        self.frontend.compute(pcm, &mut self.mel_host[..n_mel * n_mels]);
+        let mel_threads = if self.threads < 4 { self.threads } else { 4 };
+        self.frontend.compute(pcm, &mut self.mel_host[..n_mel * n_mels], mel_threads);
         let mel_ms = ms(t0);
 
         let t1 = Instant::now();

@@ -102,6 +102,15 @@ pub struct Plan {
     pub cv: Buf,
 }
 
+/// Relative positions for `layers_with`.
+#[derive(Clone, Copy)]
+pub enum Positions<'a> {
+    /// The sinusoid table for this T (rows T-1 .. -(T-1)), projected per layer.
+    Table(Buf),
+    /// Each layer's projected table for `cap_t` frames (`project_positions`).
+    Projected(&'a [Buf], usize),
+}
+
 pub fn encoder_len(n_mel: usize) -> usize {
     s2_len(s2_len(s2_len(n_mel)))
 }
@@ -208,6 +217,23 @@ impl Encoder {
     /// Queue the conformer layers over the `t` frames in `plan.x`, [T][d].
     /// Returns the buffer that holds the result (`plan.x` or `plan.x2`).
     pub fn layers(&self, ops: &mut dyn Ops, plan: &Plan, pos: Buf, t: usize) -> Buf {
+        self.layers_with(ops, plan, Positions::Table(pos), t)
+    }
+
+    /// Project the relative positions for `cap_t` frames (rows `cap_t - 1`
+    /// .. `-(cap_t - 1)` of `pos`) through every layer's position weights
+    /// into `out[layer]`, each [2 cap_t - 1][d]. The projection is row by
+    /// row, so a sequence of `t <= cap_t` frames reads the middle rows
+    /// (see `Positions::Projected`).
+    pub fn project_positions(&self, ops: &mut dyn Ops, pos: Buf, cap_t: usize, out: &[Buf]) {
+        for (l, o) in self.layers.iter().zip(out.iter()) {
+            ops.matmul(pos, &l.pos, None, *o, 2 * cap_t - 1, Act::None, 0.0);
+        }
+    }
+
+    /// As `layers`, with the positions given either as the table (projected
+    /// per layer here) or already projected for `cap_t` frames.
+    pub fn layers_with(&self, ops: &mut dyn Ops, plan: &Plan, pos: Positions, t: usize) -> Buf {
         let d = self.d_model;
         let dk = d / self.heads;
         let eps = 1e-5;
@@ -223,8 +249,14 @@ impl Encoder {
             // Self-attention with relative positions.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_attn.gamma, &l.norm_attn.beta, eps);
             ops.matmul(plan.h, &l.qkv, l.qkv_b.as_ref(), plan.big, t, Act::None, 0.0);
-            ops.matmul(pos, &l.pos, None, plan.pos_p, 2 * t - 1, Act::None, 0.0);
-            ops.rel_attention(plan.big, plan.pos_p, &l.bias_u, &l.bias_v, plan.att, t, self.heads, dk, self.att_window);
+            let pos_p = match pos {
+                Positions::Table(table) => {
+                    ops.matmul(table, &l.pos, None, plan.pos_p, 2 * t - 1, Act::None, 0.0);
+                    plan.pos_p
+                }
+                Positions::Projected(per_layer, cap_t) => per_layer[li].view((cap_t - t) * d),
+            };
+            ops.rel_attention(plan.big, pos_p, &l.bias_u, &l.bias_v, plan.att, t, self.heads, dk, self.att_window);
             ops.matmul(plan.att, &l.out, l.out_b.as_ref(), cur, t, Act::None, 1.0);
             // Convolution module.
             ops.layer_norm(cur, plan.h, t, d, &l.norm_conv.gamma, &l.norm_conv.beta, eps);

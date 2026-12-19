@@ -15,6 +15,7 @@
 //!   --snapshot-out FILE    where --stop-at-ms writes the stream's snapshot
 //!   --restore FILE         continue a snapshot: feed the wav from where it stopped
 //!   --runs N               one warmup, then N timed runs; report the median
+//!   --timings              per-op profile on stderr (CPU: with VOXASR_PROFILE=1)
 //!   --device, --threads, --kernels as for transcription
 //!
 //! Prints one JSON line on stderr: audio length, wall time, real-time factor,
@@ -77,6 +78,7 @@ pub fn main(args: &[String]) {
     let mut snap_out: Option<String> = None;
     let mut restore: Option<String> = None;
     let mut runs = 0usize;
+    let mut timings = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -113,6 +115,7 @@ pub fn main(args: &[String]) {
             "--snapshot-out" => snap_out = Some(next()),
             "--restore" => restore = Some(next()),
             "--runs" => runs = next().parse().unwrap_or_else(|_| usage()),
+            "--timings" => timings = true,
             "--device" => device_s = next(),
             "--threads" => threads = next().parse().unwrap_or_else(|_| usage()),
             "--kernels" => kernels_s = next(),
@@ -175,6 +178,9 @@ pub fn main(args: &[String]) {
     } else {
         once(&mut d)
     };
+    if timings {
+        eprint!("{}", d.take_profile());
+    }
     if let (Some(f), Some(_)) = (&snap_out, stop_at) {
         std::fs::write(f, d.snapshot()).unwrap_or_else(|e| die(format!("{}: {}", f, e)));
     }

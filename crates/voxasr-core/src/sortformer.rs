@@ -21,7 +21,7 @@
 //! 4. move the chunk's frames through the FIFO into the speaker cache,
 //!    compressing the cache to its size when it overflows ([`StreamState`]).
 
-use crate::conformer::{rel_positions, Encoder, Norm, Plan};
+use crate::conformer::{rel_positions, Encoder, Norm, Plan, Positions};
 use crate::gguf::{Gguf, TensorSource};
 use crate::load::{self, host, key_usize, mat, norm, vecw};
 use crate::mel::MelConfig;
@@ -108,6 +108,9 @@ pub struct SfPlan {
     pub tf_att: Buf,
     pub tf_big: Buf,
     pub preds: Buf,
+    /// Each conformer layer's projected relative positions for `cap_t`
+    /// frames: they depend only on the length, so they are computed once.
+    pub pos_proj: Vec<Buf>,
 }
 
 impl Sortformer {
@@ -168,7 +171,7 @@ impl Sortformer {
             ])
         })();
         let plan = match r {
-            Ok(b) => SfPlan { enc, cap_t, tf_x: b[0], tf_y: b[1], tf_qkv: b[2], tf_att: b[3], tf_big: b[4], preds: b[5] },
+            Ok(b) => SfPlan { enc, cap_t, tf_x: b[0], tf_y: b[1], tf_qkv: b[2], tf_att: b[3], tf_big: b[4], preds: b[5], pos_proj: Vec::new() },
             Err(e) => {
                 ops.arena_free(a);
                 return Err(e);
@@ -179,7 +182,16 @@ impl Sortformer {
         let d = self.encoder.d_model;
         let mut pos = vec![0.0f32; (2 * cap_t - 1) * d];
         rel_positions(cap_t, d, &mut pos);
-        if let Err(e) = ops.write(plan.enc.pos_in, &pos) {
+        let mut plan = plan;
+        let r = (|| -> Result<(), EngineError> {
+            ops.write(plan.enc.pos_in, &pos)?;
+            for _ in 0..self.encoder.layers.len() {
+                plan.pos_proj.push(ops.buffer(a, (2 * cap_t - 1) * d)?);
+            }
+            self.encoder.project_positions(ops, plan.enc.pos_in, cap_t, &plan.pos_proj);
+            ops.flush()
+        })();
+        if let Err(e) = r {
             ops.arena_free(a);
             return Err(e);
         }
@@ -207,8 +219,7 @@ impl Sortformer {
             return Err(EngineError::Failed(format!("sortformer: {} frames (at most {})", t, plan.cap_t)));
         }
         ops.upload(plan.enc.x, &emb[..t * d])?;
-        let pos = plan.enc.pos_in.view((plan.cap_t - t) * d);
-        let enc = self.encoder.layers(ops, &plan.enc, pos, t);
+        let enc = self.encoder.layers_with(ops, &plan.enc, Positions::Projected(&plan.pos_proj, plan.cap_t), t);
         ops.matmul(enc, &self.proj_w, Some(&self.proj_b), plan.tf_x, t, Act::None, 0.0);
         let eps = 1e-5;
         let dk = tfd / self.tf_heads;

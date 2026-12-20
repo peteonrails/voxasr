@@ -38,7 +38,7 @@ pub fn release_free_memory() {
 /// 2 MB at a time.
 pub fn advise_hugepages(addr: usize, bytes: usize) {
     const HUGE: usize = 2 << 20;
-    let start = (addr + HUGE - 1) / HUGE * HUGE;
+    let start = addr.div_ceil(HUGE) * HUGE;
     let end = (addr + bytes) / HUGE * HUGE;
     if end > start {
         unsafe { madvise(start as *mut u8, end - start, MADV_HUGEPAGE) };

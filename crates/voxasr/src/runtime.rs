@@ -345,6 +345,8 @@ fn host_decode_env() -> bool {
     std::env::var("VOXASR_HOST_DECODE").map(|v| v == "1").unwrap_or(false)
 }
 
+// One per model or session: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Cpu(Arc<CpuWeights>),
     Vk { ctx: Arc<DeviceCtx>, weights: Arc<VkWeights>, dec: VkTdtWeights },
@@ -423,6 +425,8 @@ impl Model {
     }
 }
 
+// One per model or session: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum SessionOps {
     Cpu(CpuOps),
     Vk(VkOps, VkTdtState),

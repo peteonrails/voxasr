@@ -184,7 +184,8 @@ fn compare(rt: &Runtime, files: &[String]) {
         let c = gs.transcribe(&pcm).unwrap_or_else(|e| die(e));
         gs.cpu_decode = true;
         let same = a.text == b.text && b.text == c.text;
-        bad |= !same || !(err < 1e-2);
+        // A NaN error counts as bad.
+        bad |= !same || err.partial_cmp(&1e-2) != Some(std::cmp::Ordering::Less);
         println!("  {}: joint input max rel err {:.2e}, transcripts {}", f, err, if same { "identical" } else { "DIFFER" });
         if !same {
             println!("    cpu: {}\n    gpu: {}\n    gpu decode: {}", a.text, b.text, c.text);

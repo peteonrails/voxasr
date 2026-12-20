@@ -128,16 +128,23 @@ impl Encoder {
             wide = 3 * d;
         }
         let a = ops.arena_create();
+        // The subsampling runs s1 -> s2a -> s2b -> s3a -> s3b, each stage
+        // reading only the one before it, so two buffers carry all five:
+        // s2b and s3b reuse s1 (dead after the first depthwise conv), s3a
+        // reuses s2a. s1 alone is ~60% of the arena.
+        let alias = |b: Buf, len: usize| Buf { id: b.id, len, off: b.off };
         let plan = (|| -> Result<Plan, EngineError> {
+            let s1 = ops.buffer(a, t1 * f1 * c)?;
+            let s2a = ops.buffer(a, t2 * f2 * c)?;
             Ok(Plan {
                 arena: a,
                 cap_mel,
                 mel: ops.buffer(a, cap_mel * self.n_mels)?,
-                s1: ops.buffer(a, t1 * f1 * c)?,
-                s2a: ops.buffer(a, t2 * f2 * c)?,
-                s2b: ops.buffer(a, t2 * f2 * c)?,
-                s3a: ops.buffer(a, t * f3 * c)?,
-                s3b: ops.buffer(a, t * f3 * c)?,
+                s1,
+                s2a,
+                s2b: alias(s1, t2 * f2 * c),
+                s3a: alias(s2a, t * f3 * c),
+                s3b: alias(s1, t * f3 * c),
                 x: ops.buffer(a, t * d)?,
                 x2: ops.buffer(a, t * d)?,
                 h: ops.buffer(a, t * d)?,

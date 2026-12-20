@@ -5,7 +5,7 @@ set -u
 cd "$(dirname "$0")/.."
 M=${MODEL:-$HOME/.local/share/voxtype/models/parakeet-tdt-0.6b-v3-F16.gguf}
 F=$HOME/Work/voxtype/.worktrees/rattle-poc/tests/fixtures/vad/speech_long.wav
-V=$PWD/target/release/voxasr
+V=${VOX:-$PWD/target/release/voxasr}
 ERR=$(mktemp); trap "rm -f $ERR" EXIT
 for fault in device_lost@1 device_lost@3 fence_timeout@1 fence_timeout@4; do
   for fb in "" --fallback; do

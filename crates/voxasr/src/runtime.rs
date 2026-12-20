@@ -276,6 +276,8 @@ impl Runtime {
                 // Only F16 tensors are used in place (Q8_0 is repacked).
                 let f16: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_F16).map(|t| (t.start, t.nbytes)).collect();
                 loader.load_bulk(path, &f16).map_err(Error::Device)?;
+                let q8: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_Q8_0).map(|t| (t.start, t.nbytes)).collect();
+                loader.load_raw_q8(path, &q8).map_err(Error::Device)?;
                 if trace {
                     eprintln!("load: bulk weights {:.1} ms", ms(tl));
                 }

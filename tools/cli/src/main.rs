@@ -23,7 +23,8 @@
 //!   --repeat N                          run each file N times, report the fastest
 //!   --runs N                            one warmup, then N timed runs; print the median
 //!   --timings                           print timings to stderr
-//!   --mem                               print this process's GPU memory resident in VRAM and in GTT (DRM fdinfo) after load and after each file
+//!   --mem                               print this process's GPU memory resident in VRAM and in GTT (DRM fdinfo), and its RSS, after load and after each file
+//!   --prepare S                         size the session for S seconds of audio before the first file (as voxtype does while the user speaks)
 //!   --words                             after the transcript, one line per word: word<TAB>t0_ms<TAB>t1_ms<TAB>text
 //!   --fallback                          if the GPU is lost, reload on the CPU and retry
 //!   --lang xx                           language to transcribe (Cohere; default en)
@@ -334,9 +335,13 @@ fn drm_resident() -> Option<(u64, u64)> {
 
 /// `--mem`: where this process's GPU memory sits.
 pub(crate) fn report_mem(when: &str) {
+    let rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|k| k.parse::<u64>().ok()))
+        .unwrap_or(0);
     match drm_resident() {
-        Some((v, g)) => eprintln!("mem {}: resident vram {} MiB, gtt {} MiB", when, v >> 20, g >> 20),
-        None => eprintln!("mem {}: no DRM memory reported", when),
+        Some((v, g)) => eprintln!("mem {}: resident vram {} MiB, gtt {} MiB, rss {} MiB", when, v >> 20, g >> 20, rss >> 10),
+        None => eprintln!("mem {}: no DRM memory reported, rss {} MiB", when, rss >> 10),
     }
 }
 
@@ -614,6 +619,7 @@ fn main() {
     let mut timings = false;
     let mut fallback = false;
     let mut mem = false;
+    let mut prepare: Option<f64> = None;
     let mut words = false;
     let mut files: Vec<String> = Vec::new();
     let mut mode = "";
@@ -649,6 +655,7 @@ fn main() {
             "--timings" => timings = true,
             "--fallback" => fallback = true,
             "--mem" => mem = true,
+            "--prepare" => prepare = Some(next(&mut i).parse::<f64>().unwrap_or_else(|_| usage())),
             "--words" => words = true,
             "--lang" => lang = Some(next(&mut i)),
             _ if a.starts_with("--") => usage(),
@@ -732,6 +739,12 @@ fn main() {
     eprintln!("voxasr: device {}, {} CPU threads, model loaded in {:.0} ms", model.device, rt.threads(), ms(t0));
     if mem {
         report_mem("after load");
+    }
+    if let Some(secs) = prepare {
+        session.prepare(secs).unwrap_or_else(|e| die(e));
+        if mem {
+            report_mem(&format!("after prepare({secs} s)"));
+        }
     }
     for f in &files[1..] {
         let pcm = read_wav(f);

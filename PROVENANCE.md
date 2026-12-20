@@ -53,7 +53,7 @@ below; the notices are at the end.
 |---|---|
 | `ctx.rs` | Vulkan 1.2 spec (buffer device address, push constants, pipeline barriers, timestamp queries, fences, `VK_ERROR_DEVICE_LOST`); ash 0.38 API. Was voxvk (original). |
 | `vk.rs`, `vkdec.rs` | Original. Q8_0 activation quantization before Q8_0 products: ggml's behaviour (its Vulkan backend's integer-dot paths take quantized activations); the transcripts of transcribe.cpp 0.5.2 on Vulkan match only with it (`long30`). |
-| `shaders/attention_rows64.comp`, `gemv1_f16.comp`, `add.comp`, `im2col3.comp` | Original (row-per-lane online-softmax attention; one-row F16 product after `gemv_q.glsl`'s layout). |
+| `shaders/attention_rows64.comp`, `gemv1_f16.comp`, `add.comp`, `im2col3.comp`, `gemm_cm_f16.comp` | Original (online-softmax attention with four rows and a quarter head a lane; one-row F16 product after `gemv_q.glsl`'s layout; the cooperative-matrix GEMM written from the GL_KHR_cooperative_matrix spec; rounding the activations to f16 as they are staged mirrors ggml's cooperative-matrix GEMM, a behaviour, not its code). |
 | `shaders/*` | Original GLSL (`gemm_big4_q8i`: per-block exact integer dot products of int8 activations and weights, then both scales, the scheme ggml's integer-dot paths use, written from the GL_EXT_integer_dot_product spec; `mha` split over keys with a combine pass: the standard flash-decoding scheme); `load_qb` for B_Q4K decodes ggml's `block_q4_K` (layout as for `kquant.rs`) and `quant_q8k.comp` follows `quantize_row_q8_K_ref`. GL_EXT_buffer_reference / _uvec2 specs. Tiled shared-memory GEMM is the standard textbook scheme. |
 
 ## voxasr (facade)

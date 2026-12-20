@@ -26,6 +26,7 @@
 //!   --mem                               print this process's GPU memory resident in VRAM and in GTT (DRM fdinfo) after load and after each file
 //!   --words                             after the transcript, one line per word: word<TAB>t0_ms<TAB>t1_ms<TAB>text
 //!   --fallback                          if the GPU is lost, reload on the CPU and retry
+//!   --lang xx                           language to transcribe (Cohere; default en)
 //!
 //! Fault injection: VOXASR_FAULT=device_lost@N or fence_timeout@N fails the
 //! Nth GPU submission.
@@ -582,6 +583,7 @@ fn main() {
     let mut files: Vec<String> = Vec::new();
     let mut mode = "";
     let mut i = 1;
+    let mut lang: Option<String> = None;
     let mut list = false;
     while i < args.len() {
         let a = args[i].as_str();
@@ -613,6 +615,7 @@ fn main() {
             "--fallback" => fallback = true,
             "--mem" => mem = true,
             "--words" => words = true,
+            "--lang" => lang = Some(next(&mut i)),
             _ if a.starts_with("--") => usage(),
             _ => files.push(args[i].clone()),
         }
@@ -685,6 +688,9 @@ fn main() {
     let mut model = rt.load(&files[0], &choice).unwrap_or_else(|e| die(e));
     let t_loaded = ms(t0);
     let mut session = model.session().unwrap_or_else(|e| die(e));
+    if let Some(l) = &lang {
+        session.set_language(l).unwrap_or_else(|e| die(e));
+    }
     if std::env::var("VOXASR_LOAD_TRACE").is_ok() {
         eprintln!("load: returned {:.1} ms, session {:.1} ms", t_loaded, ms(t0));
     }

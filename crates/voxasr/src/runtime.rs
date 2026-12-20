@@ -618,6 +618,7 @@ impl Model {
             proj_host: Vec::new(),
             state,
             co: None,
+            lang_prompt: None,
         })
     }
 }
@@ -656,10 +657,14 @@ pub struct Session {
     state: DecodeState,
     /// The decoder's buffers and scratch, on Cohere models.
     co: Option<CohereState>,
+    /// The prompt for `set_language`'s language, before the plan exists.
+    lang_prompt: Option<Vec<usize>>,
 }
 
 struct CohereState {
     dec: DecPlan,
+    /// The decoder prompt for this session's language.
+    prompt: Vec<usize>,
     logits: Vec<f32>,
     host: Vec<f32>,
 }
@@ -763,7 +768,11 @@ impl Session {
             }
         };
         self.mel_host = vec![0.0f32; cap * n_mels];
-        self.co = Some(CohereState { dec, logits: Vec::new(), host: Vec::new() });
+        let prompt = match self.co.take() {
+            Some(old) => old.prompt,
+            None => self.lang_prompt.clone().unwrap_or_else(|| c.prompt.clone()),
+        };
+        self.co = Some(CohereState { dec, prompt, logits: Vec::new(), host: Vec::new() });
         self.plan = Some(plan);
         Ok(())
     }
@@ -794,10 +803,27 @@ impl Session {
         ops.flush()?;
         let encode_ms = ms(t1);
         let t2 = Instant::now();
-        let tokens = c.greedy(ops, &co.dec, t_out, &mut co.logits, &mut co.host)?;
+        let tokens = c.greedy(ops, &co.dec, &co.prompt, t_out, &mut co.logits, &mut co.host)?;
         let text = cohere::detokenize(&c.vocab, &tokens);
         let decode_ms = ms(t2);
         Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
+
+    /// The language to transcribe (an ISO 639-1 code such as "en" or "fr"),
+    /// on models whose decoder takes one in its prompt (Cohere). Fails if
+    /// the model has no token for it; models without a language prompt
+    /// ignore it.
+    pub fn set_language(&mut self, lang: &str) -> Result<(), Error> {
+        let Def::Cohere(c) = &self.model.def else { return Ok(()) };
+        let p = cohere::prompt(&c.vocab, lang).map_err(Error::Model)?;
+        if p.len() != c.prompt.len() {
+            return Err(Error::Model(String::from("language prompt has an unexpected length")));
+        }
+        if let Some(co) = self.co.as_mut() {
+            co.prompt = p.clone();
+        }
+        self.lang_prompt = Some(p);
+        Ok(())
     }
 
     /// Debug hook (Cohere): run the encoder on `pcm` and return each

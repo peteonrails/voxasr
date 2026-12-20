@@ -2,6 +2,7 @@
 # Official speed tables: voxasr against transcribe.cpp 0.5.2.
 #   bench/official.sh cpu|vulkan
 # Env: PRECS (default "F16 Q8_0"), THREADS (cpu default "1 8", vulkan "8"),
+#      MODEL (file name before -<prec>.gguf, default parakeet-tdt-0.6b-v3),
 #      CLIPS (newline-separated paths), ROUNDS (3), N (7), E (5).
 #
 # A row is one backend x precision x clip x thread count. Each row checks the
@@ -73,13 +74,13 @@ echo "# $(date -Is) backend $BACKEND; voxasr $(git rev-parse --short HEAD)$(git 
 echo "# $($VOX --list-devices | grep -E 'kernel sets|^vulkan:0' | tr '\n' ';')"
 printf '%-5s %-13s %3s | %9s %9s %6s | %9s %9s %6s | %-4s | %s\n' prec clip thr "ref st" "vox st" "ratio" "ref e2e" "vox e2e" "ratio" text "zmm, load at start (1/5/15 min)$([ "$BACKEND" = vulkan ] && echo ', gpu busy %')"
 for prec in $PRECS; do
-  M=$MDIR/parakeet-tdt-0.6b-v3-$prec.gguf
+  M=$MDIR/${MODEL:-parakeet-tdt-0.6b-v3}-$prec.gguf
   for f in $CLIPS; do
     for th in $THREADS; do
       zmm=$(objdump -d "$REF" | grep -c zmm)
       if [ "$zmm" -ne "$ZMM_WANT" ]; then echo "reference has $zmm zmm instructions, want $ZMM_WANT" >&2; exit 1; fi
       ld=$(cut -d' ' -f1-3 /proc/loadavg)
-      [ "$BACKEND" = vulkan ] && ld="$ld, gpu $(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | tr '\n' ' ' | trim)"
+      [ "$BACKEND" = vulkan ] && ld="$ld, gpu $(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | tr '\n' ' ' | trim)%, vram used $(awk '{ s += $1 } END { printf "%d", s / 1048576 }' /sys/class/drm/card*/device/mem_info_vram_used 2>/dev/null) MiB"
       rs_all=""; vs_all=""; re_all=""; ve_all=""; rst=""; ret=""; same=yes
       for r in $(seq 1 "$ROUNDS"); do
         {

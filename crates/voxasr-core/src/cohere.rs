@@ -413,20 +413,20 @@ impl Cohere {
     }
 
     /// Greedy decoding against the `t` encoder frames whose cross-attention
-    /// keys and values `queue_cross` queued: the prompt in one pass, then a
+    /// keys and values `queue_cross` queued: `prompt` in one pass, then a
     /// token per step until the end token or `max_seq` positions. `step`
     /// reads the logits after each pass and returns the next token (the
     /// first highest logit); `host` is scratch for embeddings. Returns the
     /// tokens after the prompt, without the end token.
-    pub fn greedy(&self, ops: &mut dyn Ops, plan: &DecPlan, t: usize, logits: &mut Vec<f32>, host: &mut Vec<f32>) -> Result<Vec<usize>, EngineError> {
+    pub fn greedy(&self, ops: &mut dyn Ops, plan: &DecPlan, prompt: &[usize], t: usize, logits: &mut Vec<f32>, host: &mut Vec<f32>) -> Result<Vec<usize>, EngineError> {
         let d = self.d;
-        let p = self.prompt.len();
+        let p = prompt.len();
         if p == 0 || p > plan.cap_rows || p >= self.max_seq {
             return Err(EngineError::Failed(String::from("prompt does not fit the decoder plan")));
         }
         logits.resize(self.vocab_n, 0.0);
         host.resize(p * d, 0.0);
-        self.embed(&self.prompt, 0, &mut host[..p * d]);
+        self.embed(prompt, 0, &mut host[..p * d]);
         ops.upload(plan.h, &host[..p * d])?;
         self.queue_tokens(ops, plan, p, 0, t);
         let mut out: Vec<usize> = Vec::new();

@@ -45,10 +45,17 @@ below; the notices are at the end.
 | `avx2.rs` | Original intrinsics: 6x16 tiles (the 12-accumulator shape of voxasr's earlier `gemm_panels`), `vpmaddubsw` Q8 tile. |
 | `lib.rs` | Original. |
 
+## voxasr-arm
+
+| Module | Sources |
+|---|---|
+| `neon.rs`, `dot.rs`, `i8mm.rs`, `lib.rs` | Original intrinsics and inline assembly, written from Arm's published documentation: the Arm Architecture Reference Manual (A64 `FCVTL`/`FCVTL2`, `SDOT` by element, `SMMLA` and its 2x8 by 8x2 operand layout, FEAT_DotProd / FEAT_I8MM) and Arm's NEON intrinsics reference (`vdotq_laneq_s32`, `vmull_s8`, `vpadalq_s16`, `vmlal_s8`). Shapes mirror voxasr-x86 (6x16 tiles, 4-panel matvec, the same panel layouts). The `smull` + `sadalp` int8 pattern and zipping weight groups into `smmla` column pairs are standard techniques; no ggml ARM kernel was read or translated. The exp polynomial, silu, sigmoid, epilogue and reductions repeat `voxasr_core::kernels` and the AVX2 set operation by operation. |
+
 ## voxasr-vk
 
 | Module | Sources |
 |---|---|
+| `caps.rs` | Original. SPIR-V binary layout (Khronos SPIR-V spec: instruction words, `OpExecutionMode LocalSize`, `OpTypeArray`, `OpVariable` with `Workgroup` storage class) for reading each kernel's workgroup memory and local size. Device facts quoted in comments (turnip's subgroup sizes, 32 KB of shared memory, signed packed dot products not accelerated, no cooperative matrices) were read from Mesa 26.3.2 (MIT): `src/freedreno/vulkan/tu_device.cc`, `src/freedreno/common/freedreno_devices.py`, `freedreno_dev_info.py`. No Mesa code is used. |
 | `ctx.rs` | Vulkan 1.2 spec (buffer device address, push constants, pipeline barriers, timestamp queries, fences, `VK_ERROR_DEVICE_LOST`); ash 0.38 API. Was voxvk (original). |
 | `vk.rs`, `vkdec.rs` | Original. Q8_0 activation quantization before Q8_0 products: ggml's behaviour (its Vulkan backend's integer-dot paths take quantized activations); the transcripts of transcribe.cpp 0.5.2 on Vulkan match only with it (`long30`). |
 | `shaders/*` | Original GLSL (`gemm_big4_q8i`: per-block exact integer dot products of int8 activations and weights, then both scales, the scheme ggml's integer-dot paths use, written from the GL_EXT_integer_dot_product spec; `mha` split over keys with a combine pass: the standard flash-decoding scheme); `load_qb` for B_Q4K decodes ggml's `block_q4_K` (layout as for `kquant.rs`) and `quant_q8k.comp` follows `quantize_row_q8_K_ref`. GL_EXT_buffer_reference / _uvec2 specs. Tiled shared-memory GEMM is the standard textbook scheme. |

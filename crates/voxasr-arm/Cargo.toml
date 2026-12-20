@@ -1,0 +1,10 @@
+[package]
+name = "voxasr-arm"
+description = "AArch64 kernel sets for voxasr: NEON, plus dotprod and i8mm int8 tiles, chosen at run time."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+voxasr-core = { path = "../voxasr-core" }

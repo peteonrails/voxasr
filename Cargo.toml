@@ -1,13 +1,14 @@
 # voxasr: a speech inference engine in plain Rust on stable rustc.
 #   crates/voxasr-core  the Rattle-ready core: no unsafe, no dependencies
 #   crates/voxasr-x86   x86-64 intrinsics kernel sets (AVX2+FMA+F16C, AVX-512)
+#   crates/voxasr-arm   AArch64 intrinsics kernel sets (NEON, dotprod, i8mm)
 #   crates/voxasr-vk    the Vulkan backend on ash (libvulkan is dlopen'd)
 #   crates/voxasr       the facade: Runtime, Model, sessions, device selection
 #   tools/cli           command line: transcribe, --selftest, --compare, bench
 #   tools/reftool       transcribe-cpp 0.5.2 reference runner (own workspace)
 [workspace]
-members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-vk", "crates/voxasr", "tools/cli"]
-default-members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-vk", "crates/voxasr", "tools/cli"]
+members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-arm", "crates/voxasr-vk", "crates/voxasr", "tools/cli"]
+default-members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-arm", "crates/voxasr-vk", "crates/voxasr", "tools/cli"]
 exclude = ["tools/reftool"]
 resolver = "2"
 

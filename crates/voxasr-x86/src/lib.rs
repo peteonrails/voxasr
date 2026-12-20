@@ -41,6 +41,7 @@ pub fn detect() -> Features {
 /// The kernel sets this processor can run, best first (the portable set,
 /// in `voxasr_core::kernels::PORTABLE`, is not listed).
 pub fn kernel_sets() -> Vec<&'static KernelSet> {
+    #[allow(unused_mut)]
     let mut v: Vec<&'static KernelSet> = Vec::new();
     #[cfg(target_arch = "x86_64")]
     {

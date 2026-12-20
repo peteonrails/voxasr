@@ -9,4 +9,5 @@ publish.workspace = true
 [dependencies]
 voxasr-core = { path = "../voxasr-core" }
 voxasr-x86 = { path = "../voxasr-x86" }
+voxasr-arm = { path = "../voxasr-arm" }
 voxasr-vk = { path = "../voxasr-vk" }

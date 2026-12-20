@@ -103,6 +103,12 @@ pub enum KernelChoice {
     Portable,
     Avx2,
     Avx512,
+    /// AArch64 Advanced SIMD.
+    Neon,
+    /// AArch64 with the int8 tiles on `sdot`.
+    NeonDotprod,
+    /// AArch64 with the Q8_0 tile on `smmla`.
+    NeonI8mm,
 }
 
 pub fn parse_kernels(s: &str) -> Result<KernelChoice, String> {
@@ -111,13 +117,17 @@ pub fn parse_kernels(s: &str) -> Result<KernelChoice, String> {
         "portable" => Ok(KernelChoice::Portable),
         "avx2" => Ok(KernelChoice::Avx2),
         "avx512" => Ok(KernelChoice::Avx512),
-        _ => Err(format!("unknown kernel set '{}' (auto, portable, avx2, avx512)", s)),
+        "neon" => Ok(KernelChoice::Neon),
+        "neon-dotprod" => Ok(KernelChoice::NeonDotprod),
+        "neon-i8mm" => Ok(KernelChoice::NeonI8mm),
+        _ => Err(format!("unknown kernel set '{}' (auto, portable, avx2, avx512, neon, neon-dotprod, neon-i8mm)", s)),
     }
 }
 
 /// The kernel sets this processor can run, best first, the portable set last.
 pub fn available_kernels() -> Vec<&'static KernelSet> {
     let mut v = voxasr_x86::kernel_sets();
+    v.extend(voxasr_arm::kernel_sets());
     v.push(&voxasr_core::kernels::PORTABLE);
     v
 }
@@ -130,6 +140,9 @@ pub fn pick_kernels(choice: KernelChoice) -> Result<&'static KernelSet, String> 
         KernelChoice::Portable => "portable",
         KernelChoice::Avx2 => "avx2",
         KernelChoice::Avx512 => "avx512",
+        KernelChoice::Neon => "neon",
+        KernelChoice::NeonDotprod => "neon-dotprod",
+        KernelChoice::NeonI8mm => "neon-i8mm",
     };
     match sets.into_iter().find(|s| s.name == want) {
         Some(s) => Ok(s),

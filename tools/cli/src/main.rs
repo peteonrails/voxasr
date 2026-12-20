@@ -19,7 +19,9 @@
 //! Options:
 //!   --device auto|cpu|vulkan|vulkan:N   compute device (env VOXASR_DEVICE, default auto)
 //!   --threads N                         CPU threads (env VOXASR_THREADS, default 8)
-//!   --kernels auto|portable|avx2|avx512 CPU kernel set (env VOXASR_KERNELS, default auto)
+//!   --kernels K                         CPU kernel set: auto, portable, avx2, avx512 (x86-64),
+//!                                       neon, neon-dotprod, neon-i8mm (AArch64)
+//!                                       (env VOXASR_KERNELS, default auto)
 //!   --repeat N                          run each file N times, report the fastest
 //!   --runs N                            one warmup, then N timed runs; print the median
 //!   --timings                           print timings to stderr
@@ -57,8 +59,13 @@ fn die(e: impl std::fmt::Display) -> ! {
 }
 
 fn list_devices(rt: &Runtime) {
-    let f = voxasr::cpu_features();
-    println!("cpu: avx2+fma+f16c {}, avx512 {}, avx512-vnni {}", f.avx2_fma_f16c, f.avx512, f.avx512_vnni);
+    if cfg!(target_arch = "aarch64") {
+        let f = voxasr::arm_cpu_features();
+        println!("cpu: neon {}, fp16 {}, fhm {}, dotprod {}, i8mm {}, bf16 {}, sve {}", f.neon, f.fp16, f.fhm, f.dotprod, f.i8mm, f.bf16, f.sve);
+    } else {
+        let f = voxasr::cpu_features();
+        println!("cpu: avx2+fma+f16c {}, avx512 {}, avx512-vnni {}", f.avx2_fma_f16c, f.avx512, f.avx512_vnni);
+    }
     let sets: Vec<&str> = voxasr::available_kernels().iter().map(|k| k.name).collect();
     println!("cpu kernel sets: {} (using {})", sets.join(", "), rt.kernels().name);
     let devs = rt.devices();

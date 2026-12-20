@@ -97,8 +97,12 @@ void main() {
     if (n < p.N) {
         for (uint k = 16u * lane; k < p.K; k += 512u) {
             vec4 l0, h0, l1, h1;
+#ifdef HAVE_LOAD16
+            load_qb16(p.b, p.bscale, n * p.ldb + k, l0, h0, l1, h1);
+#else
             load_qb(p.b, p.bscale, n * p.ldb + k, l0, h0);
             load_qb(p.b, p.bscale, n * p.ldb + k + 8u, l1, h1);
+#endif
             uint q = k >> 2u;
             acc += dot(l0, xs[q]) + dot(h0, xs[q + 1u]) + dot(l1, xs[q + 2u]) + dot(h1, xs[q + 3u]);
         }

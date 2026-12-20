@@ -64,6 +64,31 @@ void load_qb(uvec2 b, uvec2 unused, uint idx, out vec4 lo, out vec4 hi) {
     lo = u4x4(q0) * d1 - m1;
     hi = u4x4(q1) * d1 - m1;
 }
+// Weights idx..idx+15 (idx a multiple of 16: one sub-block, one decode).
+#define HAVE_LOAD16 1
+void load_qb16(uvec2 b, uvec2 unused, uint idx, out vec4 x0, out vec4 x1, out vec4 x2, out vec4 x3) {
+    UBuf B = UBuf(b);
+    uint w0 = (idx >> 8u) * 36u;
+    uint e = idx & 255u;
+    uint j = e >> 5u;
+    vec2 dm = unpackHalf2x16(B.v[w0]);
+    uint sc, m;
+    if (j < 4u) {
+        sc = q4k_byte(B, w0 + 1u, j) & 63u;
+        m = q4k_byte(B, w0 + 1u, j + 4u) & 63u;
+    } else {
+        sc = (q4k_byte(B, w0 + 1u, j + 4u) & 15u) | ((q4k_byte(B, w0 + 1u, j - 4u) >> 6u) << 4u);
+        m = (q4k_byte(B, w0 + 1u, j + 4u) >> 4u) | ((q4k_byte(B, w0 + 1u, j) >> 6u) << 4u);
+    }
+    float d1 = dm.x * float(sc);
+    float m1 = dm.y * float(m);
+    uint at = w0 + 4u + ((32u * (j >> 1u) + (e & 31u)) >> 2u);
+    uint sh = 4u * (j & 1u);
+    x0 = u4x4((B.v[at] >> sh) & 0x0f0f0f0fu) * d1 - m1;
+    x1 = u4x4((B.v[at + 1u] >> sh) & 0x0f0f0f0fu) * d1 - m1;
+    x2 = u4x4((B.v[at + 2u] >> sh) & 0x0f0f0f0fu) * d1 - m1;
+    x3 = u4x4((B.v[at + 3u] >> sh) & 0x0f0f0f0fu) * d1 - m1;
+}
 #define B_QUANT 1
 #endif
 

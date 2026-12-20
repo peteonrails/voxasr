@@ -50,7 +50,7 @@ below; the notices are at the end.
 |---|---|
 | `ctx.rs` | Vulkan 1.2 spec (buffer device address, push constants, pipeline barriers, timestamp queries, fences, `VK_ERROR_DEVICE_LOST`); ash 0.38 API. Was voxvk (original). |
 | `vk.rs`, `vkdec.rs` | Original. Q8_0 activation quantization before Q8_0 products: ggml's behaviour (its Vulkan backend's integer-dot paths take quantized activations); the transcripts of transcribe.cpp 0.5.2 on Vulkan match only with it (`long30`). |
-| `shaders/*` | Original GLSL; `load_qb` for B_Q4K decodes ggml's `block_q4_K` (layout as for `kquant.rs`) and `quant_q8k.comp` follows `quantize_row_q8_K_ref`. GL_EXT_buffer_reference / _uvec2 specs. Tiled shared-memory GEMM is the standard textbook scheme. |
+| `shaders/*` | Original GLSL (`gemm_big4_q8i`: per-block exact integer dot products of int8 activations and weights, then both scales, the scheme ggml's integer-dot paths use, written from the GL_EXT_integer_dot_product spec; `mha` split over keys with a combine pass: the standard flash-decoding scheme); `load_qb` for B_Q4K decodes ggml's `block_q4_K` (layout as for `kquant.rs`) and `quant_q8k.comp` follows `quantize_row_q8_K_ref`. GL_EXT_buffer_reference / _uvec2 specs. Tiled shared-memory GEMM is the standard textbook scheme. |
 
 ## voxasr (facade)
 

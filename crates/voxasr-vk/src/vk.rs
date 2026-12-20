@@ -69,6 +69,7 @@ const GEMV1_MAX_K: usize = 4096;
 /// Large-M Q8_0 products on packed int8 dot products (when the device has them).
 const K_QUANT_Q8I: u32 = 48;
 const K_GEMM_BIG4_Q8I: u32 = 49;
+const K_GEMM_BIG4_Q4KI: u32 = 50;
 /// Most keys `mha` takes (its score array).
 pub const MHA_MAX_KEYS: usize = 4096;
 /// Split K until a GEMM has about this many workgroups.
@@ -414,6 +415,8 @@ pub struct VkOps {
     /// How K-quant products quantize their activations: 0 not at all, 1 as
     /// Q8_0 (blocks of 32), 2 as Q8_K (blocks of 256, the default).
     kq_act: u32,
+    /// From this many rows on, Q8_0 and Q4_K products use the int8 kernels.
+    int8_m: usize,
 }
 
 impl VkOps {
@@ -434,6 +437,7 @@ impl VkOps {
             big_m: env_usize("VOXASR_BIG_M", 128),
             big_tn: env_usize("VOXASR_BIG_TN", 4),
             small_target: env_usize("VOXASR_SMALL_TARGET", 256),
+            int8_m: env_usize("VOXASR_VK_INT8_M", 17),
             kq_act: match std::env::var("VOXASR_VK_KQ_ACT").as_deref() {
                 Ok("none") => 0,
                 Ok("q8_0") => 1,
@@ -444,6 +448,18 @@ impl VkOps {
 
     pub fn ctx(&self) -> &Arc<DeviceCtx> {
         &self.ctx
+    }
+
+    /// Whether Q8_0 and Q4_K products of `rows` rows run on the int8 kernels.
+    pub fn int8_rows(&self, rows: usize) -> bool {
+        self.ctx.int_dot && rows >= self.int8_m
+    }
+
+    /// Checks: no int8 kernels, and K-quant activations quantized per 32 as
+    /// the int8 kernels do, so their results can be compared with these.
+    pub fn use_f32_kernels(&mut self) {
+        self.int8_m = usize::MAX;
+        self.kq_act = 1;
     }
 
     /// The fence timeout the last submission used, in ns.
@@ -667,9 +683,9 @@ impl Ops for VkOps {
         // Large-M Q8_0 runs on int8 dot products when the device has them
         // (VOXVK_INT_DOT=0 turns them off): the activations then go to the
         // GEMM as int8 values plus a scale per block instead of q * d.
-        let int8 = w.dtype == DType::Q8_0 && m >= self.big_m && self.ctx.int_dot && self.baddr(x).is_multiple_of(16);
+        let int8 = (w.dtype == DType::Q8_0 || (w.dtype == DType::Q4K && k.is_multiple_of(256))) && m >= self.int8_m && self.ctx.int_dot && self.baddr(x).is_multiple_of(16);
         let quant_kernel = match w.dtype {
-            DType::Q8_0 if int8 => Some((K_QUANT_Q8I, 4usize, 256usize)),
+            DType::Q8_0 | DType::Q4K if int8 => Some((K_QUANT_Q8I, 4usize, 256usize)),
             DType::Q8_0 => Some((K_QUANT_Q8, 4usize, 256usize)),
             DType::Q4K | DType::Q6K if self.kq_act == 1 => Some((K_QUANT_Q8, 4, 256)),
             DType::Q4K | DType::Q6K if self.kq_act == 2 => Some((K_QUANT_Q8K, 256, 64)),
@@ -719,8 +735,8 @@ impl Ops for VkOps {
             flags |= 8;
         }
         let q8 = w.dtype == DType::Q8_0 || kq;
-        let small = (w.dtype == DType::F16 || q8) && m <= SMALL_M;
-        let big = (w.dtype == DType::F16 || q8) && m >= self.big_m;
+        let small = (w.dtype == DType::F16 || q8) && m <= SMALL_M && !int8;
+        let big = ((w.dtype == DType::F16 || q8) && m >= self.big_m) || int8;
         // The quantized large-M kernels exist for TN = 4 only.
         let big_tn = if q8 { 4 } else { self.big_tn };
         let (col_tile, row_tile, k_quantum) = if small {
@@ -785,7 +801,8 @@ impl Ops for VkOps {
         };
         if int8 {
             push_addr(&mut p, xaddr + (m * k) as u64);
-            self.dispatch(K_GEMM_BIG4_Q8I, &p, ceil_div(n, 64), ceil_div(m, 128), splits as u32, macs);
+            let kernel = if w.dtype == DType::Q4K { K_GEMM_BIG4_Q4KI } else { K_GEMM_BIG4_Q8I };
+            self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 128), splits as u32, macs);
         } else if let Some(kb) = kbase {
             if big {
                 self.dispatch(kb + 4, &p, ceil_div(n, 16 * big_tn), ceil_div(m, 128), splits as u32, macs);
@@ -992,6 +1009,8 @@ impl Ops for VkOps {
         }
         // Split the keys so even one row keeps the GPU busy: about 8 splits
         // of 32 to 256 keys (mha.comp's score array), merged by mha_combine.
+        // (One split up to 128 keys, saving the combine dispatch, measured
+        // slower: 8 workgroups.)
         let chunk = n_kv.div_ceil(8).clamp(32, 256).div_ceil(16) * 16;
         let splits = n_kv.div_ceil(chunk);
         let need = (rows * heads * splits * (dk + 2) * 4) as u64;

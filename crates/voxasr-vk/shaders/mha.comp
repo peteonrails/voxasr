@@ -48,29 +48,26 @@ void main() {
         if (lane == 0u) sc[i] = x * scale;
     }
     barrier();
+    // Max and sum: within each subgroup, then across them through shared memory.
     float mx = -1e30;
     for (uint i = tid; i < n; i += 128u) mx = max(mx, sc[i]);
-    red[tid] = mx;
+    mx = subgroupMax(mx);
+    if (subgroupElect()) red[gl_SubgroupID] = mx;
     barrier();
-    for (uint w = 64u; w > 0u; w >>= 1u) {
-        if (tid < w) red[tid] = max(red[tid], red[tid + w]);
-        barrier();
-    }
     mx = red[0];
-    barrier();
+    for (uint g = 1u; g < gl_NumSubgroups; g++) mx = max(mx, red[g]);
     float total = 0.0;
     for (uint i = tid; i < n; i += 128u) {
         float e = exp(sc[i] - mx);
         sc[i] = e;
         total += e;
     }
-    red[tid] = total;
+    total = subgroupAdd(total);
     barrier();
-    for (uint w = 64u; w > 0u; w >>= 1u) {
-        if (tid < w) red[tid] += red[tid + w];
-        barrier();
-    }
+    if (subgroupElect()) red[gl_SubgroupID] = total;
+    barrier();
     total = red[0];
+    for (uint g = 1u; g < gl_NumSubgroups; g++) total += red[g];
     FBuf O = FBuf(p.o);
     FBuf PT = FBuf(p.part);
     uint pb = ((r * p.heads + h) * splits + s) * (p.dk + 2u);

@@ -26,12 +26,12 @@ use std::sync::{Arc, Mutex};
 use voxasr_core::ops::EngineError;
 
 /// Kernels that need packed int8 dot products (built only with them).
-pub const INT_DOT_KERNELS: [u32; 1] = [49];
+pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
 
 // The profiler keeps per-kernel sums in arrays of 64.
 const _: () = assert!(KERNEL_NAMES.len() <= 64);
 
-pub const KERNEL_NAMES: [&str; 50] = [
+pub const KERNEL_NAMES: [&str; 51] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -82,9 +82,10 @@ pub const KERNEL_NAMES: [&str; 50] = [
     "gemv1_q6k",
     "quant_q8i",
     "gemm_big4_q8i",
+    "gemm_big4_q4ki",
 ];
 
-const SPIRV: [&[u8]; 50] = [
+const SPIRV: [&[u8]; 51] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -135,6 +136,7 @@ const SPIRV: [&[u8]; 50] = [
     include_bytes!("../spv/gemv1_q6k.spv"),
     include_bytes!("../spv/quant_q8i.spv"),
     include_bytes!("../spv/gemm_big4_q8i.spv"),
+    include_bytes!("../spv/gemm_big4_q4ki.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;

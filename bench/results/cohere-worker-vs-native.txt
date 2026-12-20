@@ -1,0 +1,65 @@
+vulkan Q8_0 hello16k r1 legacy | load 2.44 5.10 8.72 | vram 5870 MiB | load_ms 568 first_ms 94 steady_ms 80.1 backend None | Hello comma this is Vox type written in rattle period new li
+vulkan Q8_0 hello16k r1 native | load 2.57 5.08 8.70 | vram 5851 MiB | load_ms 472 first_ms 52 steady_ms 49.6 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | Hello comma this is Vox type written in rattle period new li
+vulkan Q8_0 hello16k r2 native | load 2.44 5.01 8.66 | vram 5766 MiB | load_ms 448 first_ms 51 steady_ms 50.1 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | Hello comma this is Vox type written in rattle period new li
+vulkan Q8_0 hello16k r2 legacy | load 2.44 5.01 8.66 | vram 5766 MiB | load_ms 561 first_ms 93 steady_ms 79.1 backend None | Hello comma this is Vox type written in rattle period new li
+vulkan Q8_0 c1_IS1009a_300_14 r1 legacy | load 2.33 4.95 8.62 | vram 5765 MiB | load_ms 572 first_ms 124 steady_ms 116.1 backend None | I have a very fat cat.
+vulkan Q8_0 c1_IS1009a_300_14 r1 native | load 2.33 4.95 8.62 | vram 5583 MiB | load_ms 437 first_ms 69 steady_ms 63.4 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | I have a very fat cat.
+vulkan Q8_0 c1_IS1009a_300_14 r2 native | load 2.38 4.91 8.58 | vram 5476 MiB | load_ms 441 first_ms 67 steady_ms 63.6 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | I have a very fat cat.
+vulkan Q8_0 c1_IS1009a_300_14 r2 legacy | load 2.35 4.86 8.55 | vram 5476 MiB | load_ms 564 first_ms 122 steady_ms 116.9 backend None | I have a very fat cat.
+vulkan Q8_0 c3_EN2002b_400_30 r1 legacy | load 2.35 4.86 8.55 | vram 5474 MiB | load_ms 558 first_ms 255 steady_ms 248.3 backend None | And I think we should probably comment explicitly on the mil
+vulkan Q8_0 c3_EN2002b_400_30 r1 native | load 2.32 4.82 8.51 | vram 5474 MiB | load_ms 439 first_ms 208 steady_ms 206.4 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | And I think we should probably comment explicitly on the mil
+vulkan Q8_0 c3_EN2002b_400_30 r2 native | load 2.22 4.75 8.47 | vram 5474 MiB | load_ms 447 first_ms 207 steady_ms 206.9 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | And I think we should probably comment explicitly on the mil
+vulkan Q8_0 c3_EN2002b_400_30 r2 legacy | load 2.36 4.74 8.45 | vram 5470 MiB | load_ms 563 first_ms 257 steady_ms 250.7 backend None | And I think we should probably comment explicitly on the mil
+vulkan Q8_0 long30 r1 legacy | load 2.36 4.74 8.45 | vram 5464 MiB | load_ms 560 first_ms 294 steady_ms 289.3 backend None | Hello, this is Mox type written in rattle period new line do
+vulkan Q8_0 long30 r1 native | load 2.49 4.73 8.42 | vram 5464 MiB | load_ms 443 first_ms 259 steady_ms 261.6 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | Hello, this is Mox type written in rattle period new line do
+vulkan Q8_0 long30 r2 native | load 2.45 4.68 8.39 | vram 5464 MiB | load_ms 445 first_ms 265 steady_ms 259.7 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | Hello, this is Mox type written in rattle period new line do
+vulkan Q8_0 long30 r2 legacy | load 2.33 4.62 8.35 | vram 5464 MiB | load_ms 552 first_ms 293 steady_ms 292.6 backend None | Hello, this is Mox type written in rattle period new line do
+vulkan Q4_K_M hello16k r1 legacy | load 2.23 4.56 8.31 | vram 5484 MiB | load_ms 413 first_ms 98 steady_ms 78.6 backend None | Hello, this is Vox type written in rattle period new line do
+vulkan Q4_K_M hello16k r1 native | load 2.23 4.56 8.31 | vram 5483 MiB | load_ms 364 first_ms 65 steady_ms 57.6 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | Hello, this is Vox type written in rattle period new line do
+vulkan Q4_K_M hello16k r2 native | load 2.21 4.52 8.28 | vram 5479 MiB | load_ms 359 first_ms 66 steady_ms 57.9 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | Hello, this is Vox type written in rattle period new line do
+vulkan Q4_K_M hello16k r2 legacy | load 2.21 4.52 8.28 | vram 5477 MiB | load_ms 399 first_ms 92 steady_ms 79.1 backend None | Hello, this is Vox type written in rattle period new line do
+vulkan Q4_K_M c1_IS1009a_300_14 r1 legacy | load 2.19 4.47 8.24 | vram 5477 MiB | load_ms 393 first_ms 123 steady_ms 114.8 backend None | I have a very fat cat.
+vulkan Q4_K_M c1_IS1009a_300_14 r1 native | load 2.10 4.42 8.20 | vram 5477 MiB | load_ms 357 first_ms 92 steady_ms 78.8 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | I have a very fat cat.
+vulkan Q4_K_M c1_IS1009a_300_14 r2 native | load 2.10 4.42 8.20 | vram 5477 MiB | load_ms 362 first_ms 92 steady_ms 78.5 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | I have a very fat cat.
+vulkan Q4_K_M c1_IS1009a_300_14 r2 legacy | load 2.01 4.36 8.16 | vram 5570 MiB | load_ms 418 first_ms 113 steady_ms 106.3 backend None | I have a very fat cat.
+vulkan Q4_K_M c3_EN2002b_400_30 r1 legacy | load 2.01 4.36 8.16 | vram 6003 MiB | load_ms 404 first_ms 250 steady_ms 251.7 backend None | And I think we should probably comment explicitly on the mil
+vulkan Q4_K_M c3_EN2002b_400_30 r1 native | load 2.41 4.40 8.16 | vram 5947 MiB | load_ms 370 first_ms 246 steady_ms 236.2 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | And I think we should probably comment explicitly on the mil
+vulkan Q4_K_M c3_EN2002b_400_30 r2 native | load 2.30 4.35 8.12 | vram 5948 MiB | load_ms 364 first_ms 245 steady_ms 237.5 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | And I think we should probably comment explicitly on the mil
+vulkan Q4_K_M c3_EN2002b_400_30 r2 legacy | load 2.27 4.31 8.09 | vram 6250 MiB | load_ms 416 first_ms 263 steady_ms 250.7 backend None | And I think we should probably comment explicitly on the mil
+vulkan Q4_K_M long30 r1 legacy | load 2.33 4.29 8.06 | vram 6752 MiB | load_ms 420 first_ms 301 steady_ms 293.2 backend None | Hello, this is mox type written in rattle period new line do
+vulkan Q4_K_M long30 r1 native | load 2.33 4.29 8.06 | vram 7450 MiB | load_ms 377 first_ms 304 steady_ms 285.4 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | Hello, this is mox type written in rattle period new line do
+vulkan Q4_K_M long30 r2 native | load 2.38 4.26 8.03 | vram 7187 MiB | load_ms 369 first_ms 293 steady_ms 294.2 backend vulkan:0 (AMD Radeon RX 7800 XT (RADV NAVI32)) | Hello, this is mox type written in rattle period new line do
+vulkan Q4_K_M long30 r2 legacy | load 2.35 4.23 8.00 | vram 7191 MiB | load_ms 401 first_ms 294 steady_ms 291.0 backend None | Hello, this is mox type written in rattle period new line do
+cpu Q8_0 hello16k r1 legacy | load 2.32 4.19 7.97 | vram 6593 MiB | load_ms 1039 first_ms 384 steady_ms 388.6 backend None | Hello comma this is Vox type written in rattle period new li
+cpu Q8_0 hello16k r1 native | load 3.18 4.34 7.99 | vram 6308 MiB | load_ms 308 first_ms 227 steady_ms 207.5 backend cpu (avx512) | Hello comma this is Vox type written in rattle period new li
+cpu Q8_0 hello16k r2 native | load 3.33 4.35 7.98 | vram 6045 MiB | load_ms 311 first_ms 253 steady_ms 213.6 backend cpu (avx512) | Hello comma this is Vox type written in rattle period new li
+cpu Q8_0 hello16k r2 legacy | load 3.33 4.35 7.98 | vram 6040 MiB | load_ms 1054 first_ms 397 steady_ms 390.5 backend None | Hello comma this is Vox type written in rattle period new li
+cpu Q8_0 c1_IS1009a_300_14 r1 legacy | load 3.19 4.29 7.92 | vram 6038 MiB | load_ms 999 first_ms 1026 steady_ms 938.0 backend None | I have a very fat cat.
+cpu Q8_0 c1_IS1009a_300_14 r1 native | load 3.82 4.40 7.93 | vram 6036 MiB | load_ms 300 first_ms 377 steady_ms 374.8 backend cpu (avx512) | I have a very fat cat.
+cpu Q8_0 c1_IS1009a_300_14 r2 native | load 4.40 4.51 7.95 | vram 5763 MiB | load_ms 304 first_ms 391 steady_ms 369.8 backend cpu (avx512) | I have a very fat cat.
+cpu Q8_0 c1_IS1009a_300_14 r2 legacy | load 4.84 4.60 7.96 | vram 5763 MiB | load_ms 1012 first_ms 941 steady_ms 962.5 backend None | I have a very fat cat.
+cpu Q8_0 c3_EN2002b_400_30 r1 legacy | load 5.79 4.81 8.00 | vram 6246 MiB | load_ms 1037 first_ms 2311 steady_ms 2352.9 backend None | And I think we should probably comment explicitly on the mil
+cpu Q8_0 c3_EN2002b_400_30 r1 native | load 6.72 5.06 8.03 | vram 6677 MiB | load_ms 316 first_ms 1090 steady_ms 1083.6 backend cpu (avx512) | And I think we should probably comment explicitly on the mil
+cpu Q8_0 c3_EN2002b_400_30 r2 native | load 7.23 5.23 8.05 | vram 6370 MiB | load_ms 319 first_ms 1095 steady_ms 1060.0 backend cpu (avx512) | And I think we should probably comment explicitly on the mil
+cpu Q8_0 c3_EN2002b_400_30 r2 legacy | load 8.11 5.48 8.10 | vram 6939 MiB | load_ms 1000 first_ms 2295 steady_ms 2300.5 backend None | And I think we should probably comment explicitly on the mil
+cpu Q8_0 long30 r1 legacy | load 9.13 5.84 8.18 | vram 5576 MiB | load_ms 1039 first_ms 2755 steady_ms 2747.9 backend None | Hello, this is Mox type written in rattle period new line do
+cpu Q8_0 long30 r1 native | load 9.14 6.04 8.20 | vram 5203 MiB | load_ms 295 first_ms 1271 steady_ms 1212.0 backend cpu (avx512) | Hello, this is Mox type written in rattle period new line do
+cpu Q8_0 long30 r2 native | load 9.42 6.21 8.23 | vram 5206 MiB | load_ms 292 first_ms 1282 steady_ms 1345.0 backend cpu (avx512) | Hello, this is Mox type written in rattle period new line do
+cpu Q8_0 long30 r2 legacy | load 10.06 6.45 8.28 | vram 5315 MiB | load_ms 992 first_ms 2788 steady_ms 2726.4 backend None | Hello, this is Mox type written in rattle period new line do
+cpu Q4_K_M hello16k r1 legacy | load 9.86 6.63 8.30 | vram 5554 MiB | load_ms 810 first_ms 396 steady_ms 400.3 backend None | Hello, this is Vox type written in rattle period new line do
+cpu Q4_K_M hello16k r1 native | load 9.87 6.69 8.31 | vram 5726 MiB | load_ms 199 first_ms 175 steady_ms 168.8 backend cpu (avx512) | Hello, this is Vox type written in rattle period new line do
+cpu Q4_K_M hello16k r2 native | load 9.80 6.73 8.32 | vram 6063 MiB | load_ms 187 first_ms 175 steady_ms 161.0 backend cpu (avx512) | Hello, this is Vox type written in rattle period new line do
+cpu Q4_K_M hello16k r2 legacy | load 9.26 6.66 8.29 | vram 7248 MiB | load_ms 848 first_ms 430 steady_ms 405.6 backend None | Hello, this is Vox type written in rattle period new line do
+cpu Q4_K_M c1_IS1009a_300_14 r1 legacy | load 8.76 6.60 8.26 | vram 7096 MiB | load_ms 858 first_ms 1046 steady_ms 1047.4 backend None | I have a very fat cat.
+cpu Q4_K_M c1_IS1009a_300_14 r1 native | load 8.37 6.60 8.24 | vram 6756 MiB | load_ms 188 first_ms 362 steady_ms 353.6 backend cpu (avx512) | I have a very fat cat.
+cpu Q4_K_M c1_IS1009a_300_14 r2 native | load 8.37 6.60 8.24 | vram 6623 MiB | load_ms 192 first_ms 353 steady_ms 350.8 backend cpu (avx512) | I have a very fat cat.
+cpu Q4_K_M c1_IS1009a_300_14 r2 legacy | load 8.50 6.65 8.25 | vram 7443 MiB | load_ms 856 first_ms 1037 steady_ms 1030.1 backend None | I have a very fat cat.
+cpu Q4_K_M c3_EN2002b_400_30 r1 legacy | load 8.06 6.62 8.22 | vram 6908 MiB | load_ms 825 first_ms 2489 steady_ms 2464.2 backend None | And I think we should probably comment explicitly on the mil
+cpu Q4_K_M c3_EN2002b_400_30 r1 native | load 7.83 6.67 8.21 | vram 5818 MiB | load_ms 190 first_ms 1040 steady_ms 948.6 backend cpu (avx512) | And I think we should probably comment explicitly on the mil
+cpu Q4_K_M c3_EN2002b_400_30 r2 native | load 8.01 6.73 8.22 | vram 6136 MiB | load_ms 189 first_ms 953 steady_ms 963.8 backend cpu (avx512) | And I think we should probably comment explicitly on the mil
+cpu Q4_K_M c3_EN2002b_400_30 r2 legacy | load 8.62 6.90 8.26 | vram 6587 MiB | load_ms 839 first_ms 2428 steady_ms 2452.4 backend None | And I think we should probably comment explicitly on the mil
+cpu Q4_K_M long30 r1 legacy | load 9.02 7.12 8.30 | vram 6036 MiB | load_ms 815 first_ms 2923 steady_ms 2847.0 backend None | Hello, this is mox type written in rattle period new line do
+cpu Q4_K_M long30 r1 native | load 8.81 7.22 8.31 | vram 5887 MiB | load_ms 180 first_ms 1190 steady_ms 1087.2 backend cpu (avx512) | Hello, this is mox type written in rattle period new line do
+cpu Q4_K_M long30 r2 native | load 8.82 7.25 8.31 | vram 5417 MiB | load_ms 174 first_ms 1096 steady_ms 1114.4 backend cpu (avx512) | Hello, this is mox type written in rattle period new line do
+cpu Q4_K_M long30 r2 legacy | load 8.86 7.31 8.32 | vram 5474 MiB | load_ms 798 first_ms 2870 steady_ms 2858.8 backend None | Hello, this is mox type written in rattle period new line do
+ALLDONE

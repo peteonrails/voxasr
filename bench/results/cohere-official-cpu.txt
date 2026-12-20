@@ -1,0 +1,36 @@
+# 2026-12-20T14:17:30-05:00 backend cpu; voxasr 9837659; ref /home/pete/Work/rattle-src/ref-native/target/release/transcribe-ref
+# cpu kernel sets: avx512, avx2, portable (using avx512);vulkan:0  AMD Radeon RX 7800 XT (RADV NAVI32)  [AMD discrete GPU, vendor 0x1002 device 0x747e, 16368 MiB device-local, driver 0x6803002];
+prec  clip          thr |    ref st    vox st  ratio |   ref e2e   vox e2e  ratio | text | zmm, load at start (1/5/15 min)
+#   Q8_0 speech_long t8 round 1: steady ref 341.0 vox 194.34 | e2e ref [ 889 918 830 ] vox [ 565 551 549 ] -> 889 / 551
+#   Q8_0 speech_long t8 round 2: steady ref 344.0 vox 206.52 | e2e ref [ 871 846 875 ] vox [ 555 569 603 ] -> 871 / 569
+#   Q8_0 speech_long t8 round 3: steady ref 345.7 vox 200.37 | e2e ref [ 904 878 872 ] vox [ 531 520 497 ] -> 878 / 520
+Q8_0  speech_long     8 |  344.0 ms  200.4 ms   0.58 |    878 ms    551 ms   0.63 | yes  | 17336, 1.99 4.72 16.62; ratios st [ 0.57 0.60 0.58 ] e2e [ 0.62 0.65 0.59 ]
+#   Q8_0 hello16k t8 round 1: steady ref 364.8 vox 209.76 | e2e ref [ 840 842 842 ] vox [ 512 515 510 ] -> 842 / 512
+#   Q8_0 hello16k t8 round 2: steady ref 353.3 vox 193.05 | e2e ref [ 884 857 880 ] vox [ 500 532 522 ] -> 880 / 522
+#   Q8_0 hello16k t8 round 3: steady ref 383.7 vox 213.99 | e2e ref [ 833 857 946 ] vox [ 518 523 506 ] -> 857 / 518
+Q8_0  hello16k        8 |  364.8 ms  209.8 ms   0.57 |    857 ms    518 ms   0.60 | yes  | 17336, 3.83 4.95 16.38; ratios st [ 0.57 0.55 0.56 ] e2e [ 0.61 0.59 0.60 ]
+#   Q8_0 c1_IS1009a_300_14 t8 round 1: steady ref 854.7 vox 371.94 | e2e ref [ 1312 1438 1414 ] vox [ 764 745 745 ] -> 1414 / 745
+#   Q8_0 c1_IS1009a_300_14 t8 round 2: steady ref 863.9 vox 430.50 | e2e ref [ 1438 1395 1443 ] vox [ 800 735 736 ] -> 1438 / 736
+#   Q8_0 c1_IS1009a_300_14 t8 round 3: steady ref 870.3 vox 394.45 | e2e ref [ 1418 1407 1398 ] vox [ 741 827 723 ] -> 1407 / 741
+Q8_0  c1_IS1009a_300_14   8 |  863.9 ms  394.5 ms   0.46 |   1414 ms    741 ms   0.52 | yes  | 17336, 5.12 5.16 16.21; ratios st [ 0.44 0.50 0.45 ] e2e [ 0.53 0.51 0.53 ]
+#   Q8_0 c3_EN2002b_400_30 t8 round 1: steady ref 2167.4 vox 1125.22 | e2e ref [ 2749 2756 2653 ] vox [ 1526 1522 1622 ] -> 2749 / 1526
+#   Q8_0 c3_EN2002b_400_30 t8 round 2: steady ref 2210.2 vox 1158.19 | e2e ref [ 2847 2753 2733 ] vox [ 1770 1620 1798 ] -> 2753 / 1770
+#   Q8_0 c3_EN2002b_400_30 t8 round 3: steady ref 2240.6 vox 1186.57 | e2e ref [ 2759 2707 2763 ] vox [ 1461 1524 1480 ] -> 2759 / 1480
+Q8_0  c3_EN2002b_400_30   8 | 2210.2 ms 1158.2 ms   0.52 |   2753 ms   1526 ms   0.55 | NO   | 17336, 7.35 5.76 15.94; ratios st [ 0.52 0.52 0.53 ] e2e [ 0.56 0.64 0.54 ]
+#   Q4_K_M speech_long t8 round 1: steady ref 251.4 vox 164.77 | e2e ref [ 744 727 729 ] vox [ 357 376 364 ] -> 729 / 364
+#   Q4_K_M speech_long t8 round 2: steady ref 259.8 vox 162.09 | e2e ref [ 748 736 721 ] vox [ 361 366 358 ] -> 736 / 361
+#   Q4_K_M speech_long t8 round 3: steady ref 248.0 vox 162.22 | e2e ref [ 721 728 726 ] vox [ 353 353 352 ] -> 726 / 353
+Q4_K_M speech_long     8 |  251.4 ms  162.2 ms   0.65 |    729 ms    361 ms   0.50 | yes  | 17336, 9.95 7.00 15.54; ratios st [ 0.66 0.62 0.65 ] e2e [ 0.50 0.49 0.49 ]
+#   Q4_K_M hello16k t8 round 1: steady ref 257.6 vox 160.46 | e2e ref [ 728 790 816 ] vox [ 361 356 369 ] -> 790 / 361
+#   Q4_K_M hello16k t8 round 2: steady ref 272.2 vox 165.42 | e2e ref [ 743 732 726 ] vox [ 377 398 363 ] -> 732 / 377
+#   Q4_K_M hello16k t8 round 3: steady ref 261.6 vox 166.99 | e2e ref [ 728 727 702 ] vox [ 372 400 368 ] -> 727 / 372
+Q4_K_M hello16k        8 |  261.6 ms  165.4 ms   0.63 |    732 ms    372 ms   0.51 | yes  | 17336, 9.17 7.02 15.36; ratios st [ 0.62 0.61 0.64 ] e2e [ 0.46 0.52 0.51 ]
+#   Q4_K_M c1_IS1009a_300_14 t8 round 1: steady ref 616.4 vox 363.99 | e2e ref [ 1073 1145 1093 ] vox [ 547 556 569 ] -> 1093 / 556
+#   Q4_K_M c1_IS1009a_300_14 t8 round 2: steady ref 620.3 vox 360.61 | e2e ref [ 1109 1105 1093 ] vox [ 563 613 569 ] -> 1105 / 569
+#   Q4_K_M c1_IS1009a_300_14 t8 round 3: steady ref 618.3 vox 358.76 | e2e ref [ 1081 1085 1112 ] vox [ 572 563 560 ] -> 1085 / 563
+Q4_K_M c1_IS1009a_300_14   8 |  618.3 ms  360.6 ms   0.58 |   1093 ms    563 ms   0.52 | yes  | 17336, 9.38 7.17 15.27; ratios st [ 0.59 0.58 0.58 ] e2e [ 0.51 0.51 0.52 ]
+#   Q4_K_M c3_EN2002b_400_30 t8 round 1: steady ref 1506.6 vox 952.52 | e2e ref [ 1967 1973 2010 ] vox [ 1193 1196 1164 ] -> 1973 / 1193
+#   Q4_K_M c3_EN2002b_400_30 t8 round 2: steady ref 1485.1 vox 959.27 | e2e ref [ 2033 1944 1950 ] vox [ 1144 1162 1222 ] -> 1950 / 1162
+#   Q4_K_M c3_EN2002b_400_30 t8 round 3: steady ref 1492.1 vox 951.99 | e2e ref [ 1974 1996 2034 ] vox [ 1253 1201 1201 ] -> 1996 / 1201
+Q4_K_M c3_EN2002b_400_30   8 | 1492.1 ms  952.5 ms   0.64 |   1973 ms   1193 ms   0.60 | NO   | 17336, 8.94 7.28 15.05; ratios st [ 0.63 0.65 0.64 ] e2e [ 0.60 0.60 0.60 ]
+# done 2026-12-20T14:22:22-05:00

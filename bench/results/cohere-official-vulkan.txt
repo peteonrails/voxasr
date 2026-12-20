@@ -1,0 +1,52 @@
+# 2026-12-20T13:53:31-05:00 backend vulkan; voxasr 9b2689e; ref /home/pete/Work/voxasr-engine/tools/reftool/target/release/reftool
+# cpu kernel sets: avx512, avx2, portable (using avx512);vulkan:0  AMD Radeon RX 7800 XT (RADV NAVI32)  [AMD discrete GPU, vendor 0x1002 device 0x747e, 16368 MiB device-local, driver 0x6803002];
+prec  clip          thr |    ref st    vox st  ratio |   ref e2e   vox e2e  ratio | text | zmm, load at start (1/5/15 min), gpu busy %
+#   Q8_0 speech_hello t8 round 1: steady ref 52.62 vox 28.31 | e2e ref [ 667 647 663 ] vox [ 458 455 481 ] -> 663 / 458
+#   Q8_0 speech_hello t8 round 2: steady ref 53.59 vox 28.62 | e2e ref [ 666 654 644 ] vox [ 455 454 451 ] -> 654 / 454
+#   Q8_0 speech_hello t8 round 3: steady ref 53.14 vox 29.23 | e2e ref [ 646 654 650 ] vox [ 457 458 445 ] -> 650 / 457
+Q8_0  speech_hello    8 |   53.1 ms   28.6 ms   0.54 |    654 ms    457 ms   0.70 | yes  | 17336, 7.38 4.42 4.37, gpu 0 0%, vram used 5190 MiB; ratios st [ 0.54 0.53 0.55 ] e2e [ 0.69 0.69 0.70 ]
+#   Q8_0 speech_long t8 round 1: steady ref 72.87 vox 57.95 | e2e ref [ 679 682 678 ] vox [ 482 487 478 ] -> 679 / 482
+#   Q8_0 speech_long t8 round 2: steady ref 74.39 vox 58.36 | e2e ref [ 680 678 680 ] vox [ 479 482 480 ] -> 680 / 480
+#   Q8_0 speech_long t8 round 3: steady ref 73.86 vox 57.66 | e2e ref [ 685 677 701 ] vox [ 484 477 487 ] -> 685 / 484
+Q8_0  speech_long     8 |   73.9 ms   58.0 ms   0.78 |    680 ms    482 ms   0.71 | yes  | 17336, 111.78 105.99 48.02, gpu 0 0%, vram used 5190 MiB; ratios st [ 0.80 0.78 0.78 ] e2e [ 0.71 0.71 0.71 ]
+#   Q8_0 hello16k t8 round 1: steady ref 83.72 vox 61.34 | e2e ref [ 683 690 682 ] vox [ 489 492 491 ] -> 683 / 491
+#   Q8_0 hello16k t8 round 2: steady ref 76.43 vox 62.35 | e2e ref [ 677 687 682 ] vox [ 495 482 499 ] -> 682 / 495
+#   Q8_0 hello16k t8 round 3: steady ref 78.67 vox 61.58 | e2e ref [ 675 684 682 ] vox [ 481 534 487 ] -> 682 / 487
+Q8_0  hello16k        8 |   78.7 ms   61.6 ms   0.78 |    682 ms    491 ms   0.72 | yes  | 17336, 68.72 96.10 46.57, gpu 0 1%, vram used 5190 MiB; ratios st [ 0.73 0.82 0.78 ] e2e [ 0.72 0.73 0.71 ]
+#   Q8_0 long30 t8 round 1: steady ref 258.83 vox 251.97 | e2e ref [ 888 871 875 ] vox [ 682 685 679 ] -> 875 / 682
+#   Q8_0 long30 t8 round 2: steady ref 257.27 vox 252.60 | e2e ref [ 881 875 879 ] vox [ 672 683 692 ] -> 879 / 683
+#   Q8_0 long30 t8 round 3: steady ref 256.65 vox 253.18 | e2e ref [ 877 875 881 ] vox [ 673 698 683 ] -> 877 / 683
+Q8_0  long30          8 |  257.3 ms  252.6 ms   0.98 |    877 ms    683 ms   0.78 | yes  | 17336, 35.91 83.62 44.69, gpu 0 2%, vram used 5190 MiB; ratios st [ 0.97 0.98 0.99 ] e2e [ 0.78 0.78 0.78 ]
+#   Q8_0 c3_EN2002b_400_30 t8 round 1: steady ref 226.00 vox 206.20 | e2e ref [ 840 847 852 ] vox [ 639 643 636 ] -> 847 / 639
+#   Q8_0 c3_EN2002b_400_30 t8 round 2: steady ref 223.88 vox 205.99 | e2e ref [ 840 863 843 ] vox [ 644 623 639 ] -> 843 / 639
+#   Q8_0 c3_EN2002b_400_30 t8 round 3: steady ref 225.00 vox 206.94 | e2e ref [ 843 841 839 ] vox [ 632 656 629 ] -> 841 / 632
+Q8_0  c3_EN2002b_400_30   8 |  225.0 ms  206.2 ms   0.92 |    843 ms    639 ms   0.76 | NO   | 17336, 21.48 73.02 42.94, gpu 0 0%, vram used 5190 MiB; ratios st [ 0.91 0.92 0.92 ] e2e [ 0.75 0.76 0.75 ]
+#   Q8_0 c1_IS1009a_300_14 t8 round 1: steady ref 98.02 vox 63.77 | e2e ref [ 715 721 734 ] vox [ 482 492 488 ] -> 721 / 488
+#   Q8_0 c1_IS1009a_300_14 t8 round 2: steady ref 97.25 vox 64.19 | e2e ref [ 737 722 714 ] vox [ 488 494 485 ] -> 722 / 488
+#   Q8_0 c1_IS1009a_300_14 t8 round 3: steady ref 98.03 vox 64.76 | e2e ref [ 717 722 721 ] vox [ 487 514 488 ] -> 721 / 488
+Q8_0  c1_IS1009a_300_14   8 |   98.0 ms   64.2 ms   0.65 |    721 ms    488 ms   0.68 | yes  | 17336, 16.48 66.87 41.85, gpu 0 8%, vram used 5190 MiB; ratios st [ 0.65 0.66 0.66 ] e2e [ 0.68 0.68 0.68 ]
+#   Q4_K_M speech_hello t8 round 1: steady ref 55.52 vox 43.71 | e2e ref [ 487 478 480 ] vox [ 389 378 381 ] -> 480 / 381
+#   Q4_K_M speech_hello t8 round 2: steady ref 55.93 vox 43.74 | e2e ref [ 482 480 482 ] vox [ 384 383 383 ] -> 482 / 383
+#   Q4_K_M speech_hello t8 round 3: steady ref 55.37 vox 43.70 | e2e ref [ 501 496 484 ] vox [ 366 378 377 ] -> 496 / 377
+Q4_K_M speech_hello    8 |   55.5 ms   43.7 ms   0.79 |    482 ms    381 ms   0.79 | yes  | 17336, 13.61 62.95 41.09, gpu 0 3%, vram used 5190 MiB; ratios st [ 0.79 0.78 0.79 ] e2e [ 0.79 0.79 0.76 ]
+#   Q4_K_M speech_long t8 round 1: steady ref 73.83 vox 81.19 | e2e ref [ 516 513 526 ] vox [ 423 432 433 ] -> 516 / 432
+#   Q4_K_M speech_long t8 round 2: steady ref 73.14 vox 81.51 | e2e ref [ 531 517 516 ] vox [ 425 421 424 ] -> 517 / 424
+#   Q4_K_M speech_long t8 round 3: steady ref 75.07 vox 81.21 | e2e ref [ 514 518 523 ] vox [ 425 420 429 ] -> 518 / 425
+Q4_K_M speech_long     8 |   73.8 ms   81.2 ms   1.10 |    517 ms    425 ms   0.82 | yes  | 17336, 11.09 59.18 40.32, gpu 0 3%, vram used 5190 MiB; ratios st [ 1.10 1.11 1.08 ] e2e [ 0.84 0.82 0.82 ]
+#   Q4_K_M hello16k t8 round 1: steady ref 86.11 vox 83.04 | e2e ref [ 521 537 514 ] vox [ 421 423 419 ] -> 521 / 421
+#   Q4_K_M hello16k t8 round 2: steady ref 74.40 vox 82.81 | e2e ref [ 579 529 536 ] vox [ 427 424 430 ] -> 536 / 427
+#   Q4_K_M hello16k t8 round 3: steady ref 75.06 vox 82.98 | e2e ref [ 516 518 528 ] vox [ 434 425 426 ] -> 518 / 426
+Q4_K_M hello16k        8 |   75.1 ms   83.0 ms   1.11 |    521 ms    426 ms   0.82 | yes  | 17336, 10.36 55.91 39.64, gpu 0 0%, vram used 5190 MiB; ratios st [ 0.96 1.11 1.11 ] e2e [ 0.81 0.80 0.82 ]
+#   Q4_K_M long30 t8 round 1: steady ref 258.62 vox 396.02 | e2e ref [ 715 715 715 ] vox [ 764 763 765 ] -> 715 / 764
+#   Q4_K_M long30 t8 round 2: steady ref 258.74 vox 398.20 | e2e ref [ 729 715 715 ] vox [ 768 757 759 ] -> 715 / 759
+#   Q4_K_M long30 t8 round 3: steady ref 256.92 vox 397.27 | e2e ref [ 715 714 714 ] vox [ 756 754 790 ] -> 714 / 756
+Q4_K_M long30          8 |  258.6 ms  397.3 ms   1.54 |    715 ms    759 ms   1.06 | yes  | 17336, 8.99 52.65 38.92, gpu 0 0%, vram used 5190 MiB; ratios st [ 1.53 1.54 1.55 ] e2e [ 1.07 1.06 1.06 ]
+#   Q4_K_M c3_EN2002b_400_30 t8 round 1: steady ref 223.67 vox 333.73 | e2e ref [ 732 717 731 ] vox [ 707 715 768 ] -> 731 / 715
+#   Q4_K_M c3_EN2002b_400_30 t8 round 2: steady ref 228.02 vox 335.73 | e2e ref [ 705 712 714 ] vox [ 712 699 707 ] -> 712 / 707
+#   Q4_K_M c3_EN2002b_400_30 t8 round 3: steady ref 228.48 vox 335.37 | e2e ref [ 716 730 715 ] vox [ 712 709 709 ] -> 716 / 709
+Q4_K_M c3_EN2002b_400_30   8 |  228.0 ms  335.4 ms   1.47 |    716 ms    709 ms   0.99 | NO   | 17336, 8.44 47.72 37.78, gpu 0 0%, vram used 5190 MiB; ratios st [ 1.49 1.47 1.47 ] e2e [ 0.98 0.99 0.99 ]
+#   Q4_K_M c1_IS1009a_300_14 t8 round 1: steady ref 104.35 vox 137.60 | e2e ref [ 585 576 576 ] vox [ 498 496 489 ] -> 576 / 496
+#   Q4_K_M c1_IS1009a_300_14 t8 round 2: steady ref 103.61 vox 136.77 | e2e ref [ 588 571 577 ] vox [ 522 497 500 ] -> 577 / 500
+#   Q4_K_M c1_IS1009a_300_14 t8 round 3: steady ref 107.22 vox 136.01 | e2e ref [ 585 576 578 ] vox [ 509 503 496 ] -> 578 / 503
+Q4_K_M c1_IS1009a_300_14   8 |  104.3 ms  136.8 ms   1.31 |    577 ms    500 ms   0.87 | yes  | 17336, 8.32 42.76 36.52, gpu 0 2%, vram used 5190 MiB; ratios st [ 1.32 1.32 1.27 ] e2e [ 0.86 0.87 0.87 ]
+# done 2026-12-20T14:04:23-05:00

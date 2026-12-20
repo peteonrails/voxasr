@@ -99,6 +99,9 @@ pub fn main(args: &[String]) {
     s.prepare().unwrap_or_else(|e| die(e));
     println!("load_ms {:.1}", t0.elapsed().as_secs_f64() * 1e3);
     eprintln!("device {}", model.device);
+    if let Some(pr) = &prompt {
+        println!("prompt_tokens {:?}", model.whisper_tokenize(pr.as_bytes()).unwrap_or_default());
+    }
     for wav in &pos[1..] {
         let pcm = read_wav(wav);
         let dur = pcm.len() as f32 / 16000.0;

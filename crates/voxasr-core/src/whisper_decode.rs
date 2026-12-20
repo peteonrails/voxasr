@@ -225,11 +225,18 @@ pub struct State {
     pub lang_id: i32,
     prompt_past0: Vec<usize>,
     prompt_past1: Vec<usize>,
+    /// Row 0 of whisper.cpp's logits buffer (`state->logits`), empty until
+    /// a decode writes it. whisper.cpp keeps logits per batch row but a
+    /// prompt pass writes only its last row, and its no-speech probability
+    /// reads row 0: after a prompt of several tokens that is what the last
+    /// one-row decode before it left there (zeros on a fresh state). It is
+    /// carried here so the no-speech rule sees the same numbers.
+    logits_row0: Vec<f32>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { rng0: Mt19937::new(0), exp_n_audio_ctx: 0, lang_id: 0, prompt_past0: Vec::new(), prompt_past1: Vec::new() }
+        State { rng0: Mt19937::new(0), exp_n_audio_ctx: 0, lang_id: 0, prompt_past0: Vec::new(), prompt_past1: Vec::new(), logits_row0: Vec::new() }
     }
 }
 
@@ -716,7 +723,7 @@ impl std::fmt::Display for FullError {
 
 /// `whisper_lang_auto_detect_with_state` at offset 0: the most likely
 /// language and every language's probability (indexed by language id).
-pub fn lang_detect(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &State, mel: &Mel) -> Result<(usize, Vec<f32>), FullError> {
+pub fn lang_detect(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, mel: &Mel) -> Result<(usize, Vec<f32>), FullError> {
     if mel.n_len_org == 0 {
         return Err(FullError::Failed(-2, String::from("offset past the end of the audio")));
     }
@@ -724,6 +731,7 @@ pub fn lang_detect(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &State, m
     r.encode(mel, 0, n_ctx)?;
     let mut logits = vec![0.0f32; dims.n_vocab];
     r.decode(0, &[vocab.sot], 0, &mut logits)?;
+    st.logits_row0.clone_from(&logits);
     let mut ids: Vec<(f64, usize)> = Vec::with_capacity(LANGUAGES.len());
     for &(_, id, _) in LANGUAGES.iter() {
         let t = vocab.lang_token(id);
@@ -935,10 +943,16 @@ fn run(
             prompt.extend_from_slice(&prompt_init);
             let s0 = decoders[0].set;
             r.decode(s0, &prompt, 0, &mut raw)?;
+            if prompt.len() == 1 {
+                st.logits_row0.clear();
+                st.logits_row0.extend_from_slice(&raw[..n]);
+            }
             {
+                // From row 0 of whisper.cpp's logits buffer (see `State`).
+                let row0: Vec<f32> = if st.logits_row0.len() == n { st.logits_row0.clone() } else { vec![0.0f32; n] };
                 let mut lp = vec![0.0f32; n];
-                compute_logprobs(&raw[..n], &mut lp);
-                no_speech_prob = if raw[vocab.nosp] == f32::NEG_INFINITY { 0.0 } else { lp[vocab.nosp].exp() };
+                compute_logprobs(&row0, &mut lp);
+                no_speech_prob = if row0[vocab.nosp] == f32::NEG_INFINITY { 0.0 } else { lp[vocab.nosp].exp() };
             }
             let full = !(p.strategy == Strategy::Greedy && t_cur < 1e-6);
             process_logits(vocab, dims, &mut decoders[0], &raw, p, t_cur, full);
@@ -1061,6 +1075,9 @@ fn run(
                     break;
                 }
                 let n_past = prompt.len() + i as usize;
+                // whisper.cpp decodes the active decoders as one batch:
+                // the first one's logits land in row 0.
+                let mut first = true;
                 for j in 0..n_cur {
                     let d = &mut decoders[j];
                     if d.failed || d.completed {
@@ -1068,6 +1085,11 @@ fn run(
                     }
                     let tok = d.seq.tokens.last().unwrap().id;
                     r.decode(d.set, &[tok], n_past, &mut raw)?;
+                    if first {
+                        st.logits_row0.clear();
+                        st.logits_row0.extend_from_slice(&raw[..n]);
+                        first = false;
+                    }
                     process_logits(vocab, dims, d, &raw, p, t_cur, full);
                 }
                 i += 1;

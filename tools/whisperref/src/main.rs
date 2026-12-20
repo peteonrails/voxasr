@@ -146,6 +146,9 @@ fn main() {
     let ctx = WhisperContext::new_with_params(model, cp).expect("load");
     let load_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!("load_ms {:.1}", load_ms);
+    if let Some(pr) = &o.prompt {
+        println!("prompt_tokens {:?}", ctx.tokenize(pr, 1024).expect("tokenize"));
+    }
     for wav in &pos[1..] {
         let pcm = read_wav(wav);
         let dur = pcm.len() as f32 / 16000.0;

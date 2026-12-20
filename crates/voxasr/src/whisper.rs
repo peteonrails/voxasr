@@ -157,6 +157,11 @@ impl Model {
         }
     }
 
+    /// whisper.cpp's `whisper_tokenize` on this model's vocabulary.
+    pub fn whisper_tokenize(&self, text: &[u8]) -> Result<Vec<usize>, Error> {
+        Ok(whisper::tokenize(&self.whisper_def()?.vocab, text))
+    }
+
     /// Whether the model is multilingual (it can detect languages and translate).
     pub fn whisper_multilingual(&self) -> bool {
         matches!(&self.def, Def::Whisper(w) if w.vocab.is_multilingual())
@@ -259,7 +264,7 @@ impl WhisperSession {
         let (enc, dec, _) = self.plans.as_mut().ok_or_else(|| Error::Engine(EngineError::Failed(String::from("no plan"))))?;
         let mel = self.mel.as_ref().ok_or_else(|| Error::Audio(String::from("no mel")))?;
         let mut r = whisper::Runner { model: w, ops: self.ops.ops(), enc, dec, n_ctx: 0, host: &mut self.host, encode_ms: 0.0, decode_ms: 0.0, decode_calls: 0 };
-        whisper_decode::lang_detect(&mut r, &w.vocab, &dims, &self.state, mel).map_err(|e| match e {
+        whisper_decode::lang_detect(&mut r, &w.vocab, &dims, &mut self.state, mel).map_err(|e| match e {
             whisper_decode::FullError::Engine(e) => Error::Engine(e),
             whisper_decode::FullError::Failed(_, m) => Error::Audio(m),
         })

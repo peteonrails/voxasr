@@ -1,0 +1,127 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#define B_Q8 1
+#include "common.glsl"
+// Large-M Q8_0 GEMM on packed int8 dot products: C[m][n] (= or +=)
+// act(sum_k A[m][k] * B[n][k] + bias[n]) with A quantized by quant_q8i
+// (int8 [M][K] at a, an f32 scale per row and block of 32 at ascale) and B
+// voxasr's Q8_0 repack (int8 [N][K] at b, f16 scales at bscale). Per block
+// of 32 the integer dot product is exact; it is scaled by both scales and
+// added in f32, as ggml's integer paths do. 128 x 64 output tile per
+// workgroup, 256 threads as 16 x 16, each owning 8 rows (8*ty..) and 4
+// columns (4*tx..); K goes 32 at a time (one block, eight packed words per
+// row) with the next slice prefetched into registers. Split-K as gemm.glsl.
+// Needs K a multiple of 32.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4Buf { uvec4 v[]; };
+layout(push_constant) uniform P {
+    uvec2 a; uvec2 b; uvec2 c; uvec2 bias;
+    uint M; uint N; uint K; uint flags;
+    uint lda; uint ldb; uint ldc; uint kchunk;
+    float alpha;
+    uvec2 bscale;
+    uvec2 ascale;
+} p;
+
+shared uint As[8][128];
+shared uint Bs[8][64];
+shared float sa[128];
+shared float sb[64];
+
+// Thread tid loads A row tid >> 1 (words 4 * (tid & 1)..), B row (tid >> 1)
+// for tid < 128 (same words), and one scale: A's for tid < 128, B's for
+// 128 <= tid < 192.
+void load_tile(uint m0, uint n0, uint k0, out uvec4 a, out uvec4 b, out float s) {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = tid >> 1u;
+    uint w = 4u * (tid & 1u);
+    uint gm = m0 + row;
+    a = gm < p.M ? U4Buf(p.a).v[(gm * p.K + k0) / 16u + (tid & 1u)] : uvec4(0u);
+    b = uvec4(0u);
+    uint gn = n0 + row;
+    if (tid < 128u && gn < p.N) b = U4Buf(p.b).v[(gn * p.K + k0) / 16u + (tid & 1u)];
+    s = 0.0;
+    if (tid < 128u) {
+        uint r = m0 + tid;
+        if (r < p.M) s = FBuf(p.ascale).v[r * (p.K / 32u) + k0 / 32u];
+    } else if (tid < 192u) {
+        uint r = n0 + tid - 128u;
+        if (r < p.N) s = q8_scale(p.bscale, r * p.K + k0);
+    }
+}
+
+void store_tile(uvec4 a, uvec4 b, float s) {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = tid >> 1u;
+    uint w = 4u * (tid & 1u);
+    for (uint e = 0u; e < 4u; e++) As[w + e][row] = a[e];
+    if (tid < 128u) {
+        for (uint e = 0u; e < 4u; e++) Bs[w + e][row] = b[e];
+        sa[tid] = s;
+    } else if (tid < 192u) {
+        sb[tid - 128u] = s;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.y * 128u;
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint tx = tid & 15u;
+    uint ty = tid >> 4u;
+    float acc[8][4];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = 0.0;
+    }
+    uint kbeg = gl_WorkGroupID.z * p.kchunk;
+    uint kend = min(p.K, kbeg + p.kchunk);
+    uvec4 a, b;
+    float s;
+    load_tile(m0, n0, kbeg, a, b, s);
+    for (uint k0 = kbeg; k0 < kend; k0 += 32u) {
+        barrier();
+        store_tile(a, b, s);
+        barrier();
+        if (k0 + 32u < kend) load_tile(m0, n0, k0 + 32u, a, b, s);
+        int isum[8][4];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) isum[i][j] = 0;
+        }
+        [[unroll]] for (uint w = 0u; w < 8u; w++) {
+            int bw[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) bw[j] = int(Bs[w][4u * tx + j]);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                int aw = int(As[w][8u * ty + i]);
+                [[unroll]] for (uint j = 0u; j < 4u; j++) isum[i][j] = dotPacked4x8AccSatEXT(aw, bw[j], isum[i][j]);
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            float ai = sa[8u * ty + i];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = fma(float(isum[i][j]), ai * sb[4u * tx + j], acc[i][j]);
+        }
+    }
+    FBuf C = FBuf(p.c);
+    bool split = gl_NumWorkGroups.z > 1u;
+    uint act = (p.flags >> 1u) & 3u;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint gm = m0 + 8u * ty + i;
+        if (gm >= p.M) continue;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint gn = n0 + 4u * tx + j;
+            if (gn >= p.N) continue;
+            float v = acc[i][j];
+            if (split) {
+                C.v[gl_WorkGroupID.z * p.M * p.N + gm * p.N + gn] = v;
+                continue;
+            }
+            if ((p.flags & 1u) != 0u) v += FBuf(p.bias).v[gn];
+            if (act == 1u) v = max(v, 0.0);
+            else if (act == 2u) v = silu(v);
+            else if (act == 3u) v = sigm(v);
+            uint at = gm * p.ldc + gn;
+            if ((p.flags & 8u) != 0u) C.v[at] += p.alpha * v;
+            else C.v[at] = v;
+        }
+    }
+}

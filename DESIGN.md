@@ -166,7 +166,12 @@ F16 and Q8_0 repacked as int8 plus f16 scales and dequantized in the GEMM
 and GEMV shaders; activations planned per length; one submit per
 transcription plus one per decoder window; buffers reached by device
 address. Q8_0 products quantize their activations in a pass of their own,
-as ggml's Vulkan backend does.
+as ggml's Vulkan backend does. Large-M Q8_0 products run on packed int8
+dot products when the device has VK_KHR_shader_integer_dot_product (the
+pass then writes int8 values and a scale per block; each block's integer
+sum is exact, then scaled by both scales; `VOXVK_INT_DOT=0` keeps the f32
+path). One-row quantized products quantize the row inside the GEMV's own
+workgroup, so a decoder step's product is one dispatch.
 
 ### Fidelity to the reference
 

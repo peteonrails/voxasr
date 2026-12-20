@@ -66,6 +66,9 @@ const K_GEMV1_Q4K: u32 = 46;
 const K_GEMV1_Q6K: u32 = 47;
 /// Longest K the one-row products take (their shared activation row).
 const GEMV1_MAX_K: usize = 4096;
+/// Large-M Q8_0 products on packed int8 dot products (when the device has them).
+const K_QUANT_Q8I: u32 = 48;
+const K_GEMM_BIG4_Q8I: u32 = 49;
 /// Most keys `mha` takes (its score array).
 pub const MHA_MAX_KEYS: usize = 4096;
 /// Split K until a GEMM has about this many workgroups.
@@ -661,7 +664,12 @@ impl Ops for VkOps {
             self.keep(Err(EngineError::Failed(format!("matmul: {:?} weights with k={}", w.dtype, k))));
             return;
         }
+        // Large-M Q8_0 runs on int8 dot products when the device has them
+        // (VOXVK_INT_DOT=0 turns them off): the activations then go to the
+        // GEMM as int8 values plus a scale per block instead of q * d.
+        let int8 = w.dtype == DType::Q8_0 && m >= self.big_m && self.ctx.int_dot && self.baddr(x).is_multiple_of(16);
         let quant_kernel = match w.dtype {
+            DType::Q8_0 if int8 => Some((K_QUANT_Q8I, 4usize, 256usize)),
             DType::Q8_0 => Some((K_QUANT_Q8, 4usize, 256usize)),
             DType::Q4K | DType::Q6K if self.kq_act == 1 => Some((K_QUANT_Q8, 4, 256)),
             DType::Q4K | DType::Q6K if self.kq_act == 2 => Some((K_QUANT_Q8K, 256, 64)),
@@ -685,11 +693,14 @@ impl Ops for VkOps {
                 }
             }
             let qa = self.qscratch.as_ref().map(|s| s.addr).unwrap_or(0);
-            let mut q: Vec<u32> = Vec::with_capacity(6);
+            let mut q: Vec<u32> = Vec::with_capacity(8);
             push_addr(&mut q, xaddr);
             push_addr(&mut q, qa);
             q.push(m as u32);
             q.push(k as u32);
+            if int8 {
+                push_addr(&mut q, qa + (m * k) as u64);
+            }
             self.dispatch(qk, &q, ceil_div(m * k / block, wg), 1, 1, (m * k) as f64);
             xaddr = qa;
         }
@@ -772,7 +783,10 @@ impl Ops for VkOps {
             DType::Q6K => Some(K_GEMM_Q6K),
             _ => None,
         };
-        if let Some(kb) = kbase {
+        if int8 {
+            push_addr(&mut p, xaddr + (m * k) as u64);
+            self.dispatch(K_GEMM_BIG4_Q8I, &p, ceil_div(n, 64), ceil_div(m, 128), splits as u32, macs);
+        } else if let Some(kb) = kbase {
             if big {
                 self.dispatch(kb + 4, &p, ceil_div(n, 16 * big_tn), ceil_div(m, 128), splits as u32, macs);
             } else if small {

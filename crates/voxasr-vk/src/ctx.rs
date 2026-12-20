@@ -25,10 +25,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use voxasr_core::ops::EngineError;
 
+/// Kernels that need packed int8 dot products (built only with them).
+pub const INT_DOT_KERNELS: [u32; 1] = [49];
+
 // The profiler keeps per-kernel sums in arrays of 64.
 const _: () = assert!(KERNEL_NAMES.len() <= 64);
 
-pub const KERNEL_NAMES: [&str; 48] = [
+pub const KERNEL_NAMES: [&str; 50] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -77,9 +80,11 @@ pub const KERNEL_NAMES: [&str; 48] = [
     "gemv1_q8",
     "gemv1_q4k",
     "gemv1_q6k",
+    "quant_q8i",
+    "gemm_big4_q8i",
 ];
 
-const SPIRV: [&[u8]; 48] = [
+const SPIRV: [&[u8]; 50] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -128,6 +133,8 @@ const SPIRV: [&[u8]; 48] = [
     include_bytes!("../spv/gemv1_q8.spv"),
     include_bytes!("../spv/gemv1_q4k.spv"),
     include_bytes!("../spv/gemv1_q6k.spv"),
+    include_bytes!("../spv/quant_q8i.spv"),
+    include_bytes!("../spv/gemm_big4_q8i.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;
@@ -263,6 +270,8 @@ pub struct DeviceCtx {
     family: u32,
     layout: vk::PipelineLayout,
     pipelines: Vec<vk::Pipeline>,
+    /// Packed int8 dot products are enabled (the INT_DOT_KERNELS pipelines exist).
+    pub int_dot: bool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     ts_period: f64,
     ts_valid: bool,
@@ -312,15 +321,27 @@ impl DeviceCtx {
         let ts_valid = qfs[family as usize].timestamp_valid_bits > 0 && props.limits.timestamp_compute_and_graphics == vk::TRUE;
 
         let mut f12_query = vk::PhysicalDeviceVulkan12Features::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_query);
+        let mut dot_query = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_query).push_next(&mut dot_query);
         unsafe { raw.get_physical_device_features2(pd, &mut f2) };
         if f12_query.buffer_device_address != vk::TRUE {
             return Err(String::from("device lacks bufferDeviceAddress"));
         }
+        // Packed int8 dot products (VK_KHR_shader_integer_dot_product), for
+        // the integer Q8_0 GEMM; without them its pipelines are not built.
+        let dot_ext = unsafe { raw.enumerate_device_extension_properties(pd) }
+            .map(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME)))
+            .unwrap_or(false);
+        let int_dot = dot_ext && dot_query.shader_integer_dot_product == vk::TRUE && std::env::var("VOXVK_INT_DOT").map(|v| v != "0").unwrap_or(true);
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
-        let dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut f12);
+        let mut dot_on = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default().shader_integer_dot_product(true);
+        let ext_names = [vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME.as_ptr()];
+        let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut f12);
+        if int_dot {
+            dinfo = dinfo.enabled_extension_names(&ext_names).push_next(&mut dot_on);
+        }
         let device = unsafe { raw.create_device(pd, &dinfo, None) }.map_err(|e| format!("vkCreateDevice: {:?}", e))?;
         let queue = unsafe { device.get_device_queue(family, 0) };
         let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(PUSH_BYTES)];
@@ -333,7 +354,11 @@ impl DeviceCtx {
         };
         let mut pipelines = Vec::new();
         let mut failed = None;
-        for code in SPIRV.iter() {
+        for (k, code) in SPIRV.iter().enumerate() {
+            if !int_dot && INT_DOT_KERNELS.contains(&(k as u32)) {
+                pipelines.push(vk::Pipeline::null());
+                continue;
+            }
             match make_pipeline(&device, layout, code) {
                 Ok(p) => pipelines.push(p),
                 Err(e) => {
@@ -360,6 +385,7 @@ impl DeviceCtx {
             family,
             layout,
             pipelines,
+            int_dot,
             mem_props,
             ts_period: props.limits.timestamp_period as f64,
             ts_valid,

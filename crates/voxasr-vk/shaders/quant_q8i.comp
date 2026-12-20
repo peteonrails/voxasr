@@ -1,0 +1,25 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+// Activations of a Q8_0 product for the integer GEMM, quantized as
+// quant_q8 does (per row and block of 32: d = max|x| / 127 kept as f16,
+// q = roundEven(x * 127 / max|x|)), but written as int8 values [M][K] at y
+// and one f32 scale (the f16-rounded d) per block at ys. Four values per
+// lane, eight lanes per block.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
+layout(push_constant) uniform P { uvec2 x; uvec2 y; uint M; uint K; uvec2 ys; } p;
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    bool live = g < p.M * p.K / 4u;
+    vec4 v = live ? F4Buf(p.x).v[g] : vec4(0.0);
+    vec4 a = abs(v);
+    float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+    if (!live) return;
+    float id = amax != 0.0 ? 127.0 / amax : 0.0;
+    ivec4 q = ivec4(clamp(roundEven(v * id), -127.0, 127.0));
+    UBuf(p.y).v[g] = uint(q.x & 255) | (uint(q.y & 255) << 8u) | (uint(q.z & 255) << 16u) | (uint(q.w & 255) << 24u);
+    if ((g & 7u) == 0u) FBuf(p.ys).v[g >> 3u] = unpackHalf2x16(packHalf2x16(vec2(amax / 127.0, 0.0))).x;
+}

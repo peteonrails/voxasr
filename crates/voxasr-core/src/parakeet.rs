@@ -24,6 +24,8 @@ pub struct Parakeet {
     pub head: TdtHead,
     pub mel: MelConfig,
     pub vocab: Vec<String>,
+    /// Parakeet Ultra's VAD head and long-audio segmenter, when present.
+    pub seg: Option<crate::segment::Segmenter>,
 }
 
 /// A head matrix `[n][k]` (ggml dims `[k, n]`): binary16 and Q8_0 keep their
@@ -92,7 +94,11 @@ pub fn load_on(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_
         return Err(String::from("unsupported frontend settings"));
     }
     let d64 = d as u64;
-    let encoder = load::encoder(g, src, ops, &load::EncoderShape { n_layers, d, heads, d_ff, kconv, channels: c, n_mels, att_window: DEFAULT_ATT_WINDOW, use_bias: false })?;
+    // A model that segments long audio itself sees at most one segment at a
+    // time and attends over all of it (measured, see segment.rs).
+    let seg = crate::segment::load(g, src, d)?;
+    let att_window = if seg.is_some() { 0 } else { DEFAULT_ATT_WINDOW };
+    let encoder = load::encoder(g, src, ops, &load::EncoderShape { n_layers, d, heads, d_ff, kconv, channels: c, n_mels, att_window, use_bias: false })?;
 
     // TDT head.
     let hidden = key_usize(g, "stt.parakeet.predictor.hidden")?;
@@ -164,6 +170,7 @@ pub fn load_on(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_
         head,
         mel,
         vocab,
+        seg,
     })
 }
 

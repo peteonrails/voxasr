@@ -42,6 +42,7 @@ pub mod mel;
 pub mod ops;
 pub mod par;
 pub mod parakeet;
+pub mod segment;
 pub mod selftest;
 pub mod sortformer;
 pub mod tdt;

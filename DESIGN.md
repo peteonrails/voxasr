@@ -180,6 +180,15 @@ matched: the mel frontend drops the centered STFT's last frame, and past
 257 encoder frames attention is local, +-256 frames (NeMo's long-form
 setting for these models; `VOXASR_ATT_WINDOW=0` restores full context).
 
+A model that carries its own segmenter (Parakeet Ultra: a VAD head on the
+subsampler, `segment.rs`) is handled the way its reference transcripts show:
+full attention, and audio longer than 30 s cut at pauses into segments that
+are transcribed one by one with a fresh decoder, their words offset by the
+segment start. The head runs over 120 s blocks; its subsampling reuses the
+session's plan in windows (one frame of context each, the same scheme as
+`subsample` itself), so a long file needs no arena larger than one segment.
+`Model::self_segments` tells a caller not to window such a model itself.
+
 ### Device selection
 
 `--device auto|cpu|vulkan|vulkan:N`, or `VOXASR_DEVICE`. `auto` enumerates

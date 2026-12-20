@@ -559,6 +559,17 @@ impl Model {
         matches!(self.def, Def::Ecapa(_))
     }
 
+    /// The longest audio, in seconds, that `Session::transcribe` sends
+    /// through the encoder at once when the model cuts longer audio itself
+    /// at pauses (Parakeet Ultra's VAD head); `None` when it does not, and
+    /// a caller should window very long audio on its own.
+    pub fn self_segments(&self) -> Option<f64> {
+        match &self.def {
+            Def::Parakeet(p) => p.seg.as_ref().map(|s| s.cfg.max_segment_s),
+            _ => None,
+        }
+    }
+
     /// The Parakeet definition; sessions exist only on Parakeet models.
     fn parakeet(&self) -> &Parakeet {
         match &self.def {
@@ -874,10 +885,76 @@ impl Session {
     }
 
     /// Transcribe mono samples in [-1, 1] at the model's sample rate (16 kHz).
+    /// A model with its own segmenter (Parakeet Ultra) cuts audio longer
+    /// than its longest segment at pauses and transcribes each piece.
     pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
         if let Def::Cohere(_) = self.model.def {
             return self.transcribe_cohere(pcm);
         }
+        let model = self.model.clone();
+        let cuts = self.segment_cuts(pcm)?;
+        if cuts.is_empty() {
+            return self.transcribe_one(pcm);
+        }
+        let t0 = Instant::now();
+        let sr = model.sample_rate() as i64;
+        let mut bounds: Vec<usize> = vec![0];
+        bounds.extend_from_slice(&cuts);
+        bounds.push(pcm.len());
+        let mut out = Transcript { text: String::new(), tokens: Vec::new(), words: Vec::new(), timings: Timings { mel_ms: 0.0, encode_ms: 0.0, decode_ms: 0.0, total_ms: 0.0 } };
+        out.timings.mel_ms = ms(t0);
+        for w in bounds.windows(2) {
+            let piece = &pcm[w[0]..w[1]];
+            if model.frontend().n_frames(piece.len()) < 9 {
+                continue;
+            }
+            let tr = self.transcribe_one(piece)?;
+            let off = w[0] as i64 * 1000 / sr;
+            if !tr.text.is_empty() {
+                if !out.text.is_empty() {
+                    out.text.push(' ');
+                }
+                out.text.push_str(&tr.text);
+            }
+            out.tokens.extend_from_slice(&tr.tokens);
+            for mut word in tr.words {
+                word.t0_ms += off;
+                word.t1_ms += off;
+                out.words.push(word);
+            }
+            out.timings.mel_ms += tr.timings.mel_ms;
+            out.timings.encode_ms += tr.timings.encode_ms;
+            out.timings.decode_ms += tr.timings.decode_ms;
+        }
+        out.timings.total_ms = ms(t0);
+        Ok(out)
+    }
+
+    /// Where the model's segmenter cuts `pcm`, in samples (empty when the
+    /// model has none or the audio fits in one segment).
+    pub fn segment_cuts(&mut self, pcm: &[f32]) -> Result<Vec<usize>, Error> {
+        let model = self.model.clone();
+        let Def::Parakeet(m) = &model.def else { return Ok(Vec::new()) };
+        let Some(seg) = &m.seg else { return Ok(Vec::new()) };
+        let sr = model.sample_rate();
+        let max = (seg.cfg.max_segment_s * sr as f64).round() as usize;
+        if pcm.len() <= max {
+            return Ok(Vec::new());
+        }
+        let frame = 8 * m.mel.hop;
+        let block = ((seg.cfg.scan_block_s * sr as f64).round() as usize / frame).max(1) * frame;
+        let mut probs: Vec<f32> = Vec::new();
+        let mut s = 0;
+        while s < pcm.len() {
+            let e = (s + block).min(pcm.len());
+            probs.extend_from_slice(&self.speech_probs(&pcm[s..e])?);
+            s = e;
+        }
+        let speech = seg.cfg.speech_mask(&probs, frame as f64 / sr as f64);
+        Ok(seg.cfg.cuts(&speech, frame, sr, pcm.len()))
+    }
+
+    fn transcribe_one(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
         let t0 = Instant::now();
         let model = self.model.clone();
         let m = model.parakeet();
@@ -945,6 +1022,49 @@ impl Session {
     /// Per-op profile from the backend since the last call.
     pub fn take_profile(&mut self) -> String {
         self.ops.ops().take_profile()
+    }
+
+    /// The VAD head's speech probability per encoder frame (Parakeet files
+    /// that carry one), with `pcm` as one block. The subsampler runs in
+    /// windows that fit the session's plan for one segment, so a long
+    /// block needs no larger buffers.
+    pub fn speech_probs(&mut self, pcm: &[f32]) -> Result<Vec<f32>, Error> {
+        let model = self.model.clone();
+        let m = model.parakeet();
+        let Some(seg) = &m.seg else {
+            return Err(Error::Model(String::from("this model has no VAD head")));
+        };
+        let n_mel = model.frontend().n_frames(pcm.len());
+        if n_mel < 9 {
+            return Ok(vec![0.0; encoder_len(n_mel)]);
+        }
+        let n_mels = m.mel.n_mels;
+        let mut mel = vec![0.0f32; n_mel * n_mels];
+        model.frontend().compute(pcm, &mut mel, model.par.as_ref());
+        let seg_mel = model.frontend().n_frames((seg.cfg.max_segment_s * model.sample_rate() as f64).round() as usize);
+        self.ensure(n_mel.min(seg_mel))?;
+        let Some(plan) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let d = m.encoder.d_model;
+        let t = encoder_len(n_mel);
+        // Output frames [q0, q1) take mel frames from 8 (q0 - 1) on: one
+        // frame of context, whose output is dropped (see `subsample`).
+        let w = (plan.cap_mel / 8).saturating_sub(1).max(1);
+        let mut x = vec![0.0f32; t * d];
+        let ops = self.ops.ops();
+        let mut q0 = 0;
+        while q0 < t {
+            let q1 = (q0 + w).min(t);
+            let (start, skip) = if q0 == 0 { (0, 0) } else { (8 * (q0 - 1), 1) };
+            let end = if q1 == t { n_mel } else { 8 * q1 };
+            ops.upload(plan.mel, &mel[start * n_mels..end * n_mels])?;
+            let tl = m.encoder.subsample(ops, plan, end - start);
+            debug_assert_eq!(tl, q1 - q0 + skip);
+            ops.read(plan.x.view(skip * d), &mut x[q0 * d..q1 * d])?;
+            q0 = q1;
+        }
+        Ok(seg.head.probs(&x, t))
     }
 
     /// Debug hook: the encoder output projected for the joint, [T][joint_hidden]

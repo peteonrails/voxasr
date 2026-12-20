@@ -30,6 +30,9 @@
 //!
 //! Fault injection: VOXASR_FAULT=device_lost@N or fence_timeout@N fails the
 //! Nth GPU submission.
+//!
+//! VOXASR_VAD_DUMP=1: instead of transcribing, print the VAD head's speech
+//! probability per 80 ms frame (`vad<TAB>frame<TAB>p`; Parakeet Ultra).
 
 mod diarize;
 
@@ -733,6 +736,13 @@ fn main() {
     for f in &files[1..] {
         let pcm = read_wav(f);
         let name = f.rsplit('/').next().unwrap_or(f.as_str());
+        if std::env::var("VOXASR_VAD_DUMP").is_ok() {
+            let p = session.speech_probs(&pcm).unwrap_or_else(|e| die(format!("{}: {}", f, e)));
+            for (i, v) in p.iter().enumerate() {
+                println!("vad\t{}\t{:.4}", i, v);
+            }
+            continue;
+        }
         if runs > 0 {
             let mut all: Vec<Transcript> = Vec::new();
             for r in 0..=runs {

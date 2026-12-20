@@ -641,6 +641,7 @@ impl Model {
             pos_table: Vec::new(),
             proj_host: Vec::new(),
             state,
+            itn: std::env::var("VOXASR_SENSEVOICE_ITN").map(|v| v != "0").unwrap_or(true),
         })
     }
 }
@@ -758,6 +759,8 @@ pub struct Session {
     proj_host: Vec<f32>,
     /// The transducer's decoder state (none for a CTC model).
     state: Option<DecodeState>,
+    /// SenseVoice's text normalization query (punctuation, case, numbers).
+    itn: bool,
 }
 
 impl Session {
@@ -888,10 +891,17 @@ impl Session {
         Ok(())
     }
 
+    /// SenseVoice: ask for text normalization (punctuation, case, digits)
+    /// or not. On by default, as transcribe.cpp 0.5.2 runs it (0.2.3 ran it
+    /// off); `VOXASR_SENSEVOICE_ITN=0` changes the default. Other models
+    /// ignore it.
+    pub fn set_text_normalization(&mut self, on: bool) {
+        self.itn = on;
+    }
+
     /// Transcribe with a CTC model (SenseVoice): features, the encoder and
     /// the CTC head's argmax per frame on the device, the greedy collapse on
-    /// the host. Text normalization (punctuation, case) is on, as
-    /// transcribe.cpp 0.5.2 gives it.
+    /// the host.
     fn transcribe_ctc(&mut self, sv: &SenseVoice, pcm: &[f32]) -> Result<Transcript, Error> {
         let t0 = Instant::now();
         let model = self.model.clone();
@@ -903,8 +913,7 @@ impl Session {
         let dim = sv.frontend.dim();
         sv.frontend.compute(pcm, &mut self.mel_host[..n * dim], model.par.as_ref());
         let lang = self.prompt.unwrap_or(0);
-        let itn = std::env::var("VOXASR_SENSEVOICE_ITN").map(|v| v != "0").unwrap_or(true);
-        sv.input(&self.mel_host, n, lang, itn, &mut self.pos_table);
+        sv.input(&self.mel_host, n, lang, self.itn, &mut self.pos_table);
         let mel_ms = ms(t0);
         let t1 = Instant::now();
         let t = n + sensevoice::QUERIES;

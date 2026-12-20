@@ -35,11 +35,15 @@ VOXL=(); [ -n "$LANG_ARG" ] && VOXL=(--language "$LANG_ARG")
 median() { sort -n | awk '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)] }'; }
 now() { date +%s%N; }
 trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+# VRAM in use on the card with the most VRAM (the discrete GPU).
 vram() {
-  local u t
-  u=$(cat /sys/class/drm/card*/device/mem_info_vram_used 2>/dev/null | head -1)
-  t=$(cat /sys/class/drm/card*/device/mem_info_vram_total 2>/dev/null | head -1)
-  [ -n "$u" ] && echo "vram $((u >> 20))/$((t >> 20)) MiB"
+  local best=0 used=0 d t
+  for d in /sys/class/drm/card[0-9]*/device; do
+    [ -f "$d/mem_info_vram_total" ] || continue
+    t=$(cat "$d/mem_info_vram_total")
+    if [ "$t" -gt "$best" ]; then best=$t; used=$(cat "$d/mem_info_vram_used"); fi
+  done
+  [ "$best" -gt 0 ] && echo "vram $((used >> 20))/$((best >> 20)) MiB"
 }
 
 ref_steady() { REFTOOL_LANG=$LANG_ARG nice "$REF" "$RB" "$th" "$N" "$M" "$f" 2>/dev/null 9>&- | awk -F'\t' '{ print $4 "\t" $7 }'; }

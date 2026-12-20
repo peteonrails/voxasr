@@ -348,3 +348,190 @@ mod tests {
         assert!(!c.kernels().unwrap()[49]);
     }
 }
+
+// ---------------------------------------------------------------- report
+
+fn js(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn cstr(b: &[std::ffi::c_char]) -> String {
+    unsafe { std::ffi::CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+fn version(v: u32) -> String {
+    format!("{}.{}.{}", vk::api_version_major(v), vk::api_version_minor(v), vk::api_version_patch(v))
+}
+
+fn flag_names<T: Copy>(v: T, names: &[(T, &str)], has: impl Fn(T, T) -> bool) -> String {
+    let n: Vec<String> = names.iter().filter(|(f, _)| has(v, *f)).map(|(_, s)| js(s)).collect();
+    format!("[{}]", n.join(", "))
+}
+
+/// Everything about each device that bears on voxasr, as JSON: identity
+/// and driver, the limits and features the kernels depend on, cooperative
+/// matrix shapes, and voxasr's own verdict (with any `VOXVK_*` overrides).
+/// For hardware reports (`voxasr --vk-caps`).
+pub fn report(entry: &ash::Entry, instance: &ash::Instance) -> String {
+    let pdevs = unsafe { instance.enumerate_physical_devices() }.unwrap_or_default();
+    let mut devs = Vec::new();
+    for (index, &pd) in pdevs.iter().enumerate() {
+        let base = unsafe { instance.get_physical_device_properties(pd) };
+        let exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
+        let ext_names: Vec<String> = exts.iter().map(|e| cstr(&e.extension_name)).collect();
+        let has_ext = |n: &std::ffi::CStr| ext_names.iter().any(|e| e.as_bytes() == n.to_bytes());
+        let v12 = !(vk::api_version_major(base.api_version) == 1 && vk::api_version_minor(base.api_version) < 2);
+        let mut o: Vec<String> = Vec::new();
+        o.push(format!("\"index\": {}", index));
+        o.push(format!("\"name\": {}", js(&cstr(&base.device_name))));
+        o.push(format!("\"type\": {}", base.device_type.as_raw()));
+        o.push(format!("\"vendor_id\": \"0x{:04x}\", \"device_id\": \"0x{:04x}\"", base.vendor_id, base.device_id));
+        o.push(format!("\"api_version\": {}, \"driver_version_raw\": \"0x{:x}\"", js(&version(base.api_version)), base.driver_version));
+        let l = &base.limits;
+        o.push(format!(
+            "\"limits\": {{\"maxComputeSharedMemorySize\": {}, \"maxComputeWorkGroupInvocations\": {}, \"maxComputeWorkGroupSize\": [{}, {}, {}], \"maxComputeWorkGroupCount\": [{}, {}, {}], \"maxStorageBufferRange\": {}, \"maxPushConstantsSize\": {}, \"timestampPeriod\": {}, \"timestampComputeAndGraphics\": {}}}",
+            l.max_compute_shared_memory_size,
+            l.max_compute_work_group_invocations,
+            l.max_compute_work_group_size[0],
+            l.max_compute_work_group_size[1],
+            l.max_compute_work_group_size[2],
+            l.max_compute_work_group_count[0],
+            l.max_compute_work_group_count[1],
+            l.max_compute_work_group_count[2],
+            l.max_storage_buffer_range,
+            l.max_push_constants_size,
+            l.timestamp_period,
+            l.timestamp_compute_and_graphics == vk::TRUE
+        ));
+        if v12 {
+            let mut drv = vk::PhysicalDeviceDriverProperties::default();
+            let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut sgc = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut m3 = vk::PhysicalDeviceMaintenance3Properties::default();
+            let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+            let mut dot = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
+            {
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv).push_next(&mut sg).push_next(&mut sgc).push_next(&mut m3).push_next(&mut m4).push_next(&mut dot);
+                unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+            }
+            o.push(format!(
+                "\"driver\": {{\"id\": {}, \"name\": {}, \"info\": {}, \"conformance\": {}}}",
+                drv.driver_id.as_raw(),
+                js(&cstr(&drv.driver_name)),
+                js(&cstr(&drv.driver_info)),
+                js(&format!("{}.{}.{}.{}", drv.conformance_version.major, drv.conformance_version.minor, drv.conformance_version.subminor, drv.conformance_version.patch))
+            ));
+            let ops = [
+                (vk::SubgroupFeatureFlags::BASIC, "basic"),
+                (vk::SubgroupFeatureFlags::VOTE, "vote"),
+                (vk::SubgroupFeatureFlags::ARITHMETIC, "arithmetic"),
+                (vk::SubgroupFeatureFlags::BALLOT, "ballot"),
+                (vk::SubgroupFeatureFlags::SHUFFLE, "shuffle"),
+                (vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE, "shuffle_relative"),
+                (vk::SubgroupFeatureFlags::CLUSTERED, "clustered"),
+                (vk::SubgroupFeatureFlags::QUAD, "quad"),
+            ];
+            let stages = [(vk::ShaderStageFlags::COMPUTE, "compute"), (vk::ShaderStageFlags::FRAGMENT, "fragment"), (vk::ShaderStageFlags::VERTEX, "vertex")];
+            o.push(format!(
+                "\"subgroup\": {{\"size\": {}, \"min\": {}, \"max\": {}, \"max_compute_workgroup_subgroups\": {}, \"required_size_stages\": {}, \"stages\": {}, \"operations\": {}}}",
+                sg.subgroup_size,
+                sgc.min_subgroup_size,
+                sgc.max_subgroup_size,
+                sgc.max_compute_workgroup_subgroups,
+                flag_names(sgc.required_subgroup_size_stages, &stages, |a, b| a.contains(b)),
+                flag_names(sg.supported_stages, &stages, |a, b| a.contains(b)),
+                flag_names(sg.supported_operations, &ops, |a, b| a.contains(b))
+            ));
+            o.push(format!("\"maxMemoryAllocationSize\": {}, \"maxBufferSize\": {}", m3.max_memory_allocation_size, m4.max_buffer_size));
+            let b = |v: vk::Bool32| v == vk::TRUE;
+            o.push(format!(
+                "\"integer_dot_product\": {{\"extension\": {}, \"4x8BitPackedSignedAccelerated\": {}, \"4x8BitPackedUnsignedAccelerated\": {}, \"4x8BitPackedMixedSignednessAccelerated\": {}, \"8BitSignedAccelerated\": {}, \"AccumulatingSaturating4x8BitPackedSignedAccelerated\": {}}}",
+                has_ext(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME),
+                b(dot.integer_dot_product4x8_bit_packed_signed_accelerated),
+                b(dot.integer_dot_product4x8_bit_packed_unsigned_accelerated),
+                b(dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated),
+                b(dot.integer_dot_product8_bit_signed_accelerated),
+                b(dot.integer_dot_product_accumulating_saturating4x8_bit_packed_signed_accelerated)
+            ));
+            let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut fdot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+            let mut fcm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+            let f = {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut fdot);
+                if has_ext(vk::KHR_COOPERATIVE_MATRIX_NAME) {
+                    f2 = f2.push_next(&mut fcm);
+                }
+                unsafe { instance.get_physical_device_features2(pd, &mut f2) };
+                f2.features
+            };
+            o.push(format!(
+                "\"features\": {{\"bufferDeviceAddress\": {}, \"shaderFloat16\": {}, \"shaderInt8\": {}, \"shaderInt16\": {}, \"shaderInt64\": {}, \"shaderFloat64\": {}, \"storageBuffer8BitAccess\": {}, \"storageBuffer16BitAccess\": {}, \"shaderIntegerDotProduct\": {}, \"subgroupSizeControl_ext\": {}}}",
+                b(f12.buffer_device_address),
+                b(f12.shader_float16),
+                b(f12.shader_int8),
+                b(f.shader_int16),
+                b(f.shader_int64),
+                b(f.shader_float64),
+                b(f12.storage_buffer8_bit_access),
+                b(f11.storage_buffer16_bit_access),
+                b(fdot.shader_integer_dot_product),
+                has_ext(vk::EXT_SUBGROUP_SIZE_CONTROL_NAME)
+            ));
+            let mut shapes = Vec::new();
+            if has_ext(vk::KHR_COOPERATIVE_MATRIX_NAME) {
+                let cm = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+                for c in unsafe { cm.get_physical_device_cooperative_matrix_properties(pd) }.unwrap_or_default() {
+                    shapes.push(format!(
+                        "{{\"m\": {}, \"n\": {}, \"k\": {}, \"a\": {}, \"b\": {}, \"c\": {}, \"result\": {}, \"scope\": {}}}",
+                        c.m_size,
+                        c.n_size,
+                        c.k_size,
+                        c.a_type.as_raw(),
+                        c.b_type.as_raw(),
+                        c.c_type.as_raw(),
+                        c.result_type.as_raw(),
+                        c.scope.as_raw()
+                    ));
+                }
+            }
+            o.push(format!(
+                "\"cooperative_matrix\": {{\"extension\": {}, \"feature\": {}, \"shapes\": [{}]}}",
+                has_ext(vk::KHR_COOPERATIVE_MATRIX_NAME),
+                b(fcm.cooperative_matrix),
+                shapes.join(", ")
+            ));
+        }
+        let qfs = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let q: Vec<String> = qfs.iter().map(|q| format!("{{\"flags\": {}, \"count\": {}, \"timestampValidBits\": {}}}", flag_names(q.queue_flags, &[(vk::QueueFlags::GRAPHICS, "graphics"), (vk::QueueFlags::COMPUTE, "compute"), (vk::QueueFlags::TRANSFER, "transfer")], |a, b| a.contains(b)), q.queue_count, q.timestamp_valid_bits)).collect();
+        o.push(format!("\"queue_families\": [{}]", q.join(", ")));
+        let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
+        let heaps: Vec<String> = (0..mem.memory_heap_count as usize).map(|h| format!("{{\"size\": {}, \"flags\": {}}}", mem.memory_heaps[h].size, flag_names(mem.memory_heaps[h].flags, &[(vk::MemoryHeapFlags::DEVICE_LOCAL, "device_local")], |a, b| a.contains(b)))).collect();
+        o.push(format!("\"memory_heaps\": [{}]", heaps.join(", ")));
+        let caps = Caps::probe(instance, pd);
+        let left_out: Vec<String> = match caps.kernels() {
+            Ok(k) => crate::ctx::KERNEL_NAMES.iter().zip(&k).filter(|(_, &u)| !u).map(|(n, _)| js(n)).collect(),
+            Err(_) => Vec::new(),
+        };
+        o.push(format!(
+            "\"voxasr\": {{\"usable\": {}, \"missing\": {}, \"int8_gemms\": {}, \"kernels_left_out\": [{}]}}",
+            caps.missing().is_none(),
+            caps.missing().map(|m| js(&m)).unwrap_or_else(|| String::from("null")),
+            caps.int_dot,
+            left_out.join(", ")
+        ));
+        o.push(format!("\"extensions\": [{}]", ext_names.iter().map(|e| js(e)).collect::<Vec<_>>().join(", ")));
+        devs.push(format!("{{{}}}", o.join(", ")));
+    }
+    format!("{{\"devices\": [{}]}}\n", devs.join(",\n"))
+}

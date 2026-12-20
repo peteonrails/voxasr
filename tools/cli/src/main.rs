@@ -3,6 +3,8 @@
 //!   voxasr [options] <model.gguf> <audio.wav>...   print each transcript
 //!   voxasr --list-devices                          show devices and CPU kernel sets
 //!   voxasr --inspect <model.gguf>                  show what a model file holds
+//!   voxasr --vk-caps                               every Vulkan device's limits, features and
+//!                                                  voxasr's verdict on it, as JSON
 //!   voxasr --selftest [--device vulkan:N]          every op on every kernel set and the
 //!                                                  GPU, against the portable reference
 //!   voxasr --compare <model.gguf> <audio.wav>...   run CPU and GPU, compare encoder outputs
@@ -647,6 +649,7 @@ fn main() {
         };
         match a {
             "--list-devices" => list = true,
+            "--vk-caps" => mode = "vk-caps",
             "--selftest" => mode = "selftest",
             "--bench-ops" => mode = "bench",
             "--compare" => mode = "compare",
@@ -696,6 +699,13 @@ fn main() {
         return;
     }
     match mode {
+        "vk-caps" => {
+            match voxasr::vk::Instance::new() {
+                Ok(i) => print!("{}", i.caps_report()),
+                Err(e) => println!("{{\"devices\": [], \"error\": \"{}\"}}", e.replace('"', "'")),
+            }
+            return;
+        }
         "selftest" => return selftest_all(&rt, &choice, threads),
         "bench" => {
             let t: usize = std::env::var("VOXASR_BENCH_T").ok().and_then(|v| v.parse().ok()).unwrap_or(61);

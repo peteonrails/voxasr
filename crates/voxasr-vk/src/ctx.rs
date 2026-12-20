@@ -181,6 +181,11 @@ impl Instance {
         Ok(Arc::new(Instance { _entry: entry, raw }))
     }
 
+    /// `caps::report` for every device: JSON for hardware reports.
+    pub fn caps_report(&self) -> String {
+        crate::caps::report(&self._entry, &self.raw)
+    }
+
     /// Every physical device, in the loader's order (that order is the index).
     pub fn devices(&self) -> Vec<DeviceDesc> {
         let mut out = Vec::new();

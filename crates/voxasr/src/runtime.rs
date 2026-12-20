@@ -29,7 +29,7 @@ use voxasr_core::kernels::KernelSet;
 use voxasr_core::mel::{Frontend, MelConfig};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
-use voxasr_core::parakeet::{self, Parakeet};
+use voxasr_core::parakeet::{self, Parakeet, Word};
 use voxasr_core::tdt::DecodeState;
 use voxasr_vk::ctx::{DeviceCtx, Instance};
 use voxasr_vk::vk::{VkLoader, VkOps, VkWeights};
@@ -83,6 +83,8 @@ pub struct Timings {
 pub struct Transcript {
     pub text: String,
     pub tokens: Vec<usize>,
+    /// Words with their time spans (see `voxasr_core::parakeet::words`).
+    pub words: Vec<Word>,
     pub timings: Timings,
 }
 
@@ -551,7 +553,7 @@ impl Session {
         let encode_ms = ms(t1);
 
         let t2 = Instant::now();
-        let tokens = if gpu_decode {
+        let emissions = if gpu_decode {
             // The encoder batch is still open: the first decoder window joins
             // it, so the whole encoder plus the first step is one submit.
             match (&mut self.ops, &model.backend) {
@@ -569,9 +571,11 @@ impl Session {
         } else {
             m.head.decode(&mut self.state, &self.proj_host[..t * jh], t, model.ks, model.par.as_ref())
         };
+        let tokens: Vec<usize> = emissions.iter().map(|e| e.token).collect();
         let text = parakeet::detokenize(&m.vocab, &tokens);
+        let words = parakeet::words(&m.vocab, &emissions, m.frame_ms());
         let decode_ms = ms(t2);
-        Ok(Transcript { text, tokens, timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+        Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
     /// Per-op profile from the backend since the last call.

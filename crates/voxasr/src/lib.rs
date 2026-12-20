@@ -17,4 +17,5 @@ pub mod source;
 
 pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Error, KernelChoice, Model, ModelInfo, Runtime, RuntimeOptions, Session, Timings, Transcript};
 pub use voxasr_core::ops::EngineError;
+pub use voxasr_core::parakeet::Word;
 pub use voxasr_x86::{detect as cpu_features, Features as CpuFeatures};

@@ -18,6 +18,7 @@
 //!   --runs N                            one warmup, then N timed runs; print the median
 //!   --timings                           print timings to stderr
 //!   --mem                               print this process's GPU memory resident in VRAM and in GTT (DRM fdinfo) after load and after each file
+//!   --words                             after the transcript, one line per word: word<TAB>t0_ms<TAB>t1_ms<TAB>text
 //!   --fallback                          if the GPU is lost, reload on the CPU and retry
 //!
 //! Fault injection: VOXASR_FAULT=device_lost@N or fence_timeout@N fails the
@@ -30,7 +31,7 @@ use voxasr::selftest;
 use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript};
 
 fn usage() -> ! {
-    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--fallback] <model.gguf> <audio.wav>...");
+    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--words] [--fallback] <model.gguf> <audio.wav>...");
     eprintln!("       voxasr --list-devices | --inspect <model> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
     std::process::exit(2);
 }
@@ -337,6 +338,7 @@ fn main() {
     let mut timings = false;
     let mut fallback = false;
     let mut mem = false;
+    let mut words = false;
     let mut files: Vec<String> = Vec::new();
     let mut mode = "";
     let mut i = 1;
@@ -368,6 +370,7 @@ fn main() {
             "--timings" => timings = true,
             "--fallback" => fallback = true,
             "--mem" => mem = true,
+            "--words" => words = true,
             _ if a.starts_with("--") => usage(),
             _ => files.push(args[i].clone()),
         }
@@ -494,6 +497,11 @@ fn main() {
                 println!("{}\t{}", f, t.text);
             } else {
                 println!("{}", t.text);
+            }
+            if words {
+                for w in &t.words {
+                    println!("word\t{}\t{}\t{}", w.t0_ms, w.t1_ms, w.text);
+                }
             }
         }
     }

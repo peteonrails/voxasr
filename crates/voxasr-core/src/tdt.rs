@@ -384,7 +384,7 @@ impl TdtHead {
     }
 
     /// Greedy TDT decoding over `t` frames of `enc_proj` ([t][joint_hidden]).
-    pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, ks: &KernelSet, par: &dyn Parallel) -> Vec<usize> {
+    pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, ks: &KernelSet, par: &dyn Parallel) -> Vec<Emission> {
         let trace = std::env::var("VOXASR_TRACE_DECODE").map(|v| v == "1").unwrap_or(false);
         let window = std::env::var("VOXASR_DECODE_WINDOW").map(|v| v != "0").unwrap_or(true);
         let mut src = CpuJoint { head: self, s, enc_proj, t_len: t, ks, par, trace: trace || !window, ws: 0, wl: 0, fresh: true };
@@ -409,9 +409,18 @@ pub trait JointSource {
     }
 }
 
+/// One emitted token: the encoder frame it was emitted at and the duration
+/// (in frames) the joint predicted with it, which may be 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Emission {
+    pub token: usize,
+    pub frame: usize,
+    pub duration: usize,
+}
+
 /// Greedy TDT decoding (NeMo's GreedyTDTInfer loop semantics).
-pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[usize], max_symbols: usize) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
+pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[usize], max_symbols: usize) -> Vec<Emission> {
+    let mut out: Vec<Emission> = Vec::new();
     src.start(0);
     let mut time = 0;
     while time < t {
@@ -428,7 +437,7 @@ pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[us
                     skip = 1;
                 }
             } else {
-                out.push(best);
+                out.push(Emission { token: best, frame: time, duration: skip });
                 src.emit(best, time);
             }
             symbols += 1;

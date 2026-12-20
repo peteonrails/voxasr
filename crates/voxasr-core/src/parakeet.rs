@@ -7,7 +7,7 @@ use crate::conformer::{ConformerLayer, Encoder, Norm, Subsampler};
 use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q8_0};
 use crate::mel::MelConfig;
 use crate::ops::{DType, Weight, WeightSink};
-use crate::tdt::{Lstm, Packed, TdtHead};
+use crate::tdt::{Emission, Lstm, Packed, TdtHead};
 
 /// Local attention for full-context Parakeet models: keys within 256
 /// encoder frames (20.5 s) of each query. NeMo's long-form setting for these
@@ -354,6 +354,64 @@ pub fn load_on(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_
 
 /// SentencePiece-style detokenization: U+2581 starts a word; special
 /// tokens (`<...>`) are dropped. Works on bytes (U+2581 is E2 96 81).
+/// A word with its time span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Word {
+    pub text: String,
+    pub t0_ms: i64,
+    pub t1_ms: i64,
+}
+
+impl Parakeet {
+    /// One encoder frame in milliseconds, as a fraction (numerator,
+    /// denominator): subsampling (8) x mel hop / sample rate; 80 ms for
+    /// Parakeet's 160-sample hop at 16 kHz.
+    pub fn frame_ms(&self) -> (i64, i64) {
+        ((8 * self.mel.hop * 1000) as i64, self.mel.sample_rate.max(1) as i64)
+    }
+}
+
+fn is_special(piece: &str) -> bool {
+    let b = piece.as_bytes();
+    b.len() >= 2 && b[0] == b'<' && b[b.len() - 1] == b'>'
+}
+
+/// Word timestamps from TDT emissions, after NeMo's TDT timestamps: a token
+/// spans `[frame, frame + duration)` frames (zero width when the duration
+/// is 0); special `<...>` tokens are dropped; a word starts at the first
+/// token and at every piece that begins with U+2581, runs from its first
+/// token's start to its last token's end, and its text is its tokens
+/// detokenized and trimmed. Words whose text is empty are dropped.
+pub fn words(vocab: &[String], emissions: &[Emission], frame_ms: (i64, i64)) -> Vec<Word> {
+    let at = |frame: usize| frame as i64 * frame_ms.0 / frame_ms.1;
+    let mut out: Vec<Word> = Vec::new();
+    let mut span: Vec<usize> = Vec::new();
+    let (mut t0, mut t1) = (0i64, 0i64);
+    let flush = |span: &mut Vec<usize>, t0: i64, t1: i64, out: &mut Vec<Word>| {
+        if !span.is_empty() {
+            let text = detokenize(vocab, span);
+            if !text.is_empty() {
+                out.push(Word { text, t0_ms: t0, t1_ms: t1 });
+            }
+            span.clear();
+        }
+    };
+    for e in emissions {
+        let Some(piece) = vocab.get(e.token) else { continue };
+        if is_special(piece) {
+            continue;
+        }
+        if span.is_empty() || piece.starts_with('\u{2581}') {
+            flush(&mut span, t0, t1, &mut out);
+            t0 = at(e.frame);
+        }
+        span.push(e.token);
+        t1 = at(e.frame + e.duration);
+    }
+    flush(&mut span, t0, t1, &mut out);
+    out
+}
+
 pub fn detokenize(vocab: &[String], tokens: &[usize]) -> String {
     let mut out: Vec<u8> = Vec::new();
     for &t in tokens {
@@ -390,4 +448,27 @@ pub fn detokenize(vocab: &[String], tokens: &[usize]) -> String {
         i += 1;
     }
     String::from_utf8(trimmed).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_group_pieces_and_time_them() {
+        let vocab: Vec<String> = ["<unk>", "\u{2581}Hel", "lo", ",", "\u{2581}world", ".", "<|endoftext|>", "\u{2581}"].iter().map(|s| s.to_string()).collect();
+        let e = |token, frame, duration| Emission { token, frame, duration };
+        // "▁Hel" "lo" "," at frames 2-4, a special token, "▁world" with a
+        // zero duration, "." two frames later, then a bare "▁" (empty).
+        let em = [e(1, 2, 1), e(2, 3, 1), e(3, 4, 0), e(6, 4, 1), e(4, 6, 0), e(5, 8, 2), e(7, 11, 1)];
+        let w = words(&vocab, &em, (8 * 160 * 1000, 16000));
+        assert_eq!(
+            w,
+            vec![Word { text: String::from("Hello,"), t0_ms: 160, t1_ms: 320 }, Word { text: String::from("world."), t0_ms: 480, t1_ms: 800 }]
+        );
+        assert_eq!(detokenize(&vocab, &em.iter().map(|e| e.token).collect::<Vec<_>>()), "Hello, world.");
+        // A first token without U+2581 still starts a word.
+        let w = words(&vocab, &[e(2, 0, 1), e(1, 1, 1)], (80, 1));
+        assert_eq!(w, vec![Word { text: String::from("lo"), t0_ms: 0, t1_ms: 80 }, Word { text: String::from("Hel"), t0_ms: 80, t1_ms: 160 }]);
+    }
 }

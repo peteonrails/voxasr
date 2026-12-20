@@ -240,6 +240,10 @@ impl Runtime {
     pub fn load_with(&self, path: &str, choice: &Choice, host_decoder: bool) -> Result<Arc<Model>, Error> {
         let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
         let tl = Instant::now();
+        // One Vulkan instance for the listing and the device: `devices()`
+        // alone would create one and drop it, and the device open below
+        // would create another (~70 ms each).
+        let _instance = if *choice != Choice::Cpu { self.instance().ok() } else { None };
         let selected = self.select(choice)?;
         let (backend, def, device, info) = match selected {
             Selected::Cpu => {

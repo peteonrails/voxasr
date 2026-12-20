@@ -139,6 +139,11 @@ const SPIRV: [&[u8]; 51] = [
     include_bytes!("../spv/gemm_big4_q4ki.spv"),
 ];
 
+/// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.
+pub(crate) fn spirv_modules() -> &'static [&'static [u8]] {
+    &SPIRV
+}
+
 const PUSH_BYTES: u32 = 128;
 const PROF_SLOTS: u32 = 8192;
 /// The shortest fence wait before a submission counts as hung.
@@ -200,7 +205,9 @@ impl Instance {
                 vk::PhysicalDeviceType::CPU => 4,
                 _ => 0,
             };
+            let missing = crate::caps::Caps::probe(&self.raw, pd).missing();
             out.push(DeviceDesc {
+                missing,
                 index: index as u32,
                 name,
                 kind,
@@ -234,6 +241,9 @@ pub struct DeviceDesc {
     pub api: u32,
     pub driver_version: u32,
     pub uuid: [u8; 16],
+    /// Why voxasr cannot run on this device (see `caps`), if it cannot:
+    /// `auto` skips it.
+    pub missing: Option<String>,
 }
 
 // ---------------------------------------------------------------- faults
@@ -322,19 +332,14 @@ impl DeviceCtx {
         let Some(family) = family else { return Err(String::from("no compute queue")) };
         let ts_valid = qfs[family as usize].timestamp_valid_bits > 0 && props.limits.timestamp_compute_and_graphics == vk::TRUE;
 
-        let mut f12_query = vk::PhysicalDeviceVulkan12Features::default();
-        let mut dot_query = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_query).push_next(&mut dot_query);
-        unsafe { raw.get_physical_device_features2(pd, &mut f2) };
-        if f12_query.buffer_device_address != vk::TRUE {
-            return Err(String::from("device lacks bufferDeviceAddress"));
+        let caps = crate::caps::Caps::probe(raw, pd);
+        if let Some(m) = caps.missing() {
+            return Err(m);
         }
+        let usable = caps.kernels()?;
         // Packed int8 dot products (VK_KHR_shader_integer_dot_product), for
         // the integer Q8_0 GEMM; without them its pipelines are not built.
-        let dot_ext = unsafe { raw.enumerate_device_extension_properties(pd) }
-            .map(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME)))
-            .unwrap_or(false);
-        let int_dot = dot_ext && dot_query.shader_integer_dot_product == vk::TRUE && std::env::var("VOXVK_INT_DOT").map(|v| v != "0").unwrap_or(true);
+        let int_dot = caps.int_dot;
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
@@ -357,7 +362,9 @@ impl DeviceCtx {
         let mut pipelines = Vec::new();
         let mut failed = None;
         for (k, code) in SPIRV.iter().enumerate() {
-            if !int_dot && INT_DOT_KERNELS.contains(&(k as u32)) {
+            // Kernels this device cannot run (and that have a fallback) are
+            // left null; `has` reports them.
+            if !usable[k] {
                 pipelines.push(vk::Pipeline::null());
                 continue;
             }
@@ -399,6 +406,11 @@ impl DeviceCtx {
             prof: std::env::var("VOXVK_PROFILE").map(|v| v == "1").unwrap_or(false),
             _instance: instance,
         }))
+    }
+
+    /// Whether `kernel`'s pipeline exists on this device.
+    pub fn has(&self, kernel: u32) -> bool {
+        self.pipelines.get(kernel as usize).map(|p| *p != vk::Pipeline::null()).unwrap_or(false)
     }
 
     pub fn is_lost(&self) -> bool {
@@ -888,6 +900,9 @@ impl Stream {
         }
         if kernel as usize >= self.ctx.pipelines.len() || push.len() * 4 > PUSH_BYTES as usize {
             return Err(EngineError::Failed(String::from("dispatch: bad kernel or push constants")));
+        }
+        if !self.ctx.has(kernel) {
+            return Err(EngineError::Unsupported(format!("kernel {} is not available on this device", KERNEL_NAMES[kernel as usize])));
         }
         let mut words = [0u32; (PUSH_BYTES / 4) as usize];
         words[..push.len()].copy_from_slice(push);

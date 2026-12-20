@@ -452,7 +452,7 @@ impl VkOps {
 
     /// Whether Q8_0 and Q4_K products of `rows` rows run on the int8 kernels.
     pub fn int8_rows(&self, rows: usize) -> bool {
-        self.ctx.int_dot && rows >= self.int8_m
+        self.ctx.int_dot && self.ctx.has(K_GEMM_BIG4_Q8I) && self.ctx.has(K_QUANT_Q8I) && rows >= self.int8_m
     }
 
     /// Checks: no int8 kernels, and K-quant activations quantized per 32 as
@@ -683,7 +683,13 @@ impl Ops for VkOps {
         // Large-M Q8_0 runs on int8 dot products when the device has them
         // (VOXVK_INT_DOT=0 turns them off): the activations then go to the
         // GEMM as int8 values plus a scale per block instead of q * d.
-        let int8 = (w.dtype == DType::Q8_0 || (w.dtype == DType::Q4K && k.is_multiple_of(256))) && m >= self.int8_m && self.ctx.int_dot && self.baddr(x).is_multiple_of(16);
+        let int8_kernel = if w.dtype == DType::Q4K { K_GEMM_BIG4_Q4KI } else { K_GEMM_BIG4_Q8I };
+        let int8 = (w.dtype == DType::Q8_0 || (w.dtype == DType::Q4K && k.is_multiple_of(256)))
+            && m >= self.int8_m
+            && self.ctx.int_dot
+            && self.ctx.has(int8_kernel)
+            && self.ctx.has(K_QUANT_Q8I)
+            && self.baddr(x).is_multiple_of(16);
         let quant_kernel = match w.dtype {
             DType::Q8_0 | DType::Q4K if int8 => Some((K_QUANT_Q8I, 4usize, 256usize)),
             DType::Q8_0 => Some((K_QUANT_Q8, 4usize, 256usize)),
@@ -736,9 +742,18 @@ impl Ops for VkOps {
         }
         let q8 = w.dtype == DType::Q8_0 || kq;
         let small = (w.dtype == DType::F16 || q8) && m <= SMALL_M && !int8;
-        let big = ((w.dtype == DType::F16 || q8) && m >= self.big_m) || int8;
-        // The quantized large-M kernels exist for TN = 4 only.
-        let big_tn = if q8 { 4 } else { self.big_tn };
+        // The quantized large-M kernels exist for TN = 4 only. A device
+        // without room for a large-M kernel's tiles (see `caps`) runs the
+        // 64x64 GEMM instead, and TN = 4 when TN = 8 does not fit.
+        let big_tn = if q8 || !self.ctx.has(K_GEMM_BIG8) { 4 } else { self.big_tn };
+        let big_kernel = match w.dtype {
+            DType::Q4K => K_GEMM_Q4K + 4,
+            DType::Q6K => K_GEMM_Q6K + 4,
+            DType::Q8_0 => K_GEMM_BIG4_Q8,
+            _ if big_tn == 8 => K_GEMM_BIG8,
+            _ => K_GEMM_BIG4,
+        };
+        let big = ((w.dtype == DType::F16 || q8) && m >= self.big_m && self.ctx.has(big_kernel)) || int8;
         let (col_tile, row_tile, k_quantum) = if small {
             (64, m, 128)
         } else if big {
@@ -928,11 +943,12 @@ impl Ops for VkOps {
         p.push(window as u32);
         let span = if window > 0 { (2 * window + 1).min(t) } else { t };
         let macs = (3 * t * span * d) as f64;
-        if dk == 128 && t >= FLASH_T {
+        let has = |k: u32| self.ctx.has(k);
+        if dk == 128 && t >= FLASH_T && has(K_ATTENTION_FLASH) {
             self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1, macs);
-        } else if dk == 160 && t >= FLASH_T {
+        } else if dk == 160 && t >= FLASH_T && has(K_ATTENTION_FLASH160) {
             self.dispatch(K_ATTENTION_FLASH160, &p, ceil_div(t, 6), heads as u32, 1, macs);
-        } else if dk == 64 && t >= FLASH_T {
+        } else if dk == 64 && t >= FLASH_T && has(K_ATTENTION_FLASH64) {
             self.dispatch(K_ATTENTION_FLASH64, &p, ceil_div(t, 16), heads as u32, 1, macs);
         } else {
             let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
@@ -959,7 +975,7 @@ impl Ops for VkOps {
         p.push(dk as u32);
         p.push(future.is_some() as u32);
         p.push(future.unwrap_or(0).min(u32::MAX as usize) as u32);
-        if dk <= 64 && t >= 64 {
+        if dk <= 64 && t >= 64 && self.ctx.has(K_ATTENTION_PLAIN_FLASH) {
             self.dispatch(K_ATTENTION_PLAIN_FLASH, &p, ceil_div(t, 32), heads as u32, 1, (2 * t * t * d) as f64);
         } else {
             self.dispatch(K_ATTENTION_PLAIN, &p, t as u32, heads as u32, 1, (2 * t * t * d) as f64);

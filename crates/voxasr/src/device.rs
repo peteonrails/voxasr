@@ -1,8 +1,10 @@
 //! Device choice and selection.
 //!
 //! `auto`: Vulkan physical devices, minus CPU-type ones (llvmpipe,
-//! lavapipe), ranked discrete > integrated > virtual, ties broken by
-//! device-local memory; no GPU (or no Vulkan loader) means the CPU.
+//! lavapipe) and those that lack what voxasr needs (`DeviceDesc::missing`,
+//! see `voxasr_vk::caps`), ranked discrete > integrated > virtual, ties
+//! broken by device-local memory; no usable GPU (or no Vulkan loader) means
+//! the CPU.
 
 pub use voxasr_vk::DeviceDesc;
 
@@ -71,13 +73,16 @@ pub fn select(choice: &Choice, devs: &[DeviceDesc]) -> Result<Selected, String> 
     match choice {
         Choice::Cpu => Ok(Selected::Cpu),
         Choice::Vulkan(Some(i)) => match devs.iter().find(|d| d.index == *i) {
-            Some(d) => Ok(Selected::Vulkan(d.clone())),
+            Some(d) => match &d.missing {
+                Some(m) => Err(format!("vulkan:{} ({}): {}", i, d.name, m)),
+                None => Ok(Selected::Vulkan(d.clone())),
+            },
             None => Err(format!("no Vulkan device {}", i)),
         },
         Choice::Vulkan(None) | Choice::Auto => {
             let mut best: Option<&DeviceDesc> = None;
             for d in devs {
-                if rank(d.kind) == 0 {
+                if rank(d.kind) == 0 || d.missing.is_some() {
                     continue;
                 }
                 let better = match best {
@@ -94,5 +99,38 @@ pub fn select(choice: &Choice, devs: &[DeviceDesc]) -> Result<Selected, String> 
                 None => Err(String::from("no Vulkan GPU found")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(index: u32, kind: u32, local: u64, missing: Option<&str>) -> DeviceDesc {
+        DeviceDesc {
+            index,
+            name: format!("gpu{}", index),
+            kind,
+            vendor: 0x5143,
+            device_id: 0,
+            local_bytes: local,
+            api: 0,
+            driver_version: 0,
+            uuid: [0; 16],
+            missing: missing.map(String::from),
+        }
+    }
+
+    /// A device that lacks what voxasr needs is never picked by `auto`
+    /// (the CPU is, when nothing else is left), and naming it says why.
+    #[test]
+    fn unusable_devices_fall_back() {
+        let devs = [dev(0, 1, 1 << 30, Some("device lacks bufferDeviceAddress"))];
+        assert!(matches!(select(&Choice::Auto, &devs), Ok(Selected::Cpu)));
+        assert!(select(&Choice::Vulkan(None), &devs).is_err());
+        let e = select(&Choice::Vulkan(Some(0)), &devs).unwrap_err();
+        assert!(e.contains("bufferDeviceAddress"), "{}", e);
+        let devs = [dev(0, 2, 8 << 30, Some("device lacks subgroups")), dev(1, 1, 1 << 30, None)];
+        assert!(matches!(select(&Choice::Auto, &devs), Ok(Selected::Vulkan(d)) if d.index == 1));
     }
 }

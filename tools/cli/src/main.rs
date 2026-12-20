@@ -84,6 +84,9 @@ fn list_devices(rt: &Runtime) {
             d.local_bytes >> 20,
             d.driver_version
         );
+        if let Some(m) = &d.missing {
+            println!("          not used: {}", m);
+        }
     }
     println!("cpu  (always available)");
     match rt.select(&Choice::Auto) {

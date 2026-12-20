@@ -161,6 +161,9 @@ pub struct Runtime {
     instance: Mutex<Weak<Instance>>,
 }
 
+/// See [`Runtime::hold_instance`].
+pub struct InstanceHold(#[allow(dead_code)] Option<Arc<Instance>>);
+
 /// What a model file holds, from its header alone.
 #[derive(Clone, Debug)]
 pub struct ModelInfo {
@@ -197,6 +200,13 @@ impl Runtime {
 
     pub fn parallel(&self) -> Arc<dyn Parallel> {
         self.par.clone()
+    }
+
+    /// Keep the Vulkan instance alive while the returned value lives, so a
+    /// device listing (`select`) and the load after it share one instead
+    /// of creating two (about 70 ms each).
+    pub fn hold_instance(&self) -> InstanceHold {
+        InstanceHold(self.instance().ok())
     }
 
     /// The pool that packs weights at load.

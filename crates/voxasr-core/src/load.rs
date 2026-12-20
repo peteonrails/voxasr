@@ -89,6 +89,25 @@ pub fn key_usize(g: &Gguf, k: &str) -> Result<usize, String> {
     Ok(g.get_u64(k)? as usize)
 }
 
+/// A binary16 tensor's bits, or `None` if it is stored as another type.
+pub fn host_f16(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Option<Vec<u16>>, String> {
+    let i = g.expect(name, dims)?;
+    if g.tensors[i].dtype != gguf::TYPE_F16 {
+        return Ok(None);
+    }
+    let bytes = g.tensor_vec(src, i)?;
+    Ok(Some(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()))
+}
+
+/// A Q8_0 tensor's bytes, or `None` if it is stored as another type.
+pub fn host_q8(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Option<Vec<u8>>, String> {
+    let i = g.expect(name, dims)?;
+    if g.tensors[i].dtype != gguf::TYPE_Q8_0 || g.tensors[i].dims[0] % 32 != 0 {
+        return Ok(None);
+    }
+    Ok(Some(g.tensor_vec(src, i)?))
+}
+
 /// Hyperparameters of a FastConformer encoder, from the model's GGUF keys.
 pub struct EncoderShape {
     pub n_layers: usize,

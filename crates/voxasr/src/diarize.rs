@@ -51,6 +51,8 @@ impl Default for DiarizeParams {
     }
 }
 
+// One per stream: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum DOps {
     Cpu(CpuOps),
     Vk(VkOps),

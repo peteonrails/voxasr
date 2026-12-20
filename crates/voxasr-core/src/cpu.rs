@@ -686,6 +686,31 @@ pub fn affine(y: &mut [f32], a: &[f32], b: &[f32]) {
 /// and f32 panels, `matvec4` over groups of four panels split across jobs.
 #[allow(clippy::too_many_arguments)]
 pub fn matvec(ks: &KernelSet, par: &dyn Parallel, x: &[f32], w: &[f32], n: usize, k: usize, np: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, y: &mut [f32]) {
+    let g4 = 4 * k * PANEL;
+    matvec_by(ks, par, k, np, bias, act, accumulate, &mut y[..n], &|g, tmp| (ks.matvec4_f32)(x, &w[g * g4..(g + 1) * g4], tmp));
+}
+
+/// As `matvec` for binary16 panels (bit for bit `matvec` on the widened
+/// weights, at half the bytes read).
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_f16(ks: &KernelSet, par: &dyn Parallel, x: &[f32], w: &[u16], n: usize, k: usize, np: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, y: &mut [f32]) {
+    let g4 = 4 * k * PANEL;
+    matvec_by(ks, par, k, np, bias, act, accumulate, &mut y[..n], &|g, tmp| (ks.matvec4_f16)(x, &w[g * g4..(g + 1) * g4], tmp));
+}
+
+/// As `matvec` for Q8_0 panels in the decoder's layout (`q` `[np][k][16]`,
+/// `d` `[np][k / 32][16]`): bit for bit `matvec` on the dequantized weights.
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_q8w(ks: &KernelSet, par: &dyn Parallel, x: &[f32], q: &[i8], d: &[f32], n: usize, k: usize, np: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, y: &mut [f32]) {
+    let (q4, d4) = (4 * k * PANEL, 4 * (k / 32) * PANEL);
+    matvec_by(ks, par, k, np, bias, act, accumulate, &mut y[..n], &|g, tmp| (ks.matvec4_q8w)(x, &q[g * q4..(g + 1) * q4], &d[g * d4..(g + 1) * d4], tmp));
+}
+
+/// The job split and epilogue of `matvec`; `group(g, tmp)` writes the 64
+/// raw outputs of panel group `g`.
+#[allow(clippy::too_many_arguments)]
+fn matvec_by(ks: &KernelSet, par: &dyn Parallel, k: usize, np: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, y: &mut [f32], group: &(dyn Fn(usize, &mut [f32]) + Sync)) {
+    let n = y.len();
     let groups = np / 4;
     // Enough work per job to beat the dispatch: about 256k multiply-adds.
     let jobs = par.threads().min(groups).min((groups * 64 * k) / 262144 + 1).max(1);
@@ -698,7 +723,7 @@ pub fn matvec(ks: &KernelSet, par: &dyn Parallel, x: &[f32], w: &[f32], n: usize
         sizes.push(cols);
         at += g;
     }
-    let slots = Slots::new(&mut y[..n], &sizes);
+    let slots = Slots::new(y, &sizes);
     par.run(slots.len(), &|j| {
         let Some(out) = slots.take(j) else { return };
         let g0 = j * per;
@@ -706,7 +731,7 @@ pub fn matvec(ks: &KernelSet, par: &dyn Parallel, x: &[f32], w: &[f32], n: usize
         let mut done = 0;
         let mut g = g0;
         while done < out.len() {
-            (ks.matvec4_f32)(x, &w[g * 4 * k * PANEL..(g + 1) * 4 * k * PANEL], &mut tmp);
+            group(g, &mut tmp);
             let cols = 64.min(out.len() - done);
             epilogue(ks, &tmp, 64, 1, 0, cols, cols, bias.map(|b| &b[(g * 64)..(g * 64 + cols)]), act, accumulate, &mut out[done..done + cols]);
             done += cols;

@@ -16,6 +16,7 @@
 //!   --restore FILE         continue a snapshot: feed the wav from where it stopped
 //!   --runs N               one warmup, then N timed runs; report the median
 //!   --timings              per-op profile on stderr (CPU: with VOXASR_PROFILE=1)
+//!   --mem                  print where the GPU memory sits after load and after the run
 //!   --device, --threads, --kernels as for transcription
 //!
 //! Prints one JSON line on stderr: audio length, wall time, real-time factor,
@@ -78,6 +79,7 @@ pub fn main(args: &[String]) {
     let mut restore: Option<String> = None;
     let mut runs = 0usize;
     let mut timings = false;
+    let mut mem = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -114,6 +116,7 @@ pub fn main(args: &[String]) {
             "--restore" => restore = Some(next()),
             "--runs" => runs = next().parse().unwrap_or_else(|_| usage()),
             "--timings" => timings = true,
+            "--mem" => mem = true,
             "--device" => device_s = next(),
             "--threads" => threads = next().parse().unwrap_or_else(|_| usage()),
             "--kernels" => kernels_s = next(),
@@ -133,6 +136,9 @@ pub fn main(args: &[String]) {
     let model = rt.load(&files[0], &choice).unwrap_or_else(|e| die(e));
     let mut d = model.diarizer(p).unwrap_or_else(|e| die(e));
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    if mem {
+        crate::report_mem("after load");
+    }
     let bytes = std::fs::read(&files[1]).unwrap_or_else(|e| die(format!("{}: {}", files[1], e)));
     let pcm = voxasr::wav::parse(&bytes).unwrap_or_else(|e| die(format!("{}: {}", files[1], e)));
     let sr = model.sample_rate() as u64;
@@ -178,6 +184,9 @@ pub fn main(args: &[String]) {
     };
     if timings {
         eprint!("{}", d.take_profile());
+    }
+    if mem {
+        crate::report_mem("after the run");
     }
     if let (Some(f), Some(_)) = (&snap_out, stop_at) {
         std::fs::write(f, d.snapshot()).unwrap_or_else(|e| die(format!("{}: {}", f, e)));

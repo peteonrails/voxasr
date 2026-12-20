@@ -21,6 +21,9 @@ pub(crate) static SET: KernelSet = KernelSet {
     block_panels: 2,
     block_f32,
     matvec4_f32,
+    matvec4_f16,
+    matvec4_q8w,
+    tile_q8w,
     widen,
     q8_rows: 8,
     tile_q8,
@@ -109,6 +112,80 @@ unsafe fn matvec4_k(x: *const f32, w: *const f32, k: usize, y: *mut f32) {
     }
     for p in 0..4 {
         _mm512_storeu_ps(y.add(p * PANEL), a[p]);
+    }
+}
+
+fn matvec4_f16(x: &[f32], w: &[u16], y: &mut [f32]) {
+    assert!(w.len() == 4 * x.len() * PANEL && y.len() == 4 * PANEL, "matvec4: shapes");
+    unsafe { matvec4_f16_k(x.as_ptr(), w.as_ptr(), x.len(), y.as_mut_ptr()) }
+}
+
+/// `matvec4_k` with the weights widened in registers.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,f16c,avx2")]
+unsafe fn matvec4_f16_k(x: *const f32, w: *const u16, k: usize, y: *mut f32) {
+    let mut a = [_mm512_setzero_ps(); 4];
+    let ps = k * PANEL;
+    for c in 0..k {
+        let s = _mm512_set1_ps(*x.add(c));
+        for p in 0..4 {
+            let wv = _mm512_cvtph_ps(_mm256_loadu_si256(w.add(p * ps + c * PANEL) as *const __m256i));
+            a[p] = _mm512_fmadd_ps(s, wv, a[p]);
+        }
+    }
+    for p in 0..4 {
+        _mm512_storeu_ps(y.add(p * PANEL), a[p]);
+    }
+}
+
+fn matvec4_q8w(x: &[f32], q: &[i8], d: &[f32], y: &mut [f32]) {
+    let k = x.len();
+    assert!(k % 32 == 0 && q.len() == 4 * k * PANEL && d.len() == 4 * (k / 32) * PANEL && y.len() == 4 * PANEL, "matvec4_q8w: shapes");
+    unsafe { matvec4_q8w_k(x.as_ptr(), q.as_ptr(), d.as_ptr(), k, y.as_mut_ptr()) }
+}
+
+/// Sixteen int8 weights times their scales: exact, as `to_f32` dequantizes.
+#[inline(always)]
+unsafe fn dequant16(q: *const i8, d: *const f32) -> __m512 {
+    _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(q as *const __m128i))), _mm512_loadu_ps(d))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn matvec4_q8w_k(x: *const f32, q: *const i8, d: *const f32, k: usize, y: *mut f32) {
+    let mut a = [_mm512_setzero_ps(); 4];
+    let (qs, ds) = (k * PANEL, (k / 32) * PANEL);
+    for c in 0..k {
+        let s = _mm512_set1_ps(*x.add(c));
+        for p in 0..4 {
+            let w = dequant16(q.add(p * qs + c * PANEL), d.add(p * ds + (c / 32) * PANEL));
+            a[p] = _mm512_fmadd_ps(s, w, a[p]);
+        }
+    }
+    for p in 0..4 {
+        _mm512_storeu_ps(y.add(p * PANEL), a[p]);
+    }
+}
+
+fn tile_q8w(x: &[f32], q: &[i8], d: &[f32], y: &mut [f32]) {
+    let k = q.len() / PANEL;
+    assert!(k % 32 == 0 && q.len() == k * PANEL && d.len() == (k / 32) * PANEL && x.len() == 16 * k && y.len() == 16 * PANEL, "tile_q8w: shapes");
+    unsafe { tile_q8w_k(x.as_ptr(), q.as_ptr(), d.as_ptr(), k, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,fma,avx2")]
+unsafe fn tile_q8w_k(x: *const f32, q: *const i8, d: *const f32, k: usize, y: *mut f32) {
+    let mut acc = [_mm512_setzero_ps(); 16];
+    for j in 0..16 {
+        acc[j] = _mm512_loadu_ps(y.add(16 * j));
+    }
+    for c in 0..k {
+        let wv = dequant16(q.add(c * PANEL), d.add((c / 32) * PANEL));
+        let xr = x.add(c * 16);
+        for j in 0..16 {
+            acc[j] = _mm512_fmadd_ps(_mm512_set1_ps(*xr.add(j)), wv, acc[j]);
+        }
+    }
+    for j in 0..16 {
+        _mm512_storeu_ps(y.add(16 * j), acc[j]);
     }
 }
 

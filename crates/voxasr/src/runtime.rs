@@ -30,7 +30,7 @@ use voxasr_core::kernels::KernelSet;
 use voxasr_core::mel::{Frontend, MelConfig};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
-use voxasr_core::parakeet::{self, Parakeet};
+use voxasr_core::parakeet::{self, Parakeet, Word};
 use voxasr_core::sortformer::{self, Sortformer};
 use voxasr_core::tdt::DecodeState;
 use voxasr_vk::ctx::{DeviceCtx, Instance};
@@ -85,6 +85,8 @@ pub struct Timings {
 pub struct Transcript {
     pub text: String,
     pub tokens: Vec<usize>,
+    /// Words with their time spans (see `voxasr_core::parakeet::words`).
+    pub words: Vec<Word>,
     pub timings: Timings,
 }
 
@@ -281,7 +283,9 @@ impl Runtime {
                     eprintln!("load: header + device {:.1} ms", ms(tl));
                 }
                 let mut loader = VkLoader::new(&ctx)?;
-                loader.load_bulk(path, g.data_start, g.file_len - g.data_start).map_err(Error::Device)?;
+                // Only F16 tensors are used in place (Q8_0 is repacked).
+                let f16: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_F16).map(|t| (t.start, t.nbytes)).collect();
+                loader.load_bulk(path, &f16).map_err(Error::Device)?;
                 if trace {
                     eprintln!("load: bulk weights {:.1} ms", ms(tl));
                 }
@@ -424,6 +428,8 @@ pub(crate) enum Def {
     Ecapa(Ecapa),
 }
 
+// One per model or session: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Backend {
     Cpu(Arc<CpuWeights>),
     Vk { ctx: Arc<DeviceCtx>, weights: Arc<VkWeights>, dec: Option<VkTdtWeights> },
@@ -551,6 +557,8 @@ impl Model {
     }
 }
 
+// One per model or session: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum SessionOps {
     Cpu(CpuOps),
     Vk(VkOps, VkTdtState),
@@ -681,7 +689,7 @@ impl Session {
         let encode_ms = ms(t1);
 
         let t2 = Instant::now();
-        let tokens = if gpu_decode {
+        let emissions = if gpu_decode {
             // The encoder batch is still open: the first decoder window joins
             // it, so the whole encoder plus the first step is one submit.
             match (&mut self.ops, &model.backend) {
@@ -699,9 +707,11 @@ impl Session {
         } else {
             m.head.decode(&mut self.state, &self.proj_host[..t * jh], t, model.ks, model.par.as_ref())
         };
+        let tokens: Vec<usize> = emissions.iter().map(|e| e.token).collect();
         let text = parakeet::detokenize(&m.vocab, &tokens);
+        let words = parakeet::words(&m.vocab, &emissions, m.frame_ms());
         let decode_ms = ms(t2);
-        Ok(Transcript { text, tokens, timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+        Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
     /// Per-op profile from the backend since the last call.

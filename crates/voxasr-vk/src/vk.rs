@@ -1,8 +1,8 @@
 //! The Vulkan backend.
 //!
-//! - [`VkLoader`] receives the weights: the model file's tensor data is
-//!   streamed into one resident buffer (`load_bulk`) and matrices are views
-//!   into it; anything transformed at load (fused LSTM weights, folded
+//! - [`VkLoader`] receives the weights: the model file's F16 tensor data is
+//!   streamed into resident buffers of about `BULK_PIECE` bytes each
+//!   (`load_bulk`) and matrices are views into them; anything transformed at load (fused LSTM weights, folded
 //!   BatchNorm, reordered columns) goes into chunk buffers. F16 stays F16.
 //!   Q8_0 is repacked as int8 values followed by f16 scales and dequantized
 //!   in the shaders.
@@ -56,6 +56,12 @@ const ATT_PLAIN_MAX_T: usize = 1024;
 const TARGET_GROUPS: usize = 320;
 
 const CHUNK_BYTES: u64 = 64 << 20;
+/// Target size of one bulk weight buffer. One 1.2 GB buffer was placed in
+/// GTT whenever VRAM was busy (the kernel falls back for an allocation it
+/// cannot fit) and never moved back: a move is all or nothing, and a
+/// command submission migrates only so many bytes. Pieces this size are
+/// placed in VRAM by evicting idle buffers, as the reference's are.
+const BULK_PIECE: u64 = 64 << 20;
 pub const ATT_MAX_T: usize = 6144;
 /// Whether matmul takes Q8_0 weights.
 pub const Q8_MATMUL: bool = true;
@@ -79,7 +85,7 @@ fn ceil_div(a: usize, b: usize) -> u32 {
 /// buffers that hold them.
 pub struct VkWeights {
     addrs: Vec<u64>,
-    _bulk: Option<Buffer>,
+    _bulk: Vec<Buffer>,
     _chunks: Vec<Buffer>,
 }
 
@@ -94,31 +100,48 @@ pub struct VkLoader {
     ctx: Arc<DeviceCtx>,
     stream: Stream,
     addrs: Vec<u64>,
-    bulk: Option<(Buffer, usize, usize)>,
+    /// Bulk pieces: each holds file bytes `[start, start + len)`, sorted.
+    bulk: Vec<(Buffer, usize, usize)>,
     chunks: Vec<Buffer>,
     chunk_used: u64,
 }
 
 impl VkLoader {
     pub fn new(ctx: &Arc<DeviceCtx>) -> Result<VkLoader, EngineError> {
-        Ok(VkLoader { ctx: ctx.clone(), stream: Stream::new(ctx, 64 << 20)?, addrs: Vec::new(), bulk: None, chunks: Vec::new(), chunk_used: 0 })
+        Ok(VkLoader { ctx: ctx.clone(), stream: Stream::new(ctx, 64 << 20)?, addrs: Vec::new(), bulk: Vec::new(), chunks: Vec::new(), chunk_used: 0 })
     }
 
     pub fn ctx(&self) -> &Arc<DeviceCtx> {
         &self.ctx
     }
 
-    /// Upload bytes `[start, start + len)` of the file at `path` into one
-    /// resident buffer; `weight_in_file` then hands out views of it.
-    pub fn load_bulk(&mut self, path: &str, start: usize, len: usize) -> Result<(), String> {
-        let buf = self.ctx.buffer(len as u64, false).map_err(|e| format!("weight buffer: {}", e))?;
-        self.stream.file_to_buffer(path, start as u64, len as u64, &buf, 0).map_err(|e| format!("loading weights: {}", e))?;
-        self.bulk = Some((buf, start, len));
+    /// Upload the file ranges `tensors` (`(start, len)`, the tensors to be
+    /// used as they are) of the file at `path` into resident buffers of
+    /// about `BULK_PIECE` bytes, split between tensors; `weight_in_file`
+    /// then hands out views of them. Ranges between tensors in one piece are
+    /// uploaded too (the file is read in long runs).
+    pub fn load_bulk(&mut self, path: &str, tensors: &[(usize, usize)]) -> Result<(), String> {
+        let mut t: Vec<(usize, usize)> = tensors.iter().copied().filter(|r| r.1 > 0).collect();
+        t.sort_unstable();
+        let mut i = 0;
+        while i < t.len() {
+            let start = t[i].0;
+            let mut end = t[i].0 + t[i].1;
+            i += 1;
+            while i < t.len() && ((t[i].0 + t[i].1 - start) as u64) <= BULK_PIECE {
+                end = end.max(t[i].0 + t[i].1);
+                i += 1;
+            }
+            let len = end - start;
+            let buf = self.ctx.buffer(len as u64, false).map_err(|e| format!("weight buffer: {}", e))?;
+            self.stream.file_to_buffer(path, start as u64, len as u64, &buf, 0).map_err(|e| format!("loading weights: {}", e))?;
+            self.bulk.push((buf, start, len));
+        }
         Ok(())
     }
 
     pub fn finish(self) -> Arc<VkWeights> {
-        Arc::new(VkWeights { addrs: self.addrs, _bulk: self.bulk.map(|b| b.0), _chunks: self.chunks })
+        Arc::new(VkWeights { addrs: self.addrs, _bulk: self.bulk.into_iter().map(|b| b.0).collect(), _chunks: self.chunks })
     }
 
     /// Reserve `bytes` (256-aligned) of chunk memory: (chunk index, offset).
@@ -199,7 +222,9 @@ impl WeightSink for VkLoader {
         if dtype != DType::F16 {
             return None;
         }
-        let (addr, start, len) = match &self.bulk {
+        // The piece that starts at or before the tensor.
+        let at = self.bulk.partition_point(|p| p.1 <= file_offset);
+        let (addr, start, len) = match at.checked_sub(1).map(|i| &self.bulk[i]) {
             Some((b, s, l)) => (b.addr, *s, *l),
             None => return None,
         };

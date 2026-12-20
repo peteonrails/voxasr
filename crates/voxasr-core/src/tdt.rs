@@ -9,26 +9,36 @@
 //! CPU, with the encoder half of the joint computed for all frames
 //! beforehand (`enc_proj`, [T][joint_hidden]).
 
-use crate::cpu::matvec;
+use crate::cpu::{matvec, matvec_f16, matvec_q8w};
 use crate::kernels::{self, KernelSet, PANEL};
 use crate::ops::Act;
 use crate::par::Parallel;
 
-/// A row-major `[n][k]` f32 matrix packed into panels for `cpu::matvec`.
-pub struct PackedF32 {
+/// Panel data of a [`Packed`] matrix.
+pub enum PanelData {
+    F32(Vec<f32>),
+    /// Binary16 bits, widened in the kernels: half the bytes per decode step.
+    F16(Vec<u16>),
+    /// Q8_0 in the decoder's layout (`kernels::pack_panel_q8w`), dequantized
+    /// exactly in the kernels: about a quarter of the bytes.
+    Q8 { q: Vec<i8>, d: Vec<f32> },
+}
+
+/// A row-major `[n][k]` matrix packed into panels for `cpu::matvec`.
+pub struct Packed {
     pub n: usize,
     pub k: usize,
     pub np: usize,
-    pub data: Vec<f32>,
+    pub data: PanelData,
 }
 
-impl PackedF32 {
-    pub fn new(w: &[f32], n: usize, k: usize) -> PackedF32 {
-        PackedF32::new_on(w, n, k, &crate::par::Serial)
+impl Packed {
+    pub fn new(w: &[f32], n: usize, k: usize) -> Packed {
+        Packed::new_on(w, n, k, &crate::par::Serial)
     }
 
     /// As `new`, packing the panels on `par`.
-    pub fn new_on(w: &[f32], n: usize, k: usize, par: &dyn Parallel) -> PackedF32 {
+    pub fn new_on(w: &[f32], n: usize, k: usize, par: &dyn Parallel) -> Packed {
         let np = kernels::panel_count(n);
         let mut data = vec![0.0f32; np * k * PANEL];
         crate::par::rows_mut(par, &mut data, k * PANEL, np, par.threads(), &|first, chunk| {
@@ -36,45 +46,101 @@ impl PackedF32 {
                 kernels::pack_panel_f32(w, n, k, first + i, panel);
             }
         });
-        PackedF32 { n, k, np, data }
+        Packed { n, k, np, data: PanelData::F32(data) }
     }
 
-    pub fn empty() -> PackedF32 {
-        PackedF32 { n: 0, k: 0, np: 0, data: Vec::new() }
+    /// A binary16 matrix (as bits), kept binary16.
+    pub fn new_f16_on(w: &[u16], n: usize, k: usize, par: &dyn Parallel) -> Packed {
+        let np = kernels::panel_count(n);
+        let mut data = vec![0u16; np * k * PANEL];
+        crate::par::rows_mut(par, &mut data, k * PANEL, np, par.threads(), &|first, chunk| {
+            for (i, panel) in chunk.chunks_mut(k * PANEL).enumerate() {
+                kernels::pack_panel_u16(w, n, k, first + i, panel);
+            }
+        });
+        Packed { n, k, np, data: PanelData::F16(data) }
+    }
+
+    /// A Q8_0 matrix (ggml blocks of 34 bytes per 32 values, rows of `k`),
+    /// kept Q8_0. `k` must be a multiple of 32.
+    pub fn new_q8_on(bytes: &[u8], n: usize, k: usize, par: &dyn Parallel) -> Packed {
+        let np = kernels::panel_count(n);
+        let mut q = vec![0i8; np * k * PANEL];
+        let mut d = vec![0.0f32; np * (k / 32) * PANEL];
+        crate::par::rows_mut(par, &mut q, k * PANEL, np, par.threads(), &|first, chunk| {
+            for (i, panel) in chunk.chunks_mut(k * PANEL).enumerate() {
+                kernels::pack_panel_q8w(bytes, n, k, first + i, Some(panel), None);
+            }
+        });
+        for p in 0..np {
+            kernels::pack_panel_q8w(bytes, n, k, p, None, Some(&mut d[p * (k / 32) * PANEL..(p + 1) * (k / 32) * PANEL]));
+        }
+        Packed { n, k, np, data: PanelData::Q8 { q, d } }
+    }
+
+    pub fn empty() -> Packed {
+        Packed { n: 0, k: 0, np: 0, data: PanelData::F32(Vec::new()) }
     }
 
     /// `y = x . W^T + bias`.
     pub fn gemv(&self, ks: &KernelSet, par: &dyn Parallel, x: &[f32], bias: &[f32], y: &mut [f32]) {
-        matvec(ks, par, &x[..self.k], &self.data, self.n, self.k, self.np, Some(bias), Act::None, 0.0, &mut y[..self.n]);
+        match &self.data {
+            PanelData::F32(d) => matvec(ks, par, &x[..self.k], d, self.n, self.k, self.np, Some(bias), Act::None, 0.0, &mut y[..self.n]),
+            PanelData::F16(d) => matvec_f16(ks, par, &x[..self.k], d, self.n, self.k, self.np, Some(bias), Act::None, 0.0, &mut y[..self.n]),
+            PanelData::Q8 { q, d } => matvec_q8w(ks, par, &x[..self.k], q, d, self.n, self.k, self.np, Some(bias), Act::None, 0.0, &mut y[..self.n]),
+        }
     }
+
+    /// Rows per call and panels per call of the kernel that runs this
+    /// matrix over a window of rows: `block_f32` for f32, `tile_f16` for
+    /// binary16, `tile_q8w` for Q8_0. Either way each output is one FMA chain over `k` from
+    /// zero, the chain `matvec4` computes.
+    fn window_shape(&self, ks: &KernelSet) -> (usize, usize) {
+        match &self.data {
+            PanelData::F32(_) => (ks.block_rows, ks.block_panels),
+            PanelData::F16(_) | PanelData::Q8 { .. } => (ks.tile_rows, 1),
+        }
+    }
+}
+
+/// `[rows][input + hidden]`: each row is its input weights then its
+/// recurrent weights.
+fn interleave<T: Copy + Default>(wx: &[T], wh: &[T], rows: usize, input: usize, hidden: usize) -> Vec<T> {
+    let k = input + hidden;
+    let mut w = vec![T::default(); rows * k];
+    for r in 0..rows {
+        w[r * k..r * k + input].copy_from_slice(&wx[r * input..(r + 1) * input]);
+        w[r * k + input..(r + 1) * k].copy_from_slice(&wh[r * hidden..(r + 1) * hidden]);
+    }
+    w
 }
 
 pub struct Lstm {
     /// [4h][in + h]: each gate row is its input weights then its recurrent
     /// weights, so one GEMV over [x; h] gives all gate pre-activations.
-    pub w: PackedF32,
+    pub w: Packed,
     pub bias: Vec<f32>, // [4h], input and hidden biases summed
 }
 
 impl Lstm {
     pub fn new(wx: &[f32], wh: &[f32], bias: Vec<f32>, input: usize, hidden: usize, par: &dyn Parallel) -> Lstm {
-        let k = input + hidden;
-        let mut w = vec![0.0f32; 4 * hidden * k];
-        let mut r = 0;
-        while r < 4 * hidden {
-            let mut c = 0;
-            while c < input {
-                w[r * k + c] = wx[r * input + c];
-                c += 1;
-            }
-            let mut c = 0;
-            while c < hidden {
-                w[r * k + input + c] = wh[r * hidden + c];
-                c += 1;
-            }
-            r += 1;
-        }
-        Lstm { w: PackedF32::new_on(&w, 4 * hidden, k, par), bias }
+        let w = interleave(wx, wh, 4 * hidden, input, hidden);
+        Lstm { w: Packed::new_on(&w, 4 * hidden, input + hidden, par), bias }
+    }
+
+    /// As `new` for Q8_0 weights (rows of ggml blocks), kept Q8_0; `input`
+    /// and `hidden` must be multiples of 32.
+    pub fn new_q8(wx: &[u8], wh: &[u8], bias: Vec<f32>, input: usize, hidden: usize, par: &dyn Parallel) -> Lstm {
+        // A row's blocks are self-contained, so rows join at block boundaries.
+        let (bx, bh) = (input / 32 * 34, hidden / 32 * 34);
+        let w = interleave(wx, wh, 4 * hidden, bx, bh);
+        Lstm { w: Packed::new_q8_on(&w, 4 * hidden, input + hidden, par), bias }
+    }
+
+    /// As `new` for binary16 weights (as bits), kept binary16.
+    pub fn new_f16(wx: &[u16], wh: &[u16], bias: Vec<f32>, input: usize, hidden: usize, par: &dyn Parallel) -> Lstm {
+        let w = interleave(wx, wh, 4 * hidden, input, hidden);
+        Lstm { w: Packed::new_f16_on(&w, 4 * hidden, input + hidden, par), bias }
     }
 }
 
@@ -87,9 +153,9 @@ pub struct TdtHead {
     pub max_symbols: usize,
     pub embed: Vec<f32>, // [vocab][hidden]
     pub lstm: Vec<Lstm>,
-    pub pred_w: PackedF32, // [joint_hidden][hidden]
+    pub pred_w: Packed, // [joint_hidden][hidden]
     pub pred_b: Vec<f32>,
-    pub out_w: PackedF32, // [vocab + n_dur][joint_hidden]
+    pub out_w: Packed, // [vocab + n_dur][joint_hidden]
     pub out_b: Vec<f32>,
 }
 
@@ -221,15 +287,20 @@ impl TdtHead {
         self.out_w.gemv(ks, par, &s.z, &self.out_b, &mut s.logits);
     }
 
-    /// Decisions for frames `t0 .. t0 + rows` (at most `ks.block_rows`) under
+    /// Rows in a window of the joint (see `joint_window`).
+    fn window_rows(&self, ks: &KernelSet) -> usize {
+        self.out_w.window_shape(ks).0
+    }
+
+    /// Decisions for frames `t0 .. t0 + rows` (at most `window_rows`) under
     /// the accepted predictor output: the joint's output layer for all of
-    /// them in one pass over its weights (the block kernel, so each logit is
-    /// the same FMA chain `matvec4` computes), then an argmax per frame.
+    /// them in one pass over its weights (`block_f32` or `tile_f16`, so each
+    /// logit is the same FMA chain `matvec4` computes), then an argmax per
+    /// frame.
     fn joint_window(&self, s: &mut DecodeState, enc_proj: &[f32], t0: usize, rows: usize, ks: &KernelSet, par: &dyn Parallel) {
         let jh = self.joint_hidden;
-        let r = ks.block_rows;
-        let bp = ks.block_panels;
         let w = &self.out_w;
+        let (r, bp) = w.window_shape(ks);
         let groups = w.np / bp;
         let tile = r * PANEL * bp;
         s.wz.clear();
@@ -255,11 +326,19 @@ impl TdtHead {
                 g += n;
             }
             let slots = crate::par::Slots::new(&mut s.wlogits, &sizes);
+            let span = jh * PANEL * bp;
             par.run(slots.len(), &|j| {
                 let Some(out) = slots.take(j) else { return };
                 for (i, y) in out.chunks_mut(tile).enumerate() {
                     let p = (j * per + i) * bp;
-                    (ks.block_f32)(wz, &w.data[p * jh * PANEL..(p + bp) * jh * PANEL], y);
+                    match &w.data {
+                        PanelData::F32(d) => (ks.block_f32)(wz, &d[p * jh * PANEL..p * jh * PANEL + span], y),
+                        PanelData::F16(d) => (ks.tile_f16)(wz, &d[p * jh * PANEL..p * jh * PANEL + span], y),
+                        PanelData::Q8 { q, d } => {
+                            let ds = (jh / 32) * PANEL;
+                            (ks.tile_q8w)(wz, &q[p * jh * PANEL..(p + 1) * jh * PANEL], &d[p * ds..(p + 1) * ds], y)
+                        }
+                    }
                 }
             });
         }
@@ -272,8 +351,9 @@ impl TdtHead {
         if s.wres[j].0 != usize::MAX {
             return s.wres[j];
         }
-        let gw = PANEL * ks.block_panels;
-        let tile = ks.block_rows * gw;
+        let (r, bp) = self.out_w.window_shape(ks);
+        let gw = PANEL * bp;
+        let tile = r * gw;
         let n_tok = self.vocab;
         let n_out = self.out_b.len();
         // Logit c of row j, plus its bias; ties go to the lowest index.
@@ -304,7 +384,7 @@ impl TdtHead {
     }
 
     /// Greedy TDT decoding over `t` frames of `enc_proj` ([t][joint_hidden]).
-    pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, ks: &KernelSet, par: &dyn Parallel) -> Vec<usize> {
+    pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, ks: &KernelSet, par: &dyn Parallel) -> Vec<Emission> {
         let trace = std::env::var("VOXASR_TRACE_DECODE").map(|v| v == "1").unwrap_or(false);
         let window = std::env::var("VOXASR_DECODE_WINDOW").map(|v| v != "0").unwrap_or(true);
         let mut src = CpuJoint { head: self, s, enc_proj, t_len: t, ks, par, trace: trace || !window, ws: 0, wl: 0, fresh: true };
@@ -329,9 +409,18 @@ pub trait JointSource {
     }
 }
 
+/// One emitted token: the encoder frame it was emitted at and the duration
+/// (in frames) the joint predicted with it, which may be 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Emission {
+    pub token: usize,
+    pub frame: usize,
+    pub duration: usize,
+}
+
 /// Greedy TDT decoding (NeMo's GreedyTDTInfer loop semantics).
-pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[usize], max_symbols: usize) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
+pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[usize], max_symbols: usize) -> Vec<Emission> {
+    let mut out: Vec<Emission> = Vec::new();
     src.start(0);
     let mut time = 0;
     while time < t {
@@ -348,7 +437,7 @@ pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[us
                     skip = 1;
                 }
             } else {
-                out.push(best);
+                out.push(Emission { token: best, frame: time, duration: skip });
                 src.emit(best, time);
             }
             symbols += 1;
@@ -415,7 +504,7 @@ impl<'a> JointSource for CpuJoint<'a> {
         self.fresh = false;
         if !self.trace && !first {
             if t < self.ws || t >= self.ws + self.wl {
-                let rows = self.ks.block_rows.min(self.t_len - t);
+                let rows = self.head.window_rows(self.ks).min(self.t_len - t);
                 self.head.joint_window(self.s, self.enc_proj, t, rows, self.ks, self.par);
                 self.ws = t;
                 self.wl = rows;

@@ -47,6 +47,19 @@ pub struct KernelSet {
     pub block_f32: fn(x: &[f32], w: &[f32], y: &mut [f32]),
     /// One row `x` (`k` values) times four consecutive f32 panels: `y[64] =`.
     pub matvec4_f32: fn(x: &[f32], w: &[f32], y: &mut [f32]),
+    /// As `matvec4_f32` for four binary16 panels, widened exactly: the same
+    /// FMA chain per output, so the result is bit for bit `matvec4_f32` on
+    /// the widened weights.
+    pub matvec4_f16: fn(x: &[f32], w: &[u16], y: &mut [f32]),
+    /// As `matvec4_f32` for four Q8_0 panels in the decoder's layout (see
+    /// `pack_panel_q8w`): `q` `[4][k][16]` int8 values, `d` `[4][k / 32][16]`
+    /// scales. Each weight is `q * d`, exact in f32 (8 by 11 significant
+    /// bits), so the result is bit for bit `matvec4_f32` on the dequantized
+    /// weights.
+    pub matvec4_q8w: fn(x: &[f32], q: &[i8], d: &[f32], y: &mut [f32]),
+    /// `tile_f16` for one Q8_0 panel in the decoder's layout, dequantized
+    /// exactly as in `matvec4_q8w`.
+    pub tile_q8w: fn(x: &[f32], q: &[i8], d: &[f32], y: &mut [f32]),
     /// Binary16 to f32, exactly (zeros, subnormals, infinities and NaN payloads kept).
     pub widen: fn(src: &[u16], dst: &mut [f32]),
     /// Rows of activations per call of `tile_q8`.
@@ -83,6 +96,9 @@ pub static PORTABLE: KernelSet = KernelSet {
     block_panels: 1,
     block_f32: block_f32_ref,
     matvec4_f32: matvec4_f32_ref,
+    matvec4_f16: matvec4_f16_ref,
+    matvec4_q8w: matvec4_q8w_ref,
+    tile_q8w: tile_q8w_ref,
     widen: widen_ref,
     q8_rows: 4,
     tile_q8: tile_q8_ref,
@@ -263,6 +279,74 @@ fn matvec4_f32_ref(x: &[f32], w: &[f32], y: &mut [f32]) {
     }
 }
 
+fn matvec4_f16_ref(x: &[f32], w: &[u16], y: &mut [f32]) {
+    let k = x.len();
+    assert!(w.len() == 4 * k * PANEL && y.len() == 4 * PANEL, "matvec4: shapes");
+    let mut wv = [0.0f32; PANEL];
+    for p in 0..4 {
+        let pw = &w[p * k * PANEL..(p + 1) * k * PANEL];
+        let z = v8::splat(0.0);
+        let (mut a0, mut a1) = (z, z);
+        for c in 0..k {
+            for l in 0..PANEL {
+                wv[l] = f16_to_f32(pw[c * PANEL + l]);
+            }
+            let s = v8::splat(x[c]);
+            a0 = v8::fma(s, v8::load(&wv[..]), a0);
+            a1 = v8::fma(s, v8::load(&wv[8..]), a1);
+        }
+        v8::store(a0, &mut y[p * PANEL..]);
+        v8::store(a1, &mut y[p * PANEL + 8..]);
+    }
+}
+
+fn matvec4_q8w_ref(x: &[f32], q: &[i8], d: &[f32], y: &mut [f32]) {
+    let k = x.len();
+    assert!(k % 32 == 0 && q.len() == 4 * k * PANEL && d.len() == 4 * (k / 32) * PANEL && y.len() == 4 * PANEL, "matvec4_q8w: shapes");
+    let mut wv = [0.0f32; PANEL];
+    for p in 0..4 {
+        let pq = &q[p * k * PANEL..(p + 1) * k * PANEL];
+        let pd = &d[p * (k / 32) * PANEL..(p + 1) * (k / 32) * PANEL];
+        let z = v8::splat(0.0);
+        let (mut a0, mut a1) = (z, z);
+        for c in 0..k {
+            for l in 0..PANEL {
+                wv[l] = pq[c * PANEL + l] as f32 * pd[(c / 32) * PANEL + l];
+            }
+            let s = v8::splat(x[c]);
+            a0 = v8::fma(s, v8::load(&wv[..]), a0);
+            a1 = v8::fma(s, v8::load(&wv[8..]), a1);
+        }
+        v8::store(a0, &mut y[p * PANEL..]);
+        v8::store(a1, &mut y[p * PANEL + 8..]);
+    }
+}
+
+fn tile_q8w_ref(x: &[f32], q: &[i8], d: &[f32], y: &mut [f32]) {
+    const R: usize = 4;
+    let k = q.len() / PANEL;
+    assert!(k % 32 == 0 && q.len() == k * PANEL && d.len() == (k / 32) * PANEL && x.len() == k * R && y.len() == R * PANEL, "tile_q8w: shapes");
+    let mut acc = [[0.0f32; PANEL]; R];
+    for j in 0..R {
+        acc[j].copy_from_slice(&y[j * PANEL..(j + 1) * PANEL]);
+    }
+    for c in 0..k {
+        let mut wv = [0.0f32; PANEL];
+        for l in 0..PANEL {
+            wv[l] = q[c * PANEL + l] as f32 * d[(c / 32) * PANEL + l];
+        }
+        for j in 0..R {
+            let xv = x[c * R + j];
+            for l in 0..PANEL {
+                acc[j][l] = v8::fmadd(xv, wv[l], acc[j][l]);
+            }
+        }
+    }
+    for j in 0..R {
+        y[j * PANEL..(j + 1) * PANEL].copy_from_slice(&acc[j]);
+    }
+}
+
 fn tile_q8_ref(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
     const R: usize = 4;
     assert!(w.len() % Q8_BLOCK_BYTES == 0, "tile_q8: shapes");
@@ -420,15 +504,25 @@ pub fn panel_count(n: usize) -> usize {
 
 /// Panel `p` of a row-major `[n][k]` f32 matrix, into `out` (`[k][16]`).
 pub fn pack_panel_f32(w: &[f32], n: usize, k: usize, p: usize, out: &mut [f32]) {
+    pack_panel(w, n, k, p, out)
+}
+
+/// Panel `p` of a row-major `[n][k]` binary16 matrix (as bits), into `out`
+/// (`[k][16]`).
+pub fn pack_panel_u16(w: &[u16], n: usize, k: usize, p: usize, out: &mut [u16]) {
+    pack_panel(w, n, k, p, out)
+}
+
+fn pack_panel<T: Copy + Default>(w: &[T], n: usize, k: usize, p: usize, out: &mut [T]) {
     let r0 = p * PANEL;
     let live = n.saturating_sub(r0).min(PANEL);
-    let mut rows: [&[f32]; PANEL] = [&[]; PANEL];
+    let mut rows: [&[T]; PANEL] = [&[]; PANEL];
     for (l, row) in rows.iter_mut().enumerate().take(live) {
         *row = &w[(r0 + l) * k..(r0 + l + 1) * k];
     }
-    for (c, cell) in out[..k * PANEL].chunks_exact_mut(PANEL).enumerate() {
+    for (c, cell) in out[..k * PANEL].as_chunks_mut::<PANEL>().0.iter_mut().enumerate() {
         for l in 0..PANEL {
-            cell[l] = if l < live { rows[l][c] } else { 0.0 };
+            cell[l] = if l < live { rows[l][c] } else { T::default() };
         }
     }
 }
@@ -442,9 +536,37 @@ pub fn pack_panel_f16(bytes: &[u8], n: usize, k: usize, p: usize, out: &mut [u16
     for (l, row) in rows.iter_mut().enumerate().take(live) {
         *row = &bytes[2 * (r0 + l) * k..2 * (r0 + l + 1) * k];
     }
-    for (c, cell) in out[..k * PANEL].chunks_exact_mut(PANEL).enumerate() {
+    for (c, cell) in out[..k * PANEL].as_chunks_mut::<PANEL>().0.iter_mut().enumerate() {
         for l in 0..PANEL {
             cell[l] = if l < live { (rows[l][2 * c] as u16) | ((rows[l][2 * c + 1] as u16) << 8) } else { 0 };
+        }
+    }
+}
+
+/// Panel `p` of a row-major `[n][k]` Q8_0 matrix (ggml blocks of 34 bytes)
+/// in the decoder's layout: `q` `[k][16]` int8 values and `d` `[k / 32][16]`
+/// scales (zero past row `n`). Either part may be skipped.
+pub fn pack_panel_q8w(bytes: &[u8], n: usize, k: usize, p: usize, mut q: Option<&mut [i8]>, mut d: Option<&mut [f32]>) {
+    let nb = k / 32;
+    let row_bytes = nb * 34;
+    for l in 0..PANEL {
+        let r = p * PANEL + l;
+        for b in 0..nb {
+            let src = if r < n { Some(&bytes[r * row_bytes + b * 34..r * row_bytes + (b + 1) * 34]) } else { None };
+            if let Some(d) = d.as_deref_mut() {
+                d[b * PANEL + l] = match src {
+                    Some(s) => f16_to_f32((s[0] as u16) | ((s[1] as u16) << 8)),
+                    None => 0.0,
+                };
+            }
+            if let Some(q) = q.as_deref_mut() {
+                for i in 0..32 {
+                    q[(b * 32 + i) * PANEL + l] = match src {
+                        Some(s) => s[2 + i] as i8,
+                        None => 0,
+                    };
+                }
+            }
         }
     }
 }
@@ -559,7 +681,7 @@ mod tests {
     fn halves() {
         assert_eq!(f16_to_f32(0x3c00), 1.0);
         assert_eq!(f16_to_f32(0xc000), -2.0);
-        assert_eq!(f16_to_f32(0x0001), 5.960464477539063e-8);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
         assert_eq!(f16_to_f32(0x7bff), 65504.0);
         assert!(f16_to_f32(0x7c00).is_infinite());
         assert!(f16_to_f32(0x7e00).is_nan());

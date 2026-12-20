@@ -2,6 +2,7 @@
 //! usage: reftool <cpu|vulkan> <threads> <runs> <model.gguf> <wav>...
 //! runs = 0: one untimed-warmup-free run per file (for end-to-end timing).
 //! runs = N: one warmup run, then N timed runs; prints the median.
+//! REFTOOL_WORDS=1: also print the word timestamps (`word<TAB>t0<TAB>t1<TAB>text`).
 use std::time::Instant;
 use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, SessionOptions};
 
@@ -46,5 +47,13 @@ fn main() {
         eprintln!("ref stages: total {:.2} mel {:.2} encode {:.2} decode {:.2}", m.0, m.1, m.2, m.3);
         let name = wav.rsplit('/').next().unwrap();
         println!("ref\t{}\tmedian_ms\t{:.2}\tmin_ms\t{:.2}\t{}", name, times[times.len() / 2], times[0], text);
+        // REFTOOL_WORDS=1: one more run with word timestamps, one line per word.
+        if std::env::var("REFTOOL_WORDS").map(|v| v == "1").unwrap_or(false) {
+            let opts = RunOptions { timestamps: transcribe_cpp::TimestampKind::Word, ..Default::default() };
+            let tr = session.run(&pcm, &opts).unwrap();
+            for w in &tr.words {
+                println!("word\t{}\t{}\t{}", w.t0_ms, w.t1_ms, w.text.trim());
+            }
+        }
     }
 }

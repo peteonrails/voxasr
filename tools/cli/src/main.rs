@@ -21,6 +21,8 @@
 //!   --repeat N                          run each file N times, report the fastest
 //!   --runs N                            one warmup, then N timed runs; print the median
 //!   --timings                           print timings to stderr
+//!   --mem                               print this process's GPU memory resident in VRAM and in GTT (DRM fdinfo) after load and after each file
+//!   --words                             after the transcript, one line per word: word<TAB>t0_ms<TAB>t1_ms<TAB>text
 //!   --fallback                          if the GPU is lost, reload on the CPU and retry
 //!
 //! Fault injection: VOXASR_FAULT=device_lost@N or fence_timeout@N fails the
@@ -35,7 +37,7 @@ use voxasr::selftest;
 use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript};
 
 fn usage() -> ! {
-    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--fallback] <model.gguf> <audio.wav>...");
+    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--words] [--fallback] <model.gguf> <audio.wav>...");
     eprintln!("       voxasr --list-devices | --inspect <model> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
     eprintln!("       voxasr diarize [options] <model.gguf> <wav>         (speaker turns, Sortformer)");
     eprintln!("       voxasr embed <model.gguf> <wav> [--ranges S:E,...]   (see voxasr embed --help)");
@@ -190,7 +192,8 @@ fn compare(rt: &Runtime, files: &[String]) {
         let c = gs.transcribe(&pcm).unwrap_or_else(|e| die(e));
         gs.cpu_decode = true;
         let same = a.text == b.text && b.text == c.text;
-        bad |= !same || !(err < 1e-2);
+        // A NaN error counts as bad.
+        bad |= !same || err.partial_cmp(&1e-2) != Some(std::cmp::Ordering::Less);
         println!("  {}: joint input max rel err {:.2e}, transcripts {}", f, err, if same { "identical" } else { "DIFFER" });
         if !same {
             println!("    cpu: {}\n    gpu: {}\n    gpu decode: {}", a.text, b.text, c.text);
@@ -229,27 +232,84 @@ fn process_stats() -> (u64, usize, Option<u64>) {
     (rss, fds, vram)
 }
 
+/// This process's GPU memory by placement, from DRM fdinfo: (resident in
+/// VRAM, resident in GTT, i.e. system memory), in bytes, summed over its
+/// DRM file descriptors. `None` when no descriptor reports them.
+fn drm_resident() -> Option<(u64, u64)> {
+    let mut out: Option<(u64, u64)> = None;
+    for e in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
+        let Ok(s) = std::fs::read_to_string(e.path()) else { continue };
+        for l in s.lines() {
+            let mut it = l.split_whitespace();
+            let (Some(key), Some(v), unit) = (it.next(), it.next().and_then(|v| v.parse::<u64>().ok()), it.next()) else { continue };
+            let bytes = match unit {
+                Some("KiB") => v << 10,
+                Some("MiB") => v << 20,
+                _ => v,
+            };
+            let o = out.get_or_insert((0, 0));
+            match key {
+                "drm-resident-vram:" => o.0 += bytes,
+                "drm-resident-gtt:" => o.1 += bytes,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// `--mem`: where this process's GPU memory sits.
+pub(crate) fn report_mem(when: &str) {
+    match drm_resident() {
+        Some((v, g)) => eprintln!("mem {}: resident vram {} MiB, gtt {} MiB", when, v >> 20, g >> 20),
+        None => eprintln!("mem {}: no DRM memory reported", when),
+    }
+}
+
+/// GPU device nodes this process holds open (`/dev/dri/*`, `/dev/nvidia*`,
+/// `/dev/kfd`), as a list for the log, or "none".
+fn device_nodes() -> String {
+    let mut v: Vec<String> = std::fs::read_dir("/proc/self/fd")
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|p| p.starts_with("/dev/dri/") || p.starts_with("/dev/nvidia") || p == "/dev/kfd")
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    if v.is_empty() {
+        "none".into()
+    } else {
+        v.join(" ")
+    }
+}
+
 fn reload_loop(rt: &Runtime, choice: &Choice, n: usize, model: &str, wav: &str) {
     let pcm = read_wav(wav);
     let (r0, f0, v0) = process_stats();
-    println!("before: rss {} KiB, fds {}, vram {:?} MiB", r0, f0, v0.map(|v| v >> 20));
+    println!("before: rss {} KiB, fds {}, vram {:?} MiB, device nodes {}", r0, f0, v0.map(|v| v >> 20), device_nodes());
     for i in 0..n {
         let m = rt.load(model, choice).unwrap_or_else(|e| die(e));
         let mut s = m.session().unwrap_or_else(|e| die(e));
         let t = s.transcribe(&pcm).unwrap_or_else(|e| die(e));
         let (r1, f1, v1) = process_stats();
+        let n1 = device_nodes();
         drop(s);
         drop(m);
         let (r2, f2, v2) = process_stats();
         println!(
-            "round {}: loaded rss {} KiB fds {} vram {:?} MiB; dropped rss {} KiB fds {} vram {:?} MiB; {}",
+            "round {}: loaded rss {} KiB fds {} vram {:?} MiB nodes {}; dropped rss {} KiB fds {} vram {:?} MiB nodes {}; {}",
             i + 1,
             r1,
             f1,
             v1.map(|v| v >> 20),
+            n1,
             r2,
             f2,
             v2.map(|v| v >> 20),
+            device_nodes(),
             t.text
         );
     }
@@ -456,6 +516,8 @@ fn main() {
     let mut reload: usize = 0;
     let mut timings = false;
     let mut fallback = false;
+    let mut mem = false;
+    let mut words = false;
     let mut files: Vec<String> = Vec::new();
     let mut mode = "";
     let mut i = 1;
@@ -486,6 +548,8 @@ fn main() {
             "--repeat" => repeat = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--timings" => timings = true,
             "--fallback" => fallback = true,
+            "--mem" => mem = true,
+            "--words" => words = true,
             _ if a.starts_with("--") => usage(),
             _ => files.push(args[i].clone()),
         }
@@ -555,6 +619,9 @@ fn main() {
         eprintln!("load: returned {:.1} ms, session {:.1} ms", t_loaded, ms(t0));
     }
     eprintln!("voxasr: device {}, {} CPU threads, model loaded in {:.0} ms", model.device, rt.threads(), ms(t0));
+    if mem {
+        report_mem("after load");
+    }
     for f in &files[1..] {
         let pcm = read_wav(f);
         let name = f.rsplit('/').next().unwrap_or(f.as_str());
@@ -565,6 +632,9 @@ fn main() {
                 if r > 0 {
                     all.push(t);
                 }
+            }
+            if mem {
+                report_mem(&format!("after {}", name));
             }
             all.sort_by(|a, b| a.timings.total_ms.total_cmp(&b.timings.total_ms));
             let med = &all[all.len() / 2];
@@ -581,6 +651,9 @@ fn main() {
             if best.as_ref().map(|b| t.timings.total_ms < b.timings.total_ms).unwrap_or(true) {
                 best = Some(t);
             }
+        }
+        if mem {
+            report_mem(&format!("after {}", name));
         }
         if let Some(t) = best {
             if timings {
@@ -603,6 +676,11 @@ fn main() {
                 println!("{}\t{}", f, t.text);
             } else {
                 println!("{}", t.text);
+            }
+            if words {
+                for w in &t.words {
+                    println!("word\t{}\t{}\t{}", w.t0_ms, w.t1_ms, w.text);
+                }
             }
         }
     }

@@ -38,7 +38,7 @@ use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript
 
 fn usage() -> ! {
     eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--words] [--fallback] <model.gguf> <audio.wav>...");
-    eprintln!("       voxasr --list-devices | --inspect <model> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
+    eprintln!("       voxasr --list-devices | --inspect <model> | --vram-ballast <MiB> <seconds> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
     eprintln!("       voxasr diarize [options] <model.gguf> <wav>         (speaker turns, Sortformer)");
     eprintln!("       voxasr embed <model.gguf> <wav> [--ranges S:E,...]   (see voxasr embed --help)");
     std::process::exit(2);
@@ -264,6 +264,29 @@ pub(crate) fn report_mem(when: &str) {
         Some((v, g)) => eprintln!("mem {}: resident vram {} MiB, gtt {} MiB", when, v >> 20, g >> 20),
         None => eprintln!("mem {}: no DRM memory reported", when),
     }
+}
+
+fn vram_ballast(mib: u64, secs: u64) {
+    let inst = voxasr::vk::Instance::new().unwrap_or_else(|e| die(e));
+    let ctx = voxasr::vk::DeviceCtx::open(inst, 0).unwrap_or_else(|e| die(e));
+    let mut stream = voxasr::vk::ctx::Stream::new(&ctx, 64 << 20).unwrap_or_else(|e| die(e));
+    let zeros = vec![0u8; 64 << 20];
+    let mut held = Vec::new();
+    let mut left = mib << 20;
+    while left > 0 {
+        let n = left.min(256 << 20);
+        let b = ctx.buffer(n, false).unwrap_or_else(|e| die(e));
+        let mut at = 0;
+        while at < n {
+            let m = (n - at).min(zeros.len() as u64);
+            stream.write(&b, at, &zeros[..m as usize]).unwrap_or_else(|e| die(e));
+            at += m;
+        }
+        held.push(b);
+        left -= n;
+    }
+    report_mem("ballast");
+    std::thread::sleep(std::time::Duration::from_secs(secs));
 }
 
 /// GPU device nodes this process holds open (`/dev/dri/*`, `/dev/nvidia*`,
@@ -537,6 +560,7 @@ fn main() {
             "--bench-ops" => mode = "bench",
             "--compare" => mode = "compare",
             "--inspect" => mode = "inspect",
+            "--vram-ballast" => mode = "ballast",
             "--reload" => {
                 mode = "reload";
                 reload = next(&mut i).parse().unwrap_or_else(|_| usage());
@@ -557,6 +581,12 @@ fn main() {
     }
     let choice = device::parse_choice(&device_s).unwrap_or_else(|e| die(e));
     let kernels = voxasr::parse_kernels(&kernels_s).unwrap_or_else(|e| die(e));
+    if mode == "ballast" {
+        // Testing aid: hold `MiB` of resident VRAM for `seconds`, to load
+        // the card the way a busy desktop does.
+        let (Some(mib), Some(secs)) = (files.first().and_then(|v| v.parse::<u64>().ok()), files.get(1).and_then(|v| v.parse::<u64>().ok())) else { usage() };
+        return vram_ballast(mib, secs);
+    }
     if mode == "inspect" {
         if files.is_empty() {
             usage();

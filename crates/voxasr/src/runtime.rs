@@ -249,6 +249,10 @@ impl Runtime {
                 return self.load_ecapa(path);
             }
         }
+        // One Vulkan instance for the listing and the device: `devices()`
+        // alone would create one and drop it, and the device open below
+        // would create another (~70 ms each).
+        let _instance = if *choice != Choice::Cpu { self.instance().ok() } else { None };
         let selected = self.select(choice)?;
         let (backend, def, device, info, model_id) = match selected {
             Selected::Cpu => {
@@ -282,10 +286,14 @@ impl Runtime {
                 if trace {
                     eprintln!("load: header + device {:.1} ms", ms(tl));
                 }
+                // Before any weight: see `arena_reserve`.
+                let reserve = ctx.buffer(arena_reserve(), false).ok();
                 let mut loader = VkLoader::new(&ctx)?;
                 // Only F16 tensors are used in place (Q8_0 is repacked).
                 let f16: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_F16).map(|t| (t.start, t.nbytes)).collect();
                 loader.load_bulk(path, &f16).map_err(Error::Device)?;
+                let q8: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_Q8_0).map(|t| (t.start, t.nbytes)).collect();
+                loader.load_raw_q8(path, &q8).map_err(Error::Device)?;
                 if trace {
                     eprintln!("load: bulk weights {:.1} ms", ms(tl));
                 }
@@ -303,7 +311,7 @@ impl Runtime {
                     eprintln!("load: model weights {:.1} ms", ms(tl));
                 }
                 let weights = loader.finish()?;
-                (Backend::Vk { ctx, weights, dec }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()), id)
+                (Backend::Vk { ctx, weights, dec, reserve: Mutex::new(reserve) }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()), id)
             }
         };
         let mut def = def;
@@ -432,7 +440,25 @@ pub(crate) enum Def {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Backend {
     Cpu(Arc<CpuWeights>),
-    Vk { ctx: Arc<DeviceCtx>, weights: Arc<VkWeights>, dec: Option<VkTdtWeights> },
+    Vk {
+        ctx: Arc<DeviceCtx>,
+        weights: Arc<VkWeights>,
+        dec: Option<VkTdtWeights>,
+        /// VRAM held for the first session's activations (see `arena_reserve`).
+        reserve: Mutex<Option<voxasr_vk::ctx::Buffer>>,
+    },
+}
+
+/// Bytes of VRAM a Vulkan load sets aside before the weights for the first
+/// session's activations (VOXASR_VK_ARENA_MB, default 128, about a 35 s
+/// clip's arena). On a nearly full card whatever is allocated last falls
+/// back to system memory (GTT) and is never moved back; activations are
+/// written and read many times a pass (split-K partials above all) while
+/// weights are read once, so the weights should be the ones that spill. The
+/// reserve is freed just before the session's arena is allocated, which
+/// then takes its place.
+fn arena_reserve() -> u64 {
+    std::env::var("VOXASR_VK_ARENA_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128) << 20
 }
 
 pub struct Model {
@@ -463,6 +489,17 @@ impl Drop for Trim {
 }
 
 impl Model {
+    /// Free the VRAM set aside at load (see `arena_reserve`): called just
+    /// before a session or stream allocates its arena, which takes its place.
+    pub(crate) fn release_reserve(&self) {
+        if let Backend::Vk { reserve, .. } = &self.backend {
+            drop(match reserve.lock() {
+                Ok(mut g) => g.take(),
+                Err(p) => p.into_inner().take(),
+            });
+        }
+    }
+
     /// Whether the device under the model was lost (drop it and reload).
     pub fn is_lost(&self) -> bool {
         match &self.backend {
@@ -535,7 +572,7 @@ impl Model {
         }
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
-            Backend::Vk { ctx, weights, dec } => {
+            Backend::Vk { ctx, weights, dec, .. } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
                 let Some(dec) = dec else { return Err(Error::Model(String::from("no decoder weights"))) };
                 let st = VkTdtState::new(dec, &mut v)?;
@@ -624,6 +661,7 @@ impl Session {
         if let SessionOps::Vk(v, _) = &mut self.ops {
             v.ensure_staging((cap * n_mels * 4) as u64)?;
         }
+        model.release_reserve();
         let ops = self.ops.ops();
         let plan = m.encoder.plan(ops, cap)?;
         let enc_proj = match ops.buffer(plan.arena, t * jh) {

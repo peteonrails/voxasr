@@ -52,6 +52,7 @@ const K_ATTENTION_FLASH64: u32 = 28;
 const K_ATTENTION_PLAIN_FLASH: u32 = 29;
 /// Longest sequence the plain attention kernel takes (its score array).
 const ATT_PLAIN_MAX_T: usize = 1024;
+const K_REPACK_Q8: u32 = 30;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -104,13 +105,18 @@ pub struct VkLoader {
     addrs: Vec<u64>,
     /// Bulk pieces: each holds file bytes `[start, start + len)`, sorted.
     bulk: Vec<(Buffer, usize, usize)>,
+    /// Q8_0 tensors as the file holds them, sorted like `bulk`: repacked on
+    /// the GPU at `finish` and freed.
+    raw_q8: Vec<(Buffer, usize, usize)>,
+    /// Pending repacks: (source address, destination address, blocks).
+    repacks: Vec<(u64, u64, usize)>,
     chunks: Vec<Buffer>,
     chunk_used: u64,
 }
 
 impl VkLoader {
     pub fn new(ctx: &Arc<DeviceCtx>) -> Result<VkLoader, EngineError> {
-        Ok(VkLoader { ctx: ctx.clone(), stream: Stream::new(ctx, 64 << 20)?, addrs: Vec::new(), bulk: Vec::new(), chunks: Vec::new(), chunk_used: 0 })
+        Ok(VkLoader { ctx: ctx.clone(), stream: Stream::new(ctx, 64 << 20)?, addrs: Vec::new(), bulk: Vec::new(), raw_q8: Vec::new(), repacks: Vec::new(), chunks: Vec::new(), chunk_used: 0 })
     }
 
     pub fn ctx(&self) -> &Arc<DeviceCtx> {
@@ -125,6 +131,21 @@ impl VkLoader {
     /// Q8_0 file the F16 tensors sit between Q8_0 ones, and spanning those
     /// put ~400 MB of unused Q8_0 bytes in VRAM.
     pub fn load_bulk(&mut self, path: &str, tensors: &[(usize, usize)]) -> Result<(), String> {
+        self.bulk = self.upload_pieces(path, tensors)?;
+        Ok(())
+    }
+
+    /// Upload Q8_0 tensors (file ranges) as they are, to be repacked on the
+    /// GPU: matrices then come through `weight_in_file` with no host repack
+    /// (reading, repacking and staging 585 MB on one thread was most of a
+    /// Q8_0 load). The raw copies go at `finish`.
+    pub fn load_raw_q8(&mut self, path: &str, tensors: &[(usize, usize)]) -> Result<(), String> {
+        self.raw_q8 = self.upload_pieces(path, tensors)?;
+        Ok(())
+    }
+
+    fn upload_pieces(&mut self, path: &str, tensors: &[(usize, usize)]) -> Result<Vec<(Buffer, usize, usize)>, String> {
+        let mut out = Vec::new();
         let mut t: Vec<(usize, usize)> = tensors.iter().copied().filter(|r| r.1 > 0).collect();
         t.sort_unstable();
         let mut i = 0;
@@ -137,17 +158,51 @@ impl VkLoader {
                 i += 1;
             }
             let len = end - start;
-            let buf = self.ctx.buffer(len as u64, false).map_err(|e| format!("weight buffer: {}", e))?;
+            // 16 bytes of slack: repack_q8 may read one word past an odd block.
+            let buf = self.ctx.buffer(len as u64 + 16, false).map_err(|e| format!("weight buffer: {}", e))?;
             self.stream.file_to_buffer(path, start as u64, len as u64, &buf, 0).map_err(|e| format!("loading weights: {}", e))?;
-            self.bulk.push((buf, start, len));
+            out.push((buf, start, len));
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// The piece of `pieces` holding file bytes `[offset, offset + bytes)`,
+    /// as (its device address, the offset in it).
+    fn find_piece(pieces: &[(Buffer, usize, usize)], offset: usize, bytes: usize) -> Option<(u64, usize)> {
+        let at = pieces.partition_point(|p| p.1 <= offset);
+        let (b, start, len) = at.checked_sub(1).map(|i| &pieces[i])?;
+        if offset < *start || !voxasr_core::extents::range_fits(*len as u64, (offset - start) as u64, bytes as u64) {
+            return None;
+        }
+        Some((b.addr, offset - start))
     }
 
     /// The weights, once every staged upload has landed.
     pub fn finish(mut self) -> Result<Arc<VkWeights>, EngineError> {
-        self.stream.flush_staged()?;
+        self.complete()?;
         Ok(Arc::new(VkWeights { addrs: self.addrs, _bulk: self.bulk.into_iter().map(|b| b.0).collect(), _chunks: self.chunks }))
+    }
+
+    /// Land every staged upload and run the pending repacks.
+    fn complete(&mut self) -> Result<(), EngineError> {
+        self.stream.flush_staged()?;
+        if !self.repacks.is_empty() {
+            let mut blocks = 0usize;
+            for &(src, dst, nblk) in &self.repacks {
+                let mut p: Vec<u32> = Vec::with_capacity(7);
+                push_addr(&mut p, src);
+                push_addr(&mut p, dst);
+                push_addr(&mut p, dst + (nblk * 32) as u64);
+                p.push(nblk as u32);
+                self.stream.dispatch(K_REPACK_Q8, &p, [ceil_div(nblk.div_ceil(2), 256), 1, 1], 0.0)?;
+                blocks += nblk;
+            }
+            // About a GB moved: seconds would mean a hang.
+            self.stream.submit_load(2_000_000_000 + blocks as u64 * 100)?;
+        }
+        self.repacks.clear();
+        self.raw_q8.clear();
+        Ok(())
     }
 
     /// Reserve `bytes` (256-aligned) of chunk memory: (chunk index, offset).
@@ -228,24 +283,34 @@ impl WeightSink for VkLoader {
     }
 
     fn weight_in_file(&mut self, file_offset: usize, rows: usize, cols: usize, dtype: DType) -> Option<Weight> {
-        if dtype != DType::F16 {
-            return None;
+        match dtype {
+            DType::F16 => {
+                let (addr, off) = Self::find_piece(&self.bulk, file_offset, rows * cols * 2)?;
+                if !cols.is_multiple_of(8) || !off.is_multiple_of(16) {
+                    return None;
+                }
+                let id = self.addrs.len() as u32;
+                self.addrs.push(addr + off as u64);
+                Some(Weight { id, rows, cols, dtype: DType::F16 })
+            }
+            DType::Q8_0 => {
+                let nblk = rows * cols / 32;
+                if !cols.is_multiple_of(32) {
+                    return None;
+                }
+                let (addr, off) = Self::find_piece(&self.raw_q8, file_offset, nblk * 34)?;
+                if !off.is_multiple_of(4) {
+                    return None;
+                }
+                let (ci, doff) = self.reserve((nblk * 34) as u64).ok()?;
+                let dst = self.chunks[ci].addr + doff;
+                self.repacks.push((addr + off as u64, dst, nblk));
+                let id = self.addrs.len() as u32;
+                self.addrs.push(dst);
+                Some(Weight { id, rows, cols, dtype: DType::Q8_0 })
+            }
+            _ => None,
         }
-        // The piece that starts at or before the tensor.
-        let at = self.bulk.partition_point(|p| p.1 <= file_offset);
-        let (addr, start, len) = match at.checked_sub(1).map(|i| &self.bulk[i]) {
-            Some((b, s, l)) => (b.addr, *s, *l),
-            None => return None,
-        };
-        if file_offset < start || !voxasr_core::extents::range_fits(len as u64, (file_offset - start) as u64, (rows * cols * 2) as u64) {
-            return None;
-        }
-        if !cols.is_multiple_of(8) || !(file_offset - start).is_multiple_of(16) {
-            return None;
-        }
-        let id = self.addrs.len() as u32;
-        self.addrs.push(addr + (file_offset - start) as u64);
-        Some(Weight { id, rows, cols, dtype: DType::F16 })
     }
 }
 
@@ -797,3 +862,69 @@ impl Ops for VkOps {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ctx::Instance;
+    use std::io::Write;
+
+    /// The GPU repack of file-layout Q8_0 writes exactly what the host repack
+    /// writes, for an even and an odd number of blocks. Skipped without a
+    /// Vulkan device.
+    #[test]
+    fn gpu_repack_matches_host_repack() {
+        let Ok(inst) = Instance::new() else { return eprintln!("no Vulkan loader: skipped") };
+        if inst.devices().is_empty() {
+            return eprintln!("no Vulkan device: skipped");
+        }
+        let ctx = DeviceCtx::open(inst, 0).expect("device");
+        // Two tensors back to back: 6 x 64 (12 blocks) and 3 x 32 (3 blocks).
+        let shapes = [(6usize, 64usize), (3usize, 32usize)];
+        let mut file: Vec<u8> = Vec::new();
+        let mut starts = Vec::new();
+        let mut seed = 12345u32;
+        for &(r, c) in &shapes {
+            starts.push(file.len());
+            for _ in 0..r * c / 32 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                file.extend_from_slice(&((seed >> 16) as u16 & 0x3bff).to_le_bytes());
+                for _ in 0..32 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    file.push((seed >> 24) as u8);
+                }
+            }
+            while !file.len().is_multiple_of(32) {
+                file.push(0xee);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("voxasr-repack-test-{}.bin", std::process::id()));
+        std::fs::File::create(&path).and_then(|mut f| f.write_all(&file)).expect("write test file");
+        let p = path.to_string_lossy().into_owned();
+        let mut l = VkLoader::new(&ctx).expect("loader");
+        let ranges: Vec<(usize, usize)> = shapes.iter().zip(&starts).map(|(&(r, c), &s)| (s, r * c / 32 * 34)).collect();
+        l.load_raw_q8(&p, &ranges).expect("raw upload");
+        let mut pairs = Vec::new();
+        for (&(r, c), &(s, n)) in shapes.iter().zip(&ranges) {
+            let gpu = l.weight_in_file(s, r, c, DType::Q8_0).expect("raw Q8_0 view");
+            let host = l.weight_q8_0(&[&file[s..s + n]], r, c).expect("host repack");
+            pairs.push((gpu, host, r * c + r * c / 32 * 2));
+        }
+        l.complete().expect("complete");
+        let _ = std::fs::remove_file(&path);
+        let read = |l: &mut VkLoader, w: &Weight, len: usize| -> Vec<u8> {
+            let a = l.addrs[w.id as usize];
+            let ci = l.chunks.iter().position(|c| a >= c.addr && a < c.addr + c.size).expect("chunk");
+            let mut out = vec![0u8; len];
+            let chunk = &l.chunks[ci];
+            let off = a - chunk.addr;
+            let (stream, chunk) = (&mut l.stream, &l.chunks[ci]);
+            stream.read(chunk, off, &mut out).expect("read back");
+            out
+        };
+        for (gpu, host, len) in &pairs {
+            assert_eq!(read(&mut l, gpu, *len), read(&mut l, host, *len), "repack differs for {}x{}", gpu.rows, gpu.cols);
+        }
+    }
+}
+

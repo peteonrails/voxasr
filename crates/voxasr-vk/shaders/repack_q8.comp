@@ -1,0 +1,33 @@
+#version 460
+#include "common.glsl"
+// Q8_0 from ggml's file layout (blocks of 34 bytes: an f16 scale, then 32
+// int8 values) into voxasr's (all values, then all scales), on the GPU at
+// load. Each lane takes a pair of blocks: 68 bytes, so its 17 source words
+// are 4-byte aligned. The source is padded so the last lane of an odd count
+// may read one word past its block.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 src; uvec2 vals; uvec2 scales; uint nblk; } p;
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    uint pairs = (p.nblk + 1u) / 2u;
+    if (t >= pairs) return;
+    UBuf S = UBuf(p.src);
+    UBuf V = UBuf(p.vals);
+    uint w[17];
+    bool two = 2u * t + 1u < p.nblk;
+    uint nw = two ? 17u : 9u;
+    for (uint i = 0u; i < nw; i++) w[i] = S.v[17u * t + i];
+    // Block 2t: scale in bytes 0-1, values in bytes 2-33.
+    for (uint j = 0u; j < 8u; j++) V.v[16u * t + j] = (w[j] >> 16u) | (w[j + 1u] << 16u);
+    uint sc = w[0] & 0xffffu;
+    if (two) {
+        // Block 2t+1: scale in bytes 34-35, values in bytes 36-67.
+        for (uint j = 0u; j < 8u; j++) V.v[16u * t + 8u + j] = w[9u + j];
+        sc |= w[8] & 0xffff0000u;
+        UBuf(p.scales).v[t] = sc;
+    } else {
+        // An odd last block: write only its own half of the scale word.
+        uint old = UBuf(p.scales).v[t];
+        UBuf(p.scales).v[t] = (old & 0xffff0000u) | sc;
+    }
+}

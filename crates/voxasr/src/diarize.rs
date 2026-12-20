@@ -103,6 +103,7 @@ impl Model {
                 DOps::Vk(v)
             }
         };
+        self.release_reserve();
         let (plan, _) = sf.plan(ops.ops(), &params)?;
         let core = diarize::Stream::new(sf, Config { mode, params, threshold: p.threshold }, self.model_id);
         Ok(DiarizeStream { ops, plan, model: self.clone(), core })

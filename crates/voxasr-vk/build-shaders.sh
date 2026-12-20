@@ -5,7 +5,7 @@
 #   build-shaders.sh --check  fail if any committed .spv differs from a fresh build
 set -e
 cd "$(dirname "$0")"
-KERNELS="gemm_f16 gemm_f32 layernorm glu dwconv1d attention conv2d_s2 dwconv2d_s2 gemm_reduce attention_long gemv_f16 dec_step argmax gemm_small16 gemm_small32 gemm_small64 attention_flash gemm_big4 gemm_big8 gemm_q8 gemm_small16_q8 gemm_small32_q8 gemm_small64_q8 gemm_big4_q8 gemv_q8 quant_q8 attention_plain act attention_flash64 attention_plain_flash"
+KERNELS="gemm_f16 gemm_f32 layernorm glu dwconv1d attention conv2d_s2 dwconv2d_s2 gemm_reduce attention_long gemv_f16 dec_step argmax gemm_small16 gemm_small32 gemm_small64 attention_flash gemm_big4 gemm_big8 gemm_q8 gemm_small16_q8 gemm_small32_q8 gemm_small64_q8 gemm_big4_q8 gemv_q8 quant_q8 attention_plain act attention_flash64 attention_plain_flash repack_q8"
 out=spv
 if [ "$1" = "--check" ]; then
   out=$(mktemp -d)

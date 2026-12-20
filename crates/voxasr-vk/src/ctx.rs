@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use voxasr_core::ops::EngineError;
 
-pub const KERNEL_NAMES: [&str; 30] = [
+pub const KERNEL_NAMES: [&str; 31] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -56,9 +56,10 @@ pub const KERNEL_NAMES: [&str; 30] = [
     "act",
     "attention_flash64",
     "attention_plain_flash",
+    "repack_q8",
 ];
 
-const SPIRV: [&[u8]; 30] = [
+const SPIRV: [&[u8]; 31] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -89,6 +90,7 @@ const SPIRV: [&[u8]; 30] = [
     include_bytes!("../spv/act.spv"),
     include_bytes!("../spv/attention_flash64.spv"),
     include_bytes!("../spv/attention_plain_flash.spv"),
+    include_bytes!("../spv/repack_q8.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;
@@ -884,6 +886,23 @@ impl Stream {
         } else {
             MIN_TIMEOUT_NS
         }
+    }
+
+    /// Submit the recorded batch and wait up to `timeout_ns`, outside the
+    /// session accounting: no fault injection, timing or profile (load-time
+    /// work such as `repack_q8`).
+    pub fn submit_load(&mut self, timeout_ns: u64) -> Result<(), EngineError> {
+        if !self.recording {
+            return Ok(());
+        }
+        self.recording = false;
+        self.ctx.check()?;
+        unsafe { self.ctx.device.end_command_buffer(self.cmd) }.map_err(|e| engine_err(&self.ctx, "vkEndCommandBuffer", e))?;
+        self.submit_raw(self.cmd)?;
+        self.batch_macs = 0.0;
+        self.batch_dispatches = 0;
+        self.prof_kernels.clear();
+        self.wait(timeout_ns)
     }
 
     /// Submit the recorded batch and wait for it. Returns the GPU time in

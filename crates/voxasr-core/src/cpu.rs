@@ -428,7 +428,7 @@ impl CpuOps {
         let bias: Option<&[f32]> = bias.map(|b| weights.rows(b));
         let mut o = self.take(out);
         let xv = std::mem::take(&mut self.bufs[x.id as usize]);
-        self.product_slices(&xv[x.off..], wid, bias, &mut o, m, act, accumulate, None);
+        self.product_slices(&xv[x.off..], wid, bias, &mut o[out.off..], m, act, accumulate, None);
         self.bufs[x.id as usize] = xv;
         self.give(out, o);
     }
@@ -807,7 +807,7 @@ impl Ops for CpuOps {
                 {
                     let xs = &self.bufs[x.id as usize][x.off..x.off + m * k];
                     let parts = self.parts(m, m * n * k / 64);
-                    rows_mut(par.as_ref(), &mut o[..m * n], n, m, parts, &|first, chunk| {
+                    rows_mut(par.as_ref(), &mut o[out.off..out.off + m * n], n, m, parts, &|first, chunk| {
                         let rows = chunk.len() / n;
                         let mut tmp = vec![0.0f32; n];
                         for r in 0..rows {
@@ -1040,7 +1040,7 @@ impl Ops for CpuOps {
         {
             let xs = &self.bufs[x.id as usize][x.off..];
             let wtr = &wt;
-            rows_mut(par.as_ref(), &mut o[..t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
                 let rows = chunk.len() / (f_out * c);
                 for r in 0..rows {
                     let to = first + r;

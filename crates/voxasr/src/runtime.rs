@@ -162,6 +162,9 @@ pub struct Runtime {
     instance: Mutex<Weak<Instance>>,
 }
 
+/// Keeps a Vulkan instance alive between `Runtime::select_held` and a load.
+pub struct InstanceHold(#[allow(dead_code)] Option<Arc<Instance>>);
+
 /// What a model file holds, from its header alone.
 #[derive(Clone, Debug)]
 pub struct ModelInfo {
@@ -235,6 +238,24 @@ impl Runtime {
             return Ok(Selected::Cpu);
         }
         device::select(choice, &self.devices()).map_err(Error::Device)
+    }
+
+    /// As `select`, keeping the Vulkan instance the listing opened alive
+    /// while the returned hold lives, so a `load` right after reuses it
+    /// instead of creating another (each costs ~70-150 ms). Drop the hold
+    /// once the model is loaded: an idle hold keeps the instance (and the
+    /// driver's device files) open.
+    pub fn select_held(&self, choice: &Choice) -> Result<(Selected, InstanceHold), Error> {
+        if *choice == Choice::Cpu {
+            return Ok((Selected::Cpu, InstanceHold(None)));
+        }
+        let held = self.instance().ok();
+        let devices = match &held {
+            Some(i) => i.devices(),
+            None => Vec::new(),
+        };
+        let selected = device::select(choice, &devices).map_err(Error::Device)?;
+        Ok((selected, InstanceHold(held)))
     }
 
     /// Read a model file's header: architecture, tensors, types, sizes.

@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use voxasr_core::ops::EngineError;
 
-pub const KERNEL_NAMES: [&str; 31] = [
+pub const KERNEL_NAMES: [&str; 42] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -57,9 +57,20 @@ pub const KERNEL_NAMES: [&str; 31] = [
     "attention_flash64",
     "attention_plain_flash",
     "repack_q8",
+    "gemm_q4k",
+    "gemm_small16_q4k",
+    "gemm_small32_q4k",
+    "gemm_small64_q4k",
+    "gemm_big4_q4k",
+    "gemm_q6k",
+    "gemm_small16_q6k",
+    "gemm_small32_q6k",
+    "gemm_small64_q6k",
+    "gemm_big4_q6k",
+    "quant_q8k",
 ];
 
-const SPIRV: [&[u8]; 31] = [
+const SPIRV: [&[u8]; 42] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -91,6 +102,17 @@ const SPIRV: [&[u8]; 31] = [
     include_bytes!("../spv/attention_flash64.spv"),
     include_bytes!("../spv/attention_plain_flash.spv"),
     include_bytes!("../spv/repack_q8.spv"),
+    include_bytes!("../spv/gemm_q4k.spv"),
+    include_bytes!("../spv/gemm_small16_q4k.spv"),
+    include_bytes!("../spv/gemm_small32_q4k.spv"),
+    include_bytes!("../spv/gemm_small64_q4k.spv"),
+    include_bytes!("../spv/gemm_big4_q4k.spv"),
+    include_bytes!("../spv/gemm_q6k.spv"),
+    include_bytes!("../spv/gemm_small16_q6k.spv"),
+    include_bytes!("../spv/gemm_small32_q6k.spv"),
+    include_bytes!("../spv/gemm_small64_q6k.spv"),
+    include_bytes!("../spv/gemm_big4_q6k.spv"),
+    include_bytes!("../spv/quant_q8k.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;

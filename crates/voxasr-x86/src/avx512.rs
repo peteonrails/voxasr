@@ -11,6 +11,7 @@
 
 use std::arch::x86_64::*;
 use voxasr_core::kernels::{KernelSet, PANEL, Q8_BLOCK_BYTES};
+use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
 use voxasr_core::ops::Act;
 
 pub(crate) static SET: KernelSet = KernelSet {
@@ -27,6 +28,9 @@ pub(crate) static SET: KernelSet = KernelSet {
     widen,
     q8_rows: 8,
     tile_q8,
+    qk_rows: 8,
+    tile_q4k,
+    tile_q6k,
     dot,
     axpy,
     epilogue,
@@ -38,7 +42,7 @@ pub(crate) static SET: KernelSet = KernelSet {
 };
 
 /// The VNNI-less variant differs only in `tile_q8`.
-pub(crate) static SET_NO_VNNI: KernelSet = KernelSet { name: "avx512", q8_rows: 2, tile_q8: crate::avx2::tile_q8_pub, ..SET };
+pub(crate) static SET_NO_VNNI: KernelSet = KernelSet { name: "avx512", q8_rows: 2, tile_q8: crate::avx2::tile_q8_pub, qk_rows: 2, tile_q4k: crate::avx2::tile_q4k_pub, tile_q6k: crate::avx2::tile_q6k_pub, ..SET };
 
 const PREFETCH_HALVES: usize = 512;
 
@@ -243,6 +247,102 @@ unsafe fn tile_q8_k(xq: *const u8, xd: *const f32, w: *const u8, nb: usize, y: *
     }
     for j in 0..8 {
         _mm512_storeu_ps(y.add(16 * j), accf[j]);
+    }
+}
+
+fn qk_shapes(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &[f32], panel: usize, rows: usize) -> usize {
+    assert!(w.len() % panel == 0, "tile_qk: shapes");
+    let nb = w.len() / panel;
+    assert!(xq.len() == nb * rows * QK_K && xd.len() == nb * rows && xs.len() == nb * rows * 16 && y.len() == rows * PANEL, "tile_qk: shapes");
+    nb
+}
+
+fn tile_q4k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    let nb = qk_shapes(xq, xd, xs, w, y, Q4K_PANEL_BYTES, 8);
+    unsafe { tile_q4k_k::<8>(xq.as_ptr(), xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+/// See `kquant::tile_q4k_rows` for the contract: exact integer sums per
+/// super-block, then the same two FMAs. vpdpbusd takes the weights' nibbles
+/// as the unsigned operand and the activations as the signed one.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,avx2")]
+unsafe fn tile_q4k_k<const R: usize>(xq: *const u8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
+    let m4 = _mm512_set1_epi8(0x0f);
+    let sign = _mm512_set1_ps(-0.0);
+    for b in 0..nb {
+        let blk = w.add(b * Q4K_PANEL_BYTES);
+        let mut isum = [_mm512_setzero_si512(); R];
+        for j in 0..8 {
+            let mut dot = [_mm512_setzero_si512(); R];
+            for v in 0..4 {
+                let wv = _mm512_loadu_si512(blk.add(384 + (j * 4 + v) * 64) as *const __m512i);
+                let lo = _mm512_and_si512(wv, m4);
+                let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(wv), m4);
+                for r in 0..R {
+                    let xr = xq.add((b * R + r) * QK_K + 32 * j + 4 * v);
+                    let xl = _mm512_set1_epi32(std::ptr::read_unaligned(xr as *const i32));
+                    let xh = _mm512_set1_epi32(std::ptr::read_unaligned(xr.add(16) as *const i32));
+                    dot[r] = _mm512_dpbusd_epi32(dot[r], lo, xl);
+                    dot[r] = _mm512_dpbusd_epi32(dot[r], hi, xh);
+                }
+            }
+            let sc = _mm512_cvtepu8_epi32(_mm_loadu_si128(blk.add(128 + j * 16) as *const __m128i));
+            for r in 0..R {
+                isum[r] = _mm512_add_epi32(isum[r], _mm512_mullo_epi32(dot[r], sc));
+            }
+        }
+        let dv = _mm512_loadu_ps(blk as *const f32);
+        let mv = _mm512_loadu_ps(blk.add(64) as *const f32);
+        for r in 0..R {
+            let s = xs.add((b * R + r) * 16);
+            let mut msum = _mm512_setzero_si512();
+            for j in 0..8 {
+                let mn = _mm512_cvtepu8_epi32(_mm_loadu_si128(blk.add(256 + j * 16) as *const __m128i));
+                msum = _mm512_add_epi32(msum, _mm512_mullo_epi32(mn, _mm512_set1_epi32(*s.add(2 * j) + *s.add(2 * j + 1))));
+            }
+            let xdr = _mm512_set1_ps(*xd.add(b * R + r));
+            let dl = _mm512_mul_ps(dv, xdr);
+            let ml = _mm512_xor_ps(_mm512_mul_ps(mv, xdr), sign);
+            let mut acc = _mm512_loadu_ps(y.add(16 * r));
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(isum[r]), dl, acc);
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(msum), ml, acc);
+            _mm512_storeu_ps(y.add(16 * r), acc);
+        }
+    }
+}
+
+fn tile_q6k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    let nb = qk_shapes(xq, xd, xs, w, y, Q6K_PANEL_BYTES, 8);
+    unsafe { tile_q6k_k::<8>(xq.as_ptr(), xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+/// See `kquant::tile_q6k_rows`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,avx2")]
+unsafe fn tile_q6k_k<const R: usize>(xq: *const u8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
+    for b in 0..nb {
+        let blk = w.add(b * Q6K_PANEL_BYTES);
+        let mut isum = [_mm512_setzero_si512(); R];
+        for j in 0..16 {
+            let mut dot = [_mm512_setzero_si512(); R];
+            for v in 0..4 {
+                let wv = _mm512_loadu_si512(blk.add(320 + (j * 4 + v) * 64) as *const __m512i);
+                for r in 0..R {
+                    let xr = xq.add((b * R + r) * QK_K + 16 * j + 4 * v);
+                    dot[r] = _mm512_dpbusd_epi32(dot[r], wv, _mm512_set1_epi32(std::ptr::read_unaligned(xr as *const i32)));
+                }
+            }
+            let sc = _mm512_cvtepi8_epi32(_mm_loadu_si128(blk.add(64 + j * 16) as *const __m128i));
+            for r in 0..R {
+                let off = _mm512_set1_epi32(32 * *xs.add((b * R + r) * 16 + j));
+                isum[r] = _mm512_add_epi32(isum[r], _mm512_mullo_epi32(_mm512_sub_epi32(dot[r], off), sc));
+            }
+        }
+        let dv = _mm512_loadu_ps(blk as *const f32);
+        for r in 0..R {
+            let dl = _mm512_mul_ps(dv, _mm512_set1_ps(*xd.add(b * R + r)));
+            let acc = _mm512_loadu_ps(y.add(16 * r));
+            _mm512_storeu_ps(y.add(16 * r), _mm512_fmadd_ps(_mm512_cvtepi32_ps(isum[r]), dl, acc));
+        }
     }
 }
 

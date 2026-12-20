@@ -1,0 +1,6 @@
+#version 460
+#define B_Q4K 1
+#extension GL_EXT_control_flow_attributes : require
+#define TN 4u
+#include "common.glsl"
+#include "gemm_big.glsl"

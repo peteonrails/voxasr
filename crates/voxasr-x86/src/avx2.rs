@@ -9,6 +9,7 @@
 
 use std::arch::x86_64::*;
 use voxasr_core::kernels::{KernelSet, PANEL, Q8_BLOCK_BYTES};
+use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
 use voxasr_core::ops::Act;
 
 pub(crate) static SET: KernelSet = KernelSet {
@@ -25,6 +26,9 @@ pub(crate) static SET: KernelSet = KernelSet {
     widen,
     q8_rows: 2,
     tile_q8,
+    qk_rows: 2,
+    tile_q4k,
+    tile_q6k,
     dot,
     axpy,
     epilogue,
@@ -262,6 +266,128 @@ unsafe fn tile_q8_k(xq: *const u8, xd: *const f32, w: *const u8, nb: usize, y: *
     for j in 0..2 {
         _mm256_storeu_ps(y.add(16 * j), accf[2 * j]);
         _mm256_storeu_ps(y.add(16 * j + 8), accf[2 * j + 1]);
+    }
+}
+
+pub(crate) fn tile_q4k_pub(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    tile_q4k(xq, xd, xs, w, y)
+}
+
+pub(crate) fn tile_q6k_pub(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    tile_q6k(xq, xd, xs, w, y)
+}
+
+fn qk_shapes(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &[f32], panel: usize, rows: usize) -> usize {
+    assert!(w.len() % panel == 0, "tile_qk: shapes");
+    let nb = w.len() / panel;
+    assert!(xq.len() == nb * rows * QK_K && xd.len() == nb * rows && xs.len() == nb * rows * 16 && y.len() == rows * PANEL, "tile_qk: shapes");
+    nb
+}
+
+fn tile_q4k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    let nb = qk_shapes(xq, xd, xs, w, y, Q4K_PANEL_BYTES, 2);
+    unsafe { tile_q4k_k::<2>(xq.as_ptr(), xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+/// Four unsigned weight bytes times four signed activation bytes, summed per
+/// 32-bit lane (`vpmaddubsw` pairs fit i16: at most 2 * 63 * 127).
+#[inline(always)]
+unsafe fn dot4(w: __m256i, x: __m256i, ones: __m256i) -> __m256i {
+    _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), ones)
+}
+
+/// See `kquant::tile_q4k_rows`. A 64-byte panel vector is two 256-bit
+/// halves: columns 0..8 and 8..16.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile_q4k_k<const R: usize>(xq: *const u8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
+    let m4 = _mm256_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    let sign = _mm256_set1_ps(-0.0);
+    for b in 0..nb {
+        let blk = w.add(b * Q4K_PANEL_BYTES);
+        let mut isum = [[_mm256_setzero_si256(); 2]; R];
+        for j in 0..8 {
+            let mut dot = [[_mm256_setzero_si256(); 2]; R];
+            for v in 0..4 {
+                for h in 0..2 {
+                    let wv = _mm256_loadu_si256(blk.add(384 + (j * 4 + v) * 64 + 32 * h) as *const __m256i);
+                    let lo = _mm256_and_si256(wv, m4);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(wv), m4);
+                    for r in 0..R {
+                        let xr = xq.add((b * R + r) * QK_K + 32 * j + 4 * v);
+                        let xl = _mm256_set1_epi32(std::ptr::read_unaligned(xr as *const i32));
+                        let xh = _mm256_set1_epi32(std::ptr::read_unaligned(xr.add(16) as *const i32));
+                        dot[r][h] = _mm256_add_epi32(dot[r][h], _mm256_add_epi32(dot4(lo, xl, ones), dot4(hi, xh, ones)));
+                    }
+                }
+            }
+            for h in 0..2 {
+                let sc = _mm256_cvtepu8_epi32(_mm_loadl_epi64(blk.add(128 + j * 16 + 8 * h) as *const __m128i));
+                for r in 0..R {
+                    isum[r][h] = _mm256_add_epi32(isum[r][h], _mm256_mullo_epi32(dot[r][h], sc));
+                }
+            }
+        }
+        for r in 0..R {
+            let s = xs.add((b * R + r) * 16);
+            let xdr = _mm256_set1_ps(*xd.add(b * R + r));
+            for h in 0..2 {
+                let mut msum = _mm256_setzero_si256();
+                for j in 0..8 {
+                    let mn = _mm256_cvtepu8_epi32(_mm_loadl_epi64(blk.add(256 + j * 16 + 8 * h) as *const __m128i));
+                    msum = _mm256_add_epi32(msum, _mm256_mullo_epi32(mn, _mm256_set1_epi32(*s.add(2 * j) + *s.add(2 * j + 1))));
+                }
+                let dl = _mm256_mul_ps(_mm256_loadu_ps((blk as *const f32).add(8 * h)), xdr);
+                let ml = _mm256_xor_ps(_mm256_mul_ps(_mm256_loadu_ps((blk.add(64) as *const f32).add(8 * h)), xdr), sign);
+                let yp = y.add(16 * r + 8 * h);
+                let mut acc = _mm256_loadu_ps(yp);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum[r][h]), dl, acc);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(msum), ml, acc);
+                _mm256_storeu_ps(yp, acc);
+            }
+        }
+    }
+}
+
+fn tile_q6k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    let nb = qk_shapes(xq, xd, xs, w, y, Q6K_PANEL_BYTES, 2);
+    unsafe { tile_q6k_k::<2>(xq.as_ptr(), xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+/// See `kquant::tile_q6k_rows`.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile_q6k_k<const R: usize>(xq: *const u8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
+    let ones = _mm256_set1_epi16(1);
+    for b in 0..nb {
+        let blk = w.add(b * Q6K_PANEL_BYTES);
+        let mut isum = [[_mm256_setzero_si256(); 2]; R];
+        for j in 0..16 {
+            let mut dot = [[_mm256_setzero_si256(); 2]; R];
+            for v in 0..4 {
+                for h in 0..2 {
+                    let wv = _mm256_loadu_si256(blk.add(320 + (j * 4 + v) * 64 + 32 * h) as *const __m256i);
+                    for r in 0..R {
+                        let xr = xq.add((b * R + r) * QK_K + 16 * j + 4 * v);
+                        dot[r][h] = _mm256_add_epi32(dot[r][h], dot4(wv, _mm256_set1_epi32(std::ptr::read_unaligned(xr as *const i32)), ones));
+                    }
+                }
+            }
+            for h in 0..2 {
+                let sc = _mm256_cvtepi8_epi32(_mm_loadl_epi64(blk.add(64 + j * 16 + 8 * h) as *const __m128i));
+                for r in 0..R {
+                    let off = _mm256_set1_epi32(32 * *xs.add((b * R + r) * 16 + j));
+                    isum[r][h] = _mm256_add_epi32(isum[r][h], _mm256_mullo_epi32(_mm256_sub_epi32(dot[r][h], off), sc));
+                }
+            }
+        }
+        for r in 0..R {
+            let xdr = _mm256_set1_ps(*xd.add(b * R + r));
+            for h in 0..2 {
+                let dl = _mm256_mul_ps(_mm256_loadu_ps((blk as *const f32).add(8 * h)), xdr);
+                let yp = y.add(16 * r + 8 * h);
+                _mm256_storeu_ps(yp, _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum[r][h]), dl, _mm256_loadu_ps(yp)));
+            }
+        }
     }
 }
 

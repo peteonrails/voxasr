@@ -22,6 +22,7 @@
 //! activation and accumulate rule applied.
 
 use crate::kernels::{self, KernelSet, PANEL, Q8_BLOCK_BYTES};
+use crate::kquant;
 use crate::ops::{s2_len, Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
 use crate::par::{rows_mut, Parallel, Slots};
 use std::cell::RefCell;
@@ -46,6 +47,10 @@ pub enum CpuMat {
     F16 { n: usize, k: usize, np: usize, at: Span },
     /// Q8 panels: `np` panels of `k / 32` blocks of `Q8_BLOCK_BYTES`.
     Q8 { n: usize, k: usize, np: usize, at: Span },
+    /// Q4_K panels: `np` panels of `k / 256` super-blocks of `Q4K_PANEL_BYTES`.
+    Q4K { n: usize, k: usize, np: usize, at: Span },
+    /// Q6_K panels: `np` panels of `k / 256` super-blocks of `Q6K_PANEL_BYTES`.
+    Q6K { n: usize, k: usize, np: usize, at: Span },
 }
 
 /// Bytes per arena chunk: above glibc's largest mmap threshold (32 MB), so
@@ -119,7 +124,7 @@ impl CpuWeights {
                 CpuMat::Rows(v) => v.len() * 4,
                 CpuMat::F32 { at, .. } => at.len * 4,
                 CpuMat::F16 { at, .. } => at.len * 2,
-                CpuMat::Q8 { at, .. } => at.len,
+                CpuMat::Q8 { at, .. } | CpuMat::Q4K { at, .. } | CpuMat::Q6K { at, .. } => at.len,
             };
         }
         b
@@ -276,6 +281,48 @@ impl WeightSink for CpuLoader {
         });
         Ok(self.push(CpuMat::Q8 { n: rows, k: cols, np, at }, rows, cols, DType::Q8_0))
     }
+
+    fn weight_kquant(&mut self, parts: &[&[u8]], rows: usize, cols: usize, dtype: DType) -> Result<Weight, EngineError> {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let (bs, panel_bytes) = match dtype {
+            DType::Q4K => (kquant::Q4K_BLOCK, kquant::Q4K_PANEL_BYTES),
+            DType::Q6K => (kquant::Q6K_BLOCK, kquant::Q6K_PANEL_BYTES),
+            _ => return Err(EngineError::Failed(String::from("weight_kquant: not a K-quant"))),
+        };
+        if cols % kquant::QK_K != 0 || total != rows * cols / kquant::QK_K * bs {
+            return Err(EngineError::Failed(String::from("weight_kquant: size mismatch")));
+        }
+        let row_bytes = cols / kquant::QK_K * bs;
+        if !packs(rows, cols) {
+            let mut scratch = Vec::new();
+            let bytes = concat_range(parts, 0, total, &mut scratch).to_vec();
+            let mut v = vec![0.0f32; rows * cols];
+            for (i, blk) in bytes.chunks(bs).enumerate() {
+                let dst = &mut v[i * kquant::QK_K..(i + 1) * kquant::QK_K];
+                if dtype == DType::Q4K {
+                    kquant::dequant_q4k(blk, dst);
+                } else {
+                    kquant::dequant_q6k(blk, dst);
+                }
+            }
+            return Ok(self.push(CpuMat::Rows(v), rows, cols, DType::F32));
+        }
+        let np = kernels::panel_count(rows);
+        let panel_len = cols / kquant::QK_K * panel_bytes;
+        let at = pack_parallel(&mut self.w.q8s, self.par.as_ref(), self.advise, np, panel_len, &|p, out: &mut [u8]| {
+            let r0 = (p * PANEL).min(rows);
+            let r1 = ((p + 1) * PANEL).min(rows);
+            let mut scratch = Vec::new();
+            let bytes = concat_range(parts, r0 * row_bytes, (r1 - r0) * row_bytes, &mut scratch);
+            if dtype == DType::Q4K {
+                kquant::pack_panel_q4k(bytes, r1 - r0, cols, 0, out);
+            } else {
+                kquant::pack_panel_q6k(bytes, r1 - r0, cols, 0, out);
+            }
+        });
+        let m = if dtype == DType::Q4K { CpuMat::Q4K { n: rows, k: cols, np, at } } else { CpuMat::Q6K { n: rows, k: cols, np, at } };
+        Ok(self.push(m, rows, cols, dtype))
+    }
 }
 
 thread_local! {
@@ -316,6 +363,8 @@ pub struct CpuOps {
     xpack: Vec<f32>,
     xq: Vec<u8>,
     xd: Vec<f32>,
+    /// Q8_K block sums (per 16 quants) for K-quant products.
+    xs: Vec<i32>,
     /// Keys, positions and values packed per head for attention.
     attn: Vec<f32>,
     profile: bool,
@@ -336,6 +385,7 @@ impl CpuOps {
             xpack: Vec::new(),
             xq: Vec::new(),
             xd: Vec::new(),
+            xs: Vec::new(),
             attn: Vec::new(),
             profile: std::env::var("VOXASR_PROFILE").map(|v| v == "1").unwrap_or(false),
             prof_names: Vec::new(),
@@ -418,6 +468,8 @@ enum Wsrc<'a> {
     F16(&'a [u16]),
     F32(&'a [f32]),
     Q8(&'a [u8]),
+    Q4K(&'a [u8]),
+    Q6K(&'a [u8]),
 }
 
 impl CpuOps {
@@ -476,6 +528,8 @@ impl CpuOps {
             CpuMat::F16 { n, k, np, at } => (*n, *k, *np, Wsrc::F16(weights.f16s.slice(*at))),
             CpuMat::F32 { n, k, np, at } => (*n, *k, *np, Wsrc::F32(weights.f32s.slice(*at))),
             CpuMat::Q8 { n, k, np, at } => (*n, *k, *np, Wsrc::Q8(weights.q8s.slice(*at))),
+            CpuMat::Q4K { n, k, np, at } => (*n, *k, *np, Wsrc::Q4K(weights.q8s.slice(*at))),
+            CpuMat::Q6K { n, k, np, at } => (*n, *k, *np, Wsrc::Q6K(weights.q8s.slice(*at))),
             CpuMat::Rows(_) => unreachable!(),
         };
         let ks = self.ks;
@@ -496,6 +550,7 @@ impl CpuOps {
                 Fused,
                 Block,
                 Q8,
+                Qk,
             }
             // A job that runs a whole product alone re-widens every panel per
             // row tile on the fused path: one thread keeps it to one tile.
@@ -503,12 +558,14 @@ impl CpuOps {
             let path = match w {
                 Wsrc::F16(_) if m <= fused_rows => Path::Fused,
                 Wsrc::Q8(_) => Path::Q8,
+                Wsrc::Q4K(_) | Wsrc::Q6K(_) => Path::Qk,
                 _ => Path::Block,
             };
             let (rows_per, unit) = match path {
                 Path::Fused => (ks.tile_rows, 1),
                 Path::Block => (ks.block_rows, ks.block_panels),
                 Path::Q8 => (ks.q8_rows, 1),
+                Path::Qk => (ks.qk_rows, 1),
             };
             let ntiles = (m + rows_per - 1) / rows_per;
             // Pack (or quantize) the activations once per product.
@@ -523,6 +580,21 @@ impl CpuOps {
                     par.run(ntiles, &|b| {
                         if let (Some(q), Some(d)) = (qslots.take(b), dslots.take(b)) {
                             kernels::quantize_rows_q8(xs, m, k, rows_per, b, q, d);
+                        }
+                    });
+                }
+                Path::Qk => {
+                    let nb = k / kquant::QK_K;
+                    self.xq.resize(ntiles * nb * rows_per * kquant::QK_K, 0);
+                    self.xd.resize(ntiles * nb * rows_per, 0.0);
+                    self.xs.resize(ntiles * nb * rows_per * 16, 0);
+                    let (qs, ds, ss) = (&mut self.xq, &mut self.xd, &mut self.xs);
+                    let qslots = Slots::new(&mut qs[..], &vec![nb * rows_per * kquant::QK_K; ntiles]);
+                    let dslots = Slots::new(&mut ds[..], &vec![nb * rows_per; ntiles]);
+                    let sslots = Slots::new(&mut ss[..], &vec![nb * rows_per * 16; ntiles]);
+                    par.run(ntiles, &|b| {
+                        if let (Some(q), Some(d), Some(s)) = (qslots.take(b), dslots.take(b), sslots.take(b)) {
+                            kquant::quantize_rows_q8k(xs, m, k, rows_per, b, q, d, s);
                         }
                     });
                 }
@@ -546,6 +618,7 @@ impl CpuOps {
             let xp: &[f32] = &self.xpack;
             let xq: &[u8] = &self.xq;
             let xd: &[f32] = &self.xd;
+            let xsum: &[i32] = &self.xs;
             let units = np / unit;
             let ranges = self.split(units);
             // Narrow products (few panel sets) also split the row tiles, so
@@ -600,6 +673,22 @@ impl CpuOps {
                                 }
                             }
                         }
+                        (Path::Qk, Wsrc::Q4K(data)) | (Path::Qk, Wsrc::Q6K(data)) => {
+                            let nb = k / kquant::QK_K;
+                            let q4 = matches!(w, Wsrc::Q4K(_));
+                            let plen = nb * if q4 { kquant::Q4K_PANEL_BYTES } else { kquant::Q6K_PANEL_BYTES };
+                            let tile_fn = if q4 { ks.tile_q4k } else { ks.tile_q6k };
+                            let (qn, dn, sn) = (nb * rows_per * kquant::QK_K, nb * rows_per, nb * rows_per * 16);
+                            for u in 0..nu {
+                                let p = u0 + u;
+                                let panel = &data[p * plen..(p + 1) * plen];
+                                for bi in 0..nt {
+                                    let b = b0 + bi;
+                                    let y = &mut band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
+                                    tile_fn(&xq[b * qn..(b + 1) * qn], &xd[b * dn..(b + 1) * dn], &xsum[b * sn..(b + 1) * sn], panel, y);
+                                }
+                            }
+                        }
                         _ => {
                             // Slices of k, so each row tile's slice stays in cache
                             // across the job's panel sets; chains stay in k order.
@@ -629,7 +718,7 @@ impl CpuOps {
                                                 &wide[..unit * kk * PANEL]
                                             }
                                         }
-                                        Wsrc::Q8(_) => unreachable!(),
+                                        Wsrc::Q8(_) | Wsrc::Q4K(_) | Wsrc::Q6K(_) => unreachable!(),
                                     };
                                     for bi in 0..nt {
                                         let base = (b0 + bi) * k * rows_per;

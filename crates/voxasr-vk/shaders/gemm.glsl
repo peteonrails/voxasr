@@ -1,5 +1,5 @@
 // C[m][n] (= or +=) act(sum_k A[m][k] * B[n][k] + bias[n]).
-// A is f32; B is f16 (B_F16), Q8_0 (B_Q8) or f32. 64x64 output tile per workgroup,
+// A is f32; B is f16 (B_F16), quantized (B_Q8, B_Q4K, B_Q6K: see common.glsl) or f32. 64x64 output tile per workgroup,
 // 256 threads, each owning a 4x4 block (rows 4*ty.., columns 4*tx..).
 // K advances 32 at a time through shared memory; the next slice of A and
 // B is loaded into registers while the current one is multiplied. F32
@@ -42,8 +42,8 @@ void load_tile(uint m0, uint n0, uint k0, uint kend, out vec4 a0, out vec4 a1, o
     b0 = vec4(0.0);
     b1 = vec4(0.0);
     if (gn < p.N && gk < kend) {
-#if defined(B_Q8)
-        load_q8(p.b, p.bscale, gn * p.ldb + gk, b0, b1);
+#if defined(B_QUANT)
+        load_qb(p.b, p.bscale, gn * p.ldb + gk, b0, b1);
 #elif defined(B_F16)
         U4Buf B = U4Buf(p.b);
         uvec4 w = B.v[(gn * p.ldb + gk) >> 3u];

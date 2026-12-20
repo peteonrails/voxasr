@@ -289,8 +289,8 @@ impl Runtime {
                 // Before any weight: see `arena_reserve`.
                 let reserve = ctx.buffer(arena_reserve(), false).ok();
                 let mut loader = VkLoader::new(&ctx)?;
-                // Only F16 tensors are used in place (Q8_0 is repacked).
-                let f16: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_F16).map(|t| (t.start, t.nbytes)).collect();
+                // F16 and Q4_K tensors are used in place (Q8_0 is repacked).
+                let f16: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_F16 || t.dtype == gguf::TYPE_Q4_K).map(|t| (t.start, t.nbytes)).collect();
                 loader.load_bulk(path, &f16).map_err(Error::Device)?;
                 let q8: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_Q8_0).map(|t| (t.start, t.nbytes)).collect();
                 loader.load_raw_q8(path, &q8).map_err(Error::Device)?;
@@ -378,6 +378,8 @@ fn type_name(t: u32) -> String {
         gguf::TYPE_F32 => String::from("F32"),
         gguf::TYPE_F16 => String::from("F16"),
         gguf::TYPE_Q8_0 => String::from("Q8_0"),
+        gguf::TYPE_Q4_K => String::from("Q4_K"),
+        gguf::TYPE_Q6_K => String::from("Q6_K"),
         _ => format!("type{}", t),
     }
 }

@@ -53,6 +53,10 @@ const K_ATTENTION_PLAIN_FLASH: u32 = 29;
 /// Longest sequence the plain attention kernel takes (its score array).
 const ATT_PLAIN_MAX_T: usize = 1024;
 const K_REPACK_Q8: u32 = 30;
+/// Q4_K kernels (gemm, small16, small32, small64, big4); Q6_K follow at +5.
+const K_GEMM_Q4K: u32 = 31;
+const K_GEMM_Q6K: u32 = 36;
+const K_QUANT_Q8K: u32 = 41;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -257,6 +261,33 @@ fn repack_q8(parts: &[&[u8]], rows: usize, cols: usize, out: &mut [u8]) {
     }
 }
 
+/// Q6_K rows (ggml blocks) as the shaders read them, into `out`: `rows *
+/// cols` int8 values `q - 32`, row-major, then one f32 scale `d * sc` per 16
+/// values (exact: 11 by 8 significant bits).
+fn repack_q6k(parts: &[&[u8]], rows: usize, cols: usize, out: &mut [u8]) {
+    use voxasr_core::kquant::{q6k_raw, Q6K_BLOCK, QK_K};
+    let (vals, scales) = out.split_at_mut(rows * cols);
+    let mut scratch = Vec::new();
+    let bytes: &[u8] = if parts.len() == 1 {
+        parts[0]
+    } else {
+        for p in parts {
+            scratch.extend_from_slice(p);
+        }
+        &scratch
+    };
+    for (b, blk) in bytes.as_chunks::<Q6K_BLOCK>().0.iter().enumerate() {
+        let d = voxasr_core::kernels::f16_to_f32((blk[208] as u16) | ((blk[209] as u16) << 8));
+        for i in 0..QK_K {
+            vals[b * QK_K + i] = (q6k_raw(blk, i) as i32 - 32) as i8 as u8;
+        }
+        for j in 0..16 {
+            let sc = d * (blk[192 + j] as i8 as f32);
+            scales[(b * 16 + j) * 4..(b * 16 + j) * 4 + 4].copy_from_slice(&sc.to_le_bytes());
+        }
+    }
+}
+
 impl WeightSink for VkLoader {
     fn weight_f16(&mut self, parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
         let total: usize = parts.iter().map(|p| p.len()).sum();
@@ -282,8 +313,36 @@ impl WeightSink for VkLoader {
         self.upload_with(len, rows, cols, DType::Q8_0, &mut |out| repack_q8(parts, rows, cols, out))
     }
 
+    fn weight_kquant(&mut self, parts: &[&[u8]], rows: usize, cols: usize, dtype: DType) -> Result<Weight, EngineError> {
+        use voxasr_core::kquant::{Q4K_BLOCK, Q6K_BLOCK, QK_K};
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let bs = if dtype == DType::Q4K { Q4K_BLOCK } else { Q6K_BLOCK };
+        if !dtype.is_kquant() || !cols.is_multiple_of(QK_K) || total != rows * cols / QK_K * bs {
+            return Err(EngineError::Failed(String::from("weight_kquant: size mismatch")));
+        }
+        if dtype == DType::Q4K {
+            // The shaders read Q4_K blocks as the file holds them.
+            return self.upload(parts, rows, cols, dtype);
+        }
+        let len = rows * cols + rows * cols / 16 * 4;
+        self.upload_with(len, rows, cols, dtype, &mut |out| repack_q6k(parts, rows, cols, out))
+    }
+
     fn weight_in_file(&mut self, file_offset: usize, rows: usize, cols: usize, dtype: DType) -> Option<Weight> {
         match dtype {
+            DType::Q4K => {
+                use voxasr_core::kquant::{Q4K_BLOCK, QK_K};
+                if !cols.is_multiple_of(QK_K) {
+                    return None;
+                }
+                let (addr, off) = Self::find_piece(&self.bulk, file_offset, rows * cols / QK_K * Q4K_BLOCK)?;
+                if !off.is_multiple_of(4) {
+                    return None;
+                }
+                let id = self.addrs.len() as u32;
+                self.addrs.push(addr + off as u64);
+                Some(Weight { id, rows, cols, dtype: DType::Q4K })
+            }
             DType::F16 => {
                 let (addr, off) = Self::find_piece(&self.bulk, file_offset, rows * cols * 2)?;
                 if !cols.is_multiple_of(8) || !off.is_multiple_of(16) {
@@ -334,6 +393,9 @@ pub struct VkOps {
     big_m: usize,
     big_tn: usize,
     small_target: usize,
+    /// How K-quant products quantize their activations: 0 not at all, 1 as
+    /// Q8_0 (blocks of 32), 2 as Q8_K (blocks of 256, the default).
+    kq_act: u32,
 }
 
 impl VkOps {
@@ -352,6 +414,11 @@ impl VkOps {
             big_m: env_usize("VOXASR_BIG_M", 128),
             big_tn: env_usize("VOXASR_BIG_TN", 4),
             small_target: env_usize("VOXASR_SMALL_TARGET", 256),
+            kq_act: match std::env::var("VOXASR_VK_KQ_ACT").as_deref() {
+                Ok("none") => 0,
+                Ok("q8_0") => 1,
+                _ => 2,
+            },
         })
     }
 
@@ -399,9 +466,10 @@ impl VkOps {
         self.weights.addr(w)
     }
 
-    /// Where a Q8_0 weight's scales start (after its int8 values), else 0.
+    /// Where a Q8_0 or repacked Q6_K weight's scales start (after its int8
+    /// values), else 0.
     pub fn wscale(&self, w: &Weight) -> u64 {
-        if w.dtype == DType::Q8_0 {
+        if w.dtype == DType::Q8_0 || w.dtype == DType::Q6K {
             self.weights.addr(w) + (w.rows * w.cols) as u64
         } else {
             0
@@ -533,7 +601,18 @@ impl Ops for VkOps {
         // Q8_0: the activations are quantized first, as ggml does (on the
         // CPU and in its Vulkan integer-dot paths), and the GEMM reads those.
         let mut xaddr = self.baddr(x);
-        if w.dtype == DType::Q8_0 {
+        let kq = w.dtype.is_kquant();
+        if (kq && !k.is_multiple_of(256)) || (w.dtype == DType::Q8_0 && !k.is_multiple_of(32)) {
+            self.keep(Err(EngineError::Failed(format!("matmul: {:?} weights with k={}", w.dtype, k))));
+            return;
+        }
+        let quant_kernel = match w.dtype {
+            DType::Q8_0 => Some((K_QUANT_Q8, 32usize, 256usize)),
+            DType::Q4K | DType::Q6K if self.kq_act == 1 => Some((K_QUANT_Q8, 32, 256)),
+            DType::Q4K | DType::Q6K if self.kq_act == 2 => Some((K_QUANT_Q8K, 256, 64)),
+            _ => None,
+        };
+        if let Some((qk, block, wg)) = quant_kernel {
             let need = (m * k * 4) as u64;
             if self.qscratch.as_ref().map(|s| s.size < need).unwrap_or(true) {
                 if self.stream.recording() {
@@ -556,7 +635,7 @@ impl Ops for VkOps {
             push_addr(&mut q, qa);
             q.push(m as u32);
             q.push(k as u32);
-            self.dispatch(K_QUANT_Q8, &q, ceil_div(m * k / 32, 256), 1, 1, (m * k) as f64);
+            self.dispatch(qk, &q, ceil_div(m * k / block, wg), 1, 1, (m * k) as f64);
             xaddr = qa;
         }
         let mut p: Vec<u32> = Vec::with_capacity(17);
@@ -573,10 +652,10 @@ impl Ops for VkOps {
         if accumulate != 0.0 {
             flags |= 8;
         }
-        let q8 = w.dtype == DType::Q8_0;
+        let q8 = w.dtype == DType::Q8_0 || kq;
         let small = (w.dtype == DType::F16 || q8) && m <= SMALL_M;
         let big = (w.dtype == DType::F16 || q8) && m >= self.big_m;
-        // The Q8_0 large-M kernel exists for TN = 4 only.
+        // The quantized large-M kernels exist for TN = 4 only.
         let big_tn = if q8 { 4 } else { self.big_tn };
         let (col_tile, row_tile, k_quantum) = if small {
             (64, m, 128)
@@ -633,7 +712,21 @@ impl Ops for VkOps {
         let sa = self.wscale(w);
         push_addr(&mut p, sa);
         let macs = (m * n * k) as f64;
-        if big {
+        let kbase = match w.dtype {
+            DType::Q4K => Some(K_GEMM_Q4K),
+            DType::Q6K => Some(K_GEMM_Q6K),
+            _ => None,
+        };
+        if let Some(kb) = kbase {
+            if big {
+                self.dispatch(kb + 4, &p, ceil_div(n, 16 * big_tn), ceil_div(m, 128), splits as u32, macs);
+            } else if small {
+                let off = if m <= 16 { 1 } else if m <= 32 { 2 } else { 3 };
+                self.dispatch(kb + off, &p, ceil_div(n, 64), 1, splits as u32, macs);
+            } else {
+                self.dispatch(kb, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32, macs);
+            }
+        } else if big {
             let kernel = if q8 {
                 K_GEMM_BIG4_Q8
             } else if big_tn == 8 {
@@ -656,7 +749,7 @@ impl Ops for VkOps {
             let kernel = match w.dtype {
                 DType::F16 => K_GEMM_F16,
                 DType::Q8_0 => K_GEMM_Q8,
-                DType::F32 => K_GEMM_F32,
+                DType::F32 | DType::Q4K | DType::Q6K => K_GEMM_F32,
             };
             self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32, macs);
         }

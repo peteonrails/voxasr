@@ -57,6 +57,48 @@ pub fn to_q8_0_bytes(v: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Random ggml K-quant rows (`rows x cols`, `cols` a multiple of 256):
+/// any bytes are a valid block, so the scales and quants are random bytes
+/// and the f16 super-block scales small. Returns the bytes and the values
+/// dequantized as `gguf::to_f32` does.
+pub fn random_kquant(rng: &mut Rng, rows: usize, cols: usize, q6: bool) -> (Vec<u8>, Vec<f32>) {
+    use crate::kquant::{dequant_q4k, dequant_q6k, Q4K_BLOCK, Q6K_BLOCK, QK_K};
+    let nb = rows * cols / QK_K;
+    let bs = if q6 { Q6K_BLOCK } else { Q4K_BLOCK };
+    let mut bytes = Vec::with_capacity(nb * bs);
+    let byte = |rng: &mut Rng| ((rng.next() + 1.0) * 127.99) as u8;
+    for _ in 0..nb {
+        if q6 {
+            for _ in 0..208 {
+                bytes.push(byte(rng));
+            }
+            bytes.extend_from_slice(&f32_to_f16(2e-4 + 1e-4 * rng.next()).to_le_bytes());
+        } else {
+            bytes.extend_from_slice(&f32_to_f16(1e-3 + 5e-4 * rng.next()).to_le_bytes());
+            bytes.extend_from_slice(&f32_to_f16(2e-3 + 1e-3 * rng.next()).to_le_bytes());
+            for _ in 0..140 {
+                bytes.push(byte(rng));
+            }
+        }
+    }
+    let mut deq = vec![0.0f32; rows * cols];
+    for (i, blk) in bytes.chunks(bs).enumerate() {
+        if q6 {
+            dequant_q6k(blk, &mut deq[i * QK_K..(i + 1) * QK_K]);
+        } else {
+            dequant_q4k(blk, &mut deq[i * QK_K..(i + 1) * QK_K]);
+        }
+    }
+    (bytes, deq)
+}
+
+/// K-quant product shapes: Q4_K with an output width off every tile
+/// (1000) over five super-blocks, and Q6_K (a tied head's type).
+pub const Q4K_SHAPE: (usize, usize) = (1000, 1280);
+pub const Q6K_SHAPE: (usize, usize) = (520, 512);
+/// Row counts for K-quant products: one row, tile edges, the large-M path.
+pub const QK_ROWS: [usize; 8] = [1, 2, 5, 7, 13, 37, 64, 130];
+
 /// The test weights, in a fixed order (the same in every sink).
 pub struct TestWeights {
     w: Vec<Weight>,
@@ -133,6 +175,13 @@ pub fn build_weights(s: &mut dyn WeightSink, with_q8: bool) -> Result<TestWeight
     if with_q8 {
         w.push(s.weight_q8_0(&[&qb], 1024, 1024)?);
         w.push(s.weight_f32(&deq, 1024, 1024)?);
+        // 16, 17: Q4_K and its dequantized values; 18, 19: Q6_K likewise.
+        for q6 in [false, true] {
+            let (n, k) = if q6 { Q6K_SHAPE } else { Q4K_SHAPE };
+            let (bytes, deq) = random_kquant(&mut rng, n, k, q6);
+            w.push(s.weight_kquant(&[&bytes], n, k, if q6 { crate::ops::DType::Q6K } else { crate::ops::DType::Q4K })?);
+            w.push(s.weight_f32(&deq, n, k)?);
+        }
     }
     Ok(TestWeights { w })
 }
@@ -187,6 +236,27 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
             // Backends that keep activations in f32 differ from the
             // reference's 8-bit activations by the quantization error.
             out.push((format!("matmul q8_0 m={}", m), r, 3e-2));
+        }
+    }
+    for (wi, q6) in [(16usize, false), (18, true)] {
+        let (n, k) = if q6 { Q6K_SHAPE } else { Q4K_SHAPE };
+        let tag = if q6 { "q6_k" } else { "q4_k" };
+        for &m in QK_ROWS.iter() {
+            // Drawn either way, so later cases see the same inputs on every backend.
+            let mut x = rng.fill(m * k, 1.0);
+            if w.len() > 19 {
+                if m == 13 {
+                    // A zero row (Q8_K's amax == 0 case) and a large outlier.
+                    for v in &mut x[3 * k..4 * k] {
+                        *v = 0.0;
+                    }
+                    x[5 * k + 300] = 40.0;
+                }
+                let r = case(ops, &x, m * n, &mut |o, i, r| o.matmul(i, &w[wi], (!q6).then_some(&w[4]), r, m, Act::None, 0.0))?;
+                out.push((format!("matmul {} m={}", tag, m), r, 3e-3));
+                let r = case(ops, &x, m * n, &mut |o, i, r| o.matmul(i, &w[wi + 1], (!q6).then_some(&w[4]), r, m, Act::None, 0.0))?;
+                out.push((format!("matmul {} dequantized m={}", tag, m), r, 1e-3));
+            }
         }
     }
     let xl = rng.fill(29 * D, 3.0);

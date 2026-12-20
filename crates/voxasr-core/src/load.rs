@@ -4,7 +4,7 @@
 //! the Parakeet and Sortformer GGUFs share.
 
 use crate::conformer::{ConformerLayer, Encoder, Norm, Subsampler};
-use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q8_0};
+use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
 use crate::ops::{DType, Weight, WeightSink};
 
 pub fn dtype_of(t: u32) -> Option<DType> {
@@ -12,6 +12,8 @@ pub fn dtype_of(t: u32) -> Option<DType> {
         TYPE_F16 => Some(DType::F16),
         TYPE_F32 => Some(DType::F32),
         TYPE_Q8_0 => Some(DType::Q8_0),
+        TYPE_Q4_K => Some(DType::Q4K),
+        TYPE_Q6_K => Some(DType::Q6K),
         _ => None,
     }
 }
@@ -31,7 +33,8 @@ pub fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name
             }
         }
     }
-    if same && (ty == TYPE_F16 || ty == TYPE_Q8_0) {
+    let kquant = ty == TYPE_Q4_K || ty == TYPE_Q6_K;
+    if same && (ty == TYPE_F16 || ty == TYPE_Q8_0 || (kquant && cols % 256 == 0)) {
         let mut owned: Vec<Vec<u8>> = Vec::new();
         let mut borrowed: Vec<&[u8]> = Vec::new();
         let all_borrowed = idx.iter().all(|&i| src.bytes(g.tensors[i].start as u64, g.tensors[i].nbytes).is_some());
@@ -49,7 +52,11 @@ pub fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name
                 borrowed.push(o);
             }
         }
-        let r = if ty == TYPE_F16 { ops.weight_f16(&borrowed, rows, cols) } else { ops.weight_q8_0(&borrowed, rows, cols) };
+        let r = match ty {
+            TYPE_F16 => ops.weight_f16(&borrowed, rows, cols),
+            TYPE_Q8_0 => ops.weight_q8_0(&borrowed, rows, cols),
+            _ => ops.weight_kquant(&borrowed, rows, cols, dtype.unwrap_or(DType::Q4K)),
+        };
         return r.map_err(|e| format!("{}: {}", name, e));
     }
     if dtype.is_none() {

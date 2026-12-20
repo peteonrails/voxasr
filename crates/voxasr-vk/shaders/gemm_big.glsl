@@ -1,4 +1,4 @@
-// Large-M GEMM, B f16 (or Q8_0 with B_Q8): C[m][n] (= or +=) act(sum_k A[m][k] * B[n][k] + bias[n]).
+// Large-M GEMM, B f16 (or quantized: B_Q8, B_Q4K, B_Q6K): C[m][n] (= or +=) act(sum_k A[m][k] * B[n][k] + bias[n]).
 // 128 x (16*TN) output tile per workgroup, 256 threads as 16 x 16, each
 // owning 8 rows (8*ty..) and TN columns (TN*tx..): per k step it reads two
 // vec4 of A and TN/4 vec4 of B from shared memory for 8*TN FMAs. K goes 32
@@ -22,7 +22,7 @@ shared vec4 Bs[32][BN / 4u];
 
 // A: thread loads row tid >> 1, k 16 * (tid & 1) .. +16 (four vec4).
 // B: thread loads rows (tid >> 2) + 64 * r, k 8 * (tid & 3) .. +8, r < TN / 4.
-#ifdef B_Q8
+#ifdef B_QUANT
 #define BRAW vec4
 #define NRAW (TN / 2u)
 #else
@@ -40,12 +40,12 @@ void load_tile(uint m0, uint n0, uint k0, uint kend, out vec4 a[4], out BRAW b[N
         a[q] = (gm < p.M && gk + 4u * q < kend) ? A.v[(gm * p.lda + gk + 4u * q) >> 2u] : vec4(0.0);
     }
     uint bk = k0 + 8u * (tid & 3u);
-#ifdef B_Q8
+#ifdef B_QUANT
     for (uint r = 0u; r < TN / 4u; r++) {
         uint gn = n0 + (tid >> 2u) + 64u * r;
         b[2u * r] = vec4(0.0);
         b[2u * r + 1u] = vec4(0.0);
-        if (gn < p.N && bk < kend) load_q8(p.b, p.bscale, gn * p.ldb + bk, b[2u * r], b[2u * r + 1u]);
+        if (gn < p.N && bk < kend) load_qb(p.b, p.bscale, gn * p.ldb + bk, b[2u * r], b[2u * r + 1u]);
     }
 #else
     U4Buf B = U4Buf(p.b);
@@ -64,7 +64,7 @@ void store_tile(vec4 a[4], BRAW b[NRAW]) {
         for (uint e = 0u; e < 4u; e++) As[kq + 4u * q + e][row >> 2u][row & 3u] = a[q][e];
     }
     uint bk = 8u * (tid & 3u);
-#ifdef B_Q8
+#ifdef B_QUANT
     for (uint r = 0u; r < TN / 4u; r++) {
         uint br = (tid >> 2u) + 64u * r;
         for (uint e = 0u; e < 4u; e++) {

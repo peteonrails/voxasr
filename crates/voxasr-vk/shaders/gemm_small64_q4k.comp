@@ -1,0 +1,9 @@
+#version 460
+#define B_Q4K 1
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+#define MB 64u
+#include "common.glsl"
+#include "gemm_small.glsl"

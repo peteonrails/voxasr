@@ -32,6 +32,17 @@ pub enum DType {
     F16,
     /// ggml's Q8_0: blocks of 32 int8 values with one f16 scale.
     Q8_0,
+    /// ggml's Q4_K: super-blocks of 256 values in 144 bytes (see `kquant`).
+    Q4K,
+    /// ggml's Q6_K: super-blocks of 256 values in 210 bytes (see `kquant`).
+    Q6K,
+}
+
+impl DType {
+    /// ggml's K-quants, whose rows are super-blocks of 256 values.
+    pub fn is_kquant(self) -> bool {
+        matches!(self, DType::Q4K | DType::Q6K)
+    }
 }
 
 /// Why a backend could not run.
@@ -109,6 +120,11 @@ pub trait WeightSink {
     /// bytes: an f16 scale, then 32 int8 values). `cols` is a multiple of 32.
     fn weight_q8_0(&mut self, _parts: &[&[u8]], _rows: usize, _cols: usize) -> Result<Weight, EngineError> {
         Err(EngineError::Unsupported(String::from("Q8_0 weights")))
+    }
+    /// A Q4_K or Q6_K matrix given as the concatenation of `parts` (ggml
+    /// super-blocks of 256 values per row). `cols` is a multiple of 256.
+    fn weight_kquant(&mut self, _parts: &[&[u8]], _rows: usize, _cols: usize, dtype: DType) -> Result<Weight, EngineError> {
+        Err(EngineError::Unsupported(format!("{:?} weights", dtype)))
     }
     /// A resident matrix that is a byte range of the model file, if the
     /// backend loaded the file's tensor data in bulk.

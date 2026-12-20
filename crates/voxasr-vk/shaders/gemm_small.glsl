@@ -1,5 +1,5 @@
 // GEMM for few rows (M <= MB): C[m][n] (= or +=) act(sum_k A[m][k] * B[n][k] + bias[n]),
-// B f16 (or Q8_0 with B_Q8). Bandwidth-bound regime: each weight is read once, 16 bytes per
+// B f16 (or quantized: B_Q8, B_Q4K, B_Q6K). Bandwidth-bound regime: each weight is read once, 16 bytes per
 // lane. A workgroup takes 16 output columns; 16 lanes split each column's
 // K, every lane keeps MB accumulators, and A is staged 128 columns at a
 // time in shared memory. K splits across gl_WorkGroupID.z like gemm.glsl
@@ -45,10 +45,10 @@ void main() {
         vec4 w0[4];
         vec4 w1[4];
         [[unroll]] for (uint r = 0u; r < 4u; r++) {
-#ifdef B_Q8
+#ifdef B_QUANT
             w0[r] = vec4(0.0);
             w1[r] = vec4(0.0);
-            if (n0 + r < p.N) load_q8(p.b, p.bscale, (n0 + r) * p.ldb + k, w0[r], w1[r]);
+            if (n0 + r < p.N) load_qb(p.b, p.bscale, (n0 + r) * p.ldb + k, w0[r], w1[r]);
 #else
             uvec4 w = uvec4(0u);
             if (n0 + r < p.N) w = B.v[((n0 + r) * p.ldb + k) >> 3u];

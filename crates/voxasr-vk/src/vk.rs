@@ -134,8 +134,10 @@ impl VkLoader {
         Ok(())
     }
 
-    pub fn finish(self) -> Arc<VkWeights> {
-        Arc::new(VkWeights { addrs: self.addrs, _bulk: self.bulk.into_iter().map(|b| b.0).collect(), _chunks: self.chunks })
+    /// The weights, once every staged upload has landed.
+    pub fn finish(mut self) -> Result<Arc<VkWeights>, EngineError> {
+        self.stream.flush_staged()?;
+        Ok(Arc::new(VkWeights { addrs: self.addrs, _bulk: self.bulk.into_iter().map(|b| b.0).collect(), _chunks: self.chunks }))
     }
 
     /// Reserve `bytes` (256-aligned) of chunk memory: (chunk index, offset).
@@ -155,36 +157,39 @@ impl VkLoader {
         Ok((self.chunks.len() - 1, off))
     }
 
-    fn upload(&mut self, parts: &[&[u8]], rows: usize, cols: usize, dtype: DType) -> Result<Weight, EngineError> {
-        let total: u64 = parts.iter().map(|p| p.len() as u64).sum();
-        let (ci, off) = self.reserve(total)?;
-        let mut at = off;
-        for part in parts {
-            let chunk = &self.chunks[ci];
-            self.stream.write(chunk, at, part)?;
-            at += part.len() as u64;
-        }
+    /// Reserve `len` bytes of chunk memory and stage them, written by `fill`.
+    fn upload_with(&mut self, len: usize, rows: usize, cols: usize, dtype: DType, fill: &mut dyn FnMut(&mut [u8])) -> Result<Weight, EngineError> {
+        let (ci, off) = self.reserve(len as u64)?;
+        self.stream.stage(&self.chunks[ci], off, len, fill)?;
         let id = self.addrs.len() as u32;
         self.addrs.push(self.chunks[ci].addr + off);
         Ok(Weight { id, rows, cols, dtype })
     }
+
+    fn upload(&mut self, parts: &[&[u8]], rows: usize, cols: usize, dtype: DType) -> Result<Weight, EngineError> {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        self.upload_with(total, rows, cols, dtype, &mut |out| {
+            let mut at = 0;
+            for part in parts {
+                out[at..at + part.len()].copy_from_slice(part);
+                at += part.len();
+            }
+        })
+    }
 }
 
-/// Q8_0 rows (ggml blocks) as the shaders read them: `rows * cols` int8
-/// values, row-major, then `rows * cols / 32` f16 scales.
-fn repack_q8(parts: &[&[u8]], rows: usize, cols: usize) -> Vec<u8> {
-    let nb = rows * cols / 32;
-    let mut out = vec![0u8; rows * cols + nb * 2];
+/// Q8_0 rows (ggml blocks) as the shaders read them, into `out`: `rows *
+/// cols` int8 values, row-major, then `rows * cols / 32` f16 scales.
+fn repack_q8(parts: &[&[u8]], rows: usize, cols: usize, out: &mut [u8]) {
+    let (vals, scales) = out.split_at_mut(rows * cols);
     let mut b = 0;
     for part in parts {
         for blk in part.as_chunks::<34>().0 {
-            out[b * 32..b * 32 + 32].copy_from_slice(&blk[2..34]);
-            out[rows * cols + 2 * b] = blk[0];
-            out[rows * cols + 2 * b + 1] = blk[1];
+            vals[b * 32..b * 32 + 32].copy_from_slice(&blk[2..34]);
+            scales[2 * b..2 * b + 2].copy_from_slice(&blk[..2]);
             b += 1;
         }
     }
-    out
 }
 
 impl WeightSink for VkLoader {
@@ -208,8 +213,8 @@ impl WeightSink for VkLoader {
         if !cols.is_multiple_of(32) || total != rows * cols / 32 * 34 {
             return Err(EngineError::Failed(String::from("weight_q8_0: size mismatch")));
         }
-        let packed = repack_q8(parts, rows, cols);
-        self.upload(&[&packed], rows, cols, DType::Q8_0)
+        let len = rows * cols + rows * cols / 32 * 2;
+        self.upload_with(len, rows, cols, DType::Q8_0, &mut |out| repack_q8(parts, rows, cols, out))
     }
 
     fn weight_in_file(&mut self, file_offset: usize, rows: usize, cols: usize, dtype: DType) -> Option<Weight> {

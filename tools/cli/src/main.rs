@@ -96,7 +96,7 @@ fn gpu_outputs(rt: &Runtime, index: u32) -> Result<Outputs, String> {
     let ctx = voxasr::vk::DeviceCtx::open(inst, index)?;
     let mut loader = voxasr::vk::vk::VkLoader::new(&ctx).map_err(|e| e.to_string())?;
     let tw = selftest::build_weights(&mut loader, voxasr::vk::vk::Q8_MATMUL).map_err(|e| e.to_string())?;
-    let mut ops = voxasr::vk::vk::VkOps::new(&ctx, loader.finish()).map_err(|e| e.to_string())?;
+    let mut ops = voxasr::vk::vk::VkOps::new(&ctx, loader.finish().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     selftest::run(&mut ops, &tw).map_err(|e| e.to_string())
 }
 
@@ -404,7 +404,7 @@ fn main() {
                     let ctx = voxasr::vk::DeviceCtx::open(voxasr::vk::Instance::new().unwrap_or_else(|e| die(e)), d.index).unwrap_or_else(|e| die(e));
                     let mut l = voxasr::vk::vk::VkLoader::new(&ctx).unwrap_or_else(|e| die(e));
                     let tw = selftest::build_weights(&mut l, false).unwrap_or_else(|e| die(e));
-                    let mut o = voxasr::vk::vk::VkOps::new(&ctx, l.finish()).unwrap_or_else(|e| die(e));
+                    let mut o = voxasr::vk::vk::VkOps::new(&ctx, l.finish().unwrap_or_else(|e| die(e))).unwrap_or_else(|e| die(e));
                     selftest::bench(&mut o, &tw, t, reps)
                 }
                 Selected::Cpu => {

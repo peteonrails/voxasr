@@ -3,20 +3,8 @@ usage: cmp.py DIR [TAG...]   (TAG = backend.model; default: every pair)
 Per clip and run: 'same' when every seg line (times and text) matches."""
 import os, sys
 
-def runs(path):
-    out, cur = {}, None
-    for line in open(path, encoding='utf-8', errors='replace'):
-        line = line.rstrip('\n')
-        if line.startswith('## '):
-            f = line.split()
-            if f[2] == 'run':
-                cur = (f[1], int(f[3]))
-                out[cur] = {'segs': [], 'ms': float(f[5]), 'text': ''}
-        elif cur and line.startswith('seg '):
-            out[cur]['segs'].append(line)
-        elif cur and line.startswith('text '):
-            out[cur]['text'] = line[5:]
-    return out
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cmp_lib import runs
 
 d = sys.argv[1]
 tags = sys.argv[2:] or sorted({f[4:-4] for f in os.listdir(d) if f.startswith('ref.') and f.endswith('.txt')})

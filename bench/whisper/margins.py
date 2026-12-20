@@ -56,8 +56,10 @@ def main():
         top1, lp1, top2, lp2 = int(s[12]), float(s[13]), int(s[14]), float(s[15])
         rtok = rt[k] if k < len(rt) else None
         second = 'yes' if rtok == top2 else 'no'
+        ts, tx = float(s[17]), float(s[18])
         print(f'{model} {backend} {name}: part at token {k}: whisper-rs {rtok}, engine {nt[k] if k < len(nt) else None}; '
-              f'engine top-2 {top1} {lp1:.4f} / {top2} {lp2:.4f}, margin {lp1 - lp2:.4f} (p ratio {pow(2.718281828, lp1 - lp2):.3f}); whisper-rs took engine\'s 2nd: {second}')
+              f'engine top-2 {top1} {lp1:.4f} / {top2} {lp2:.4f}, margin {lp1 - lp2:.4f} (p ratio {pow(2.718281828, lp1 - lp2):.3f}); whisper-rs took engine\'s 2nd: {second}; '
+              f'timestamp rule: log sum p(ts) {ts:.4f} vs best text {tx:.4f} (margin {abs(ts - tx):.4f})')
     else:
         print(f'{model} {backend} {name}: part at token {k} (no greedy t=0 step produced it: a temperature fallback)')
 

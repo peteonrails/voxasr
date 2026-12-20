@@ -151,6 +151,7 @@ impl Model {
             Backend::Vk { ctx, weights, .. } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
                 v.prefer_gemv1_f16(true);
+                v.prefer_coopmat(true);
                 v.set_rows64_from(0);
                 WOps::Vk(v)
             }

@@ -1,80 +1,114 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
-// Multi-head attention for head width 64 (the plain kernels' interface):
-// one query row per invocation, 64 rows of one head per workgroup. Keys and
-// values come through shared memory in blocks of 32, which every lane reads
-// at the same address (a broadcast); the softmax is online, per row, in
-// registers, so no lane waits on another between blocks. Scores are scaled
-// by 1/8 = 1/sqrt(64) on the queries (exact: a power of two).
-layout(local_size_x = 64) in;
+// Multi-head attention for head width 64 (the plain kernels' interface),
+// 256 query rows of one head per workgroup. Lane l owns rows 4 (l / 4) ..
+// +3 and the 16 head features 16 (l % 4) .. +15 of them: a key read from
+// shared memory feeds four rows, and each score is summed over its four
+// lanes with two shuffles. Keys and values come in blocks of 32 through
+// shared memory, the softmax is online per row in blocks of 8 keys.
+// Queries are scaled by 1/8 = 1/sqrt(64) (exact: a power of two).
+// Needs a subgroup size that is a multiple of 4, and the qkv buffer 16-byte
+// aligned (rows are read as vec4).
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
 layout(push_constant) uniform P { uvec2 qkv; uvec2 o; uint t; uint heads; uint dk; uint masked; uint future; } p;
 
-shared vec4 ks[32][16];
-shared vec4 vs[32][16];
+shared vec4 ks[32][17];
+shared vec4 vs[32][17];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint i0 = gl_WorkGroupID.x * 64u;
-    uint i = i0 + tid;
+    uint dq = tid & 3u;
+    uint i0 = gl_WorkGroupID.x * 256u;
+    uint r0 = i0 + 4u * (tid >> 2u);
     uint h = gl_WorkGroupID.y;
     uint d = p.heads * 64u;
     uint stride = 3u * d;
-    FBuf QKV = FBuf(p.qkv);
-    bool live = i < p.t;
-    vec4 q[16];
-    for (uint e = 0u; e < 16u; e++) {
-        uint b = i * stride + h * 64u + 4u * e;
-        q[e] = live ? vec4(QKV.v[b], QKV.v[b + 1u], QKV.v[b + 2u], QKV.v[b + 3u]) * 0.125 : vec4(0.0);
+    F4Buf QKV = F4Buf(p.qkv);
+    vec4 q[4][4];
+    uint hi[4];
+    for (uint r = 0u; r < 4u; r++) {
+        uint i = r0 + r;
+        for (uint e = 0u; e < 4u; e++) {
+            uint b = i * stride + h * 64u + 16u * dq + 4u * e;
+            q[r][e] = i < p.t ? QKV.v[b >> 2u] * 0.125 : vec4(0.0);
+        }
+        hi[r] = p.masked != 0u ? min(p.t, i + p.future + 1u) : p.t;
     }
-    uint hi = p.masked != 0u ? min(p.t, i + p.future + 1u) : p.t;
-    uint last = min(p.t, i0 + 64u) - 1u;
+    uint last = min(p.t, i0 + 256u) - 1u;
     uint jstop = p.masked != 0u ? min(p.t, last + p.future + 1u) : p.t;
-    float m = -1e30;
-    float l = 0.0;
-    vec4 acc[16];
-    for (uint e = 0u; e < 16u; e++) acc[e] = vec4(0.0);
+    float m[4];
+    float l[4];
+    vec4 acc[4][4];
+    for (uint r = 0u; r < 4u; r++) {
+        m[r] = -1e30;
+        l[r] = 0.0;
+        for (uint e = 0u; e < 4u; e++) acc[r][e] = vec4(0.0);
+    }
     for (uint j0 = 0u; j0 < jstop; j0 += 32u) {
         barrier();
-        for (uint x = tid; x < 512u; x += 64u) {
+        for (uint x = tid; x < 512u; x += 256u) {
             uint j = x >> 4u;
             uint e = x & 15u;
             bool in_t = j0 + j < p.t;
-            uint b = (j0 + j) * stride + h * 64u + 4u * e;
-            ks[j][e] = in_t ? vec4(QKV.v[b + d], QKV.v[b + d + 1u], QKV.v[b + d + 2u], QKV.v[b + d + 3u]) : vec4(0.0);
-            vs[j][e] = in_t ? vec4(QKV.v[b + 2u * d], QKV.v[b + 2u * d + 1u], QKV.v[b + 2u * d + 2u], QKV.v[b + 2u * d + 3u]) : vec4(0.0);
+            uint b = ((j0 + j) * stride + h * 64u + 4u * e) >> 2u;
+            ks[j][e] = in_t ? QKV.v[b + (d >> 2u)] : vec4(0.0);
+            vs[j][e] = in_t ? QKV.v[b + (d >> 1u)] : vec4(0.0);
         }
         barrier();
-        float s[32];
-        float bm = m;
-        for (uint jj = 0u; jj < 32u; jj++) {
-            vec4 a = vec4(0.0);
-            for (uint e = 0u; e < 16u; e++) a = fma(q[e], ks[jj][e], a);
-            float v = (a.x + a.y) + (a.z + a.w);
-            v = j0 + jj < hi ? v : -1e30;
-            s[jj] = v;
-            bm = max(bm, v);
-        }
-        float corr = exp(m - bm);
-        l *= corr;
-        for (uint e = 0u; e < 16u; e++) acc[e] *= corr;
-        m = bm;
-        for (uint jj = 0u; jj < 32u; jj++) {
-            if (s[jj] > -1e29) {
-                float w = exp(s[jj] - m);
-                l += w;
-                for (uint e = 0u; e < 16u; e++) acc[e] = fma(vec4(w), vs[jj][e], acc[e]);
+        for (uint sb = 0u; sb < 32u; sb += 8u) {
+            float s[4][8];
+            for (uint jj = 0u; jj < 8u; jj++) {
+                vec4 k0 = ks[sb + jj][4u * dq];
+                vec4 k1 = ks[sb + jj][4u * dq + 1u];
+                vec4 k2 = ks[sb + jj][4u * dq + 2u];
+                vec4 k3 = ks[sb + jj][4u * dq + 3u];
+                for (uint r = 0u; r < 4u; r++) {
+                    vec4 a = fma(q[r][0], k0, fma(q[r][1], k1, fma(q[r][2], k2, q[r][3] * k3)));
+                    float v = (a.x + a.y) + (a.z + a.w);
+                    v += subgroupShuffleXor(v, 1u);
+                    v += subgroupShuffleXor(v, 2u);
+                    s[r][jj] = j0 + sb + jj < hi[r] ? v : -1e30;
+                }
+            }
+            for (uint r = 0u; r < 4u; r++) {
+                float bm = m[r];
+                for (uint jj = 0u; jj < 8u; jj++) bm = max(bm, s[r][jj]);
+                float corr = exp(m[r] - bm);
+                l[r] *= corr;
+                for (uint e = 0u; e < 4u; e++) acc[r][e] *= corr;
+                m[r] = bm;
+            }
+            for (uint jj = 0u; jj < 8u; jj++) {
+                vec4 v0 = vs[sb + jj][4u * dq];
+                vec4 v1 = vs[sb + jj][4u * dq + 1u];
+                vec4 v2 = vs[sb + jj][4u * dq + 2u];
+                vec4 v3 = vs[sb + jj][4u * dq + 3u];
+                for (uint r = 0u; r < 4u; r++) {
+                    float w = s[r][jj] > -1e29 ? exp(s[r][jj] - m[r]) : 0.0;
+                    l[r] += w;
+                    acc[r][0] = fma(vec4(w), v0, acc[r][0]);
+                    acc[r][1] = fma(vec4(w), v1, acc[r][1]);
+                    acc[r][2] = fma(vec4(w), v2, acc[r][2]);
+                    acc[r][3] = fma(vec4(w), v3, acc[r][3]);
+                }
             }
         }
     }
-    if (live) {
-        float inv = 1.0 / l;
-        uint b = i * d + h * 64u;
-        for (uint e = 0u; e < 16u; e++) {
-            vec4 r = acc[e] * inv;
-            FBuf(p.o).v[b + 4u * e] = r.x;
-            FBuf(p.o).v[b + 4u * e + 1u] = r.y;
-            FBuf(p.o).v[b + 4u * e + 2u] = r.z;
-            FBuf(p.o).v[b + 4u * e + 3u] = r.w;
+    for (uint r = 0u; r < 4u; r++) {
+        uint i = r0 + r;
+        if (i < p.t) {
+            float inv = 1.0 / l[r];
+            uint b = i * d + h * 64u + 16u * dq;
+            for (uint e = 0u; e < 4u; e++) {
+                vec4 v = acc[r][e] * inv;
+                FBuf(p.o).v[b + 4u * e] = v.x;
+                FBuf(p.o).v[b + 4u * e + 1u] = v.y;
+                FBuf(p.o).v[b + 4u * e + 2u] = v.z;
+                FBuf(p.o).v[b + 4u * e + 3u] = v.w;
+            }
         }
     }
 }

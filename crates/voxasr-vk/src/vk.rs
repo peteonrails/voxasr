@@ -74,6 +74,7 @@ const K_ADD: u32 = 51;
 const K_IM2COL3: u32 = 52;
 const K_ATTENTION_ROWS64: u32 = 53;
 const K_GEMV1_F16: u32 = 54;
+const K_GEMM_CM_F16: u32 = 55;
 /// Longest K the one-row F16 product takes (its shared activation row).
 const GEMV1_F16_MAX_K: usize = 5120;
 /// Most keys `mha` takes (its score array).
@@ -424,6 +425,9 @@ pub struct VkOps {
     /// One-row F16 products on `gemv1_f16` (off unless a model asks:
     /// `prefer_gemv1_f16`; VOXVK_GEMV1_F16 overrides).
     gemv1_f16: bool,
+    /// Large-M F16 products on cooperative matrices (`gemm_cm_f16`; off
+    /// unless a model asks: `prefer_coopmat`; VOXVK_COOPMAT_F16 overrides).
+    coopmat_f16: bool,
     /// How K-quant products quantize their activations: 0 not at all, 1 as
     /// Q8_0 (blocks of 32), 2 as Q8_K (blocks of 256, the default).
     kq_act: u32,
@@ -451,6 +455,7 @@ impl VkOps {
             small_target: env_usize("VOXASR_SMALL_TARGET", 256),
             rows64_t: env_usize("VOXVK_ROWS64_T", ATT_PLAIN_MAX_T + 1),
             gemv1_f16: env_usize("VOXVK_GEMV1_F16", 0) != 0,
+            coopmat_f16: env_usize("VOXVK_COOPMAT_F16", 0) != 0,
             int8_m: env_usize("VOXASR_VK_INT8_M", 17),
             kq_act: match std::env::var("VOXASR_VK_KQ_ACT").as_deref() {
                 Ok("none") => 0,
@@ -489,6 +494,52 @@ impl VkOps {
         if std::env::var("VOXVK_GEMV1_F16").is_err() {
             self.gemv1_f16 = on;
         }
+    }
+
+    /// Run large-M F16 products on cooperative matrices when the device
+    /// has them (Whisper's encoder): activations are rounded to f16 on the
+    /// way in, as ggml's cooperative-matrix GEMM rounds them. Unless
+    /// VOXVK_COOPMAT_F16 is set, which wins.
+    pub fn prefer_coopmat(&mut self, on: bool) {
+        if std::env::var("VOXVK_COOPMAT_F16").is_err() {
+            self.coopmat_f16 = on;
+        }
+    }
+
+    /// The cooperative-matrix product (see `prefer_coopmat`): one pass, no
+    /// split, any activation in its epilogue.
+    fn matmul_cm(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
+        let (n, k) = (w.rows, w.cols);
+        if !voxasr_core::extents::gemm_fits(x.len, out.len, m, k, n) {
+            self.keep(Err(EngineError::Failed(format!("matmul: bad shape m={} k={} n={}", m, k, n))));
+            return;
+        }
+        let mut flags: u32 = match act {
+            Act::None => 0,
+            Act::Relu => 2,
+            Act::Silu => 4,
+            Act::Sigmoid => 6,
+            Act::Gelu => 16,
+        };
+        let mut p: Vec<u32> = Vec::with_capacity(20);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.baddr(out));
+        match bias {
+            Some(b) => {
+                flags |= 1;
+                push_addr(&mut p, self.waddr(b));
+            }
+            None => push_addr(&mut p, 0),
+        }
+        if accumulate != 0.0 {
+            flags |= 8;
+        }
+        for v in [m, n, k, flags as usize, k, k, n, k] {
+            p.push(v as u32);
+        }
+        p.push(accumulate.to_bits());
+        self.dispatch(K_GEMM_CM_F16, &p, ceil_div(n, 64), ceil_div(m, 128), 1, (m * n * k) as f64);
     }
 
     /// Run head-width-64 attention from `t` frames on on `attention_rows64`.
@@ -686,6 +737,9 @@ impl Ops for VkOps {
             p.push(accumulate.to_bits());
             self.dispatch(K_GEMV1_F16, &p, ceil_div(w.rows, 8), 1, 1, (w.rows * w.cols) as f64);
             return;
+        }
+        if self.coopmat_f16 && self.ctx.coopmat && w.dtype == DType::F16 && m >= self.big_m && w.cols.is_multiple_of(8) && self.baddr(x).is_multiple_of(16) {
+            return self.matmul_cm(x, w, bias, out, m, act, accumulate);
         }
         // GELU is a pass of its own after the product (the GEMM epilogues
         // carry two bits of activation).
@@ -1038,8 +1092,8 @@ impl Ops for VkOps {
         p.push(dk as u32);
         p.push(future.is_some() as u32);
         p.push(future.unwrap_or(0).min(u32::MAX as usize) as u32);
-        if dk == 64 && t >= self.rows64_t {
-            self.dispatch(K_ATTENTION_ROWS64, &p, ceil_div(t, 64), heads as u32, 1, (2 * t * t * d) as f64);
+        if dk == 64 && t >= self.rows64_t && self.baddr(qkv).is_multiple_of(16) {
+            self.dispatch(K_ATTENTION_ROWS64, &p, ceil_div(t, 256), heads as u32, 1, (2 * t * t * d) as f64);
         } else if flash {
             self.dispatch(K_ATTENTION_PLAIN_FLASH, &p, ceil_div(t, 32), heads as u32, 1, (2 * t * t * d) as f64);
         } else {

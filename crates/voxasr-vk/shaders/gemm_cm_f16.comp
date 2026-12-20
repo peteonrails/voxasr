@@ -1,0 +1,135 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "common.glsl"
+// Large-M GEMM on cooperative matrices: C[m][n] (= or +=) act(sum_k A[m][k]
+// * B[n][k] + bias[n]), B f16 [N][K], A f32 rounded to f16 as it is staged
+// (as ggml's cooperative-matrix GEMM does), products summed in f32 on
+// 16x16x16 matrices. A 128 x 64 output tile per workgroup of 256 lanes:
+// eight bands of 16 rows by four of 16 columns; each subgroup takes 8 / S
+// row bands (S subgroups, 4 or 8) across all four column bands. K goes 32
+// at a time through shared memory, the next slice prefetched into
+// registers. The tile is stored to shared memory for the epilogue (bias,
+// activation incl. GELU, accumulate, split-K partials). Push constants as
+// gemm.glsl; flags bit 4 is GELU. K, lda and ldb multiples of 8.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4Buf { uvec4 v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 a; uvec2 b; uvec2 c; uvec2 bias;
+    uint M; uint N; uint K; uint flags;
+    uint lda; uint ldb; uint ldc; uint kchunk;
+    float alpha;
+} p;
+
+// Rows of 32 k values plus 8 halves of padding (keeps rows 16-byte aligned).
+const uint LD = 40u;
+shared float16_t As[128 * LD];
+shared float16_t Bs[64 * LD];
+shared float Cs[128 * 65];
+
+// A: lane loads row tid / 2, k 16 (tid & 1) .. +16 (four vec4). B: row
+// tid / 4, k 8 (tid & 3) .. +8 (one uvec4).
+void load_tile(uint m0, uint n0, uint k0, uint kend, out vec4 a[4], out uvec4 b) {
+    uint tid = gl_LocalInvocationID.x;
+    uint gm = m0 + (tid >> 1u);
+    uint gk = k0 + 16u * (tid & 1u);
+    F4Buf A = F4Buf(p.a);
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        a[q] = (gm < p.M && gk + 4u * q < kend) ? A.v[(gm * p.lda + gk + 4u * q) >> 2u] : vec4(0.0);
+    }
+    uint gn = n0 + (tid >> 2u);
+    uint bk = k0 + 8u * (tid & 3u);
+    U4Buf B = U4Buf(p.b);
+    b = (gn < p.N && bk < kend) ? B.v[(gn * p.ldb + bk) >> 3u] : uvec4(0u);
+}
+
+void store_tile(vec4 a[4], uvec4 b) {
+    uint tid = gl_LocalInvocationID.x;
+    uint ra = (tid >> 1u) * LD + 16u * (tid & 1u);
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) As[ra + 4u * q + e] = float16_t(a[q][e]);
+    }
+    uint rb = (tid >> 2u) * LD + 8u * (tid & 3u);
+    vec2 h0 = unpackHalf2x16(b.x);
+    vec2 h1 = unpackHalf2x16(b.y);
+    vec2 h2 = unpackHalf2x16(b.z);
+    vec2 h3 = unpackHalf2x16(b.w);
+    Bs[rb] = float16_t(h0.x);
+    Bs[rb + 1u] = float16_t(h0.y);
+    Bs[rb + 2u] = float16_t(h1.x);
+    Bs[rb + 3u] = float16_t(h1.y);
+    Bs[rb + 4u] = float16_t(h2.x);
+    Bs[rb + 5u] = float16_t(h2.y);
+    Bs[rb + 6u] = float16_t(h3.x);
+    Bs[rb + 7u] = float16_t(h3.y);
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.y * 128u;
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint sg = gl_SubgroupID;
+    // Row bands for this subgroup: 2 with 4 subgroups, 1 with 8.
+    uint nb = 8u / gl_NumSubgroups;
+    uint band0 = sg * nb;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][4];
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    uint kbeg = gl_WorkGroupID.z * p.kchunk;
+    uint kend = min(p.K, kbeg + p.kchunk);
+    vec4 a[4];
+    uvec4 b;
+    load_tile(m0, n0, kbeg, kend, a, b);
+    for (uint k0 = kbeg; k0 < kend; k0 += 32u) {
+        barrier();
+        store_tile(a, b);
+        barrier();
+        if (k0 + 32u < kend) load_tile(m0, n0, k0 + 32u, kend, a, b);
+        [[unroll]] for (uint kk = 0u; kk < 32u; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) coopMatLoad(mb[j], Bs, j * 16u * LD + kk, LD, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                if (i < nb) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+                    coopMatLoad(ma, As, (band0 + i) * 16u * LD + kk, LD, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = coopMatMulAdd(ma, mb[j], acc[i][j]);
+                }
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        if (i < nb) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) coopMatStore(acc[i][j], Cs, (band0 + i) * 16u * 65u + j * 16u, 65u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier();
+    FBuf C = FBuf(p.c);
+    bool split = gl_NumWorkGroups.z > 1u;
+    uint act = (p.flags >> 1u) & 3u;
+    for (uint x = gl_LocalInvocationID.x; x < 128u * 64u; x += 256u) {
+        uint r = x >> 6u;
+        uint col = x & 63u;
+        uint gm = m0 + r;
+        uint gn = n0 + col;
+        if (gm >= p.M || gn >= p.N) continue;
+        float v = Cs[r * 65u + col];
+        if (split) {
+            C.v[gl_WorkGroupID.z * p.M * p.N + gm * p.N + gn] = v;
+            continue;
+        }
+        if ((p.flags & 1u) != 0u) v += FBuf(p.bias).v[gn];
+        if ((p.flags & 16u) != 0u) v = v / (1.0 + exp(-(((v * v) * 0.044715 + 1.0) * v) * 1.5957691));
+        else if (act == 1u) v = max(v, 0.0);
+        else if (act == 2u) v = silu(v);
+        else if (act == 3u) v = sigm(v);
+        uint at = gm * p.ldc + gn;
+        if ((p.flags & 8u) != 0u) C.v[at] += p.alpha * v;
+        else C.v[at] = v;
+    }
+}

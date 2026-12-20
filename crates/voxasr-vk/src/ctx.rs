@@ -27,11 +27,14 @@ use voxasr_core::ops::EngineError;
 
 /// Kernels that need packed int8 dot products (built only with them).
 pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
+/// Kernels on cooperative matrices (f16 x f16 -> f32, 16x16x16, subgroup
+/// scope; built only when the device has them).
+pub const COOPMAT_KERNELS: [u32; 1] = [55];
 
 // The profiler keeps per-kernel sums in arrays of 64.
 const _: () = assert!(KERNEL_NAMES.len() <= 64);
 
-pub const KERNEL_NAMES: [&str; 55] = [
+pub const KERNEL_NAMES: [&str; 56] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -87,9 +90,10 @@ pub const KERNEL_NAMES: [&str; 55] = [
     "im2col3",
     "attention_rows64",
     "gemv1_f16",
+    "gemm_cm_f16",
 ];
 
-const SPIRV: [&[u8]; 55] = [
+const SPIRV: [&[u8]; 56] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -145,6 +149,7 @@ const SPIRV: [&[u8]; 55] = [
     include_bytes!("../spv/im2col3.spv"),
     include_bytes!("../spv/attention_rows64.spv"),
     include_bytes!("../spv/gemv1_f16.spv"),
+    include_bytes!("../spv/gemm_cm_f16.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;
@@ -282,6 +287,8 @@ pub struct DeviceCtx {
     pipelines: Vec<vk::Pipeline>,
     /// Packed int8 dot products are enabled (the INT_DOT_KERNELS pipelines exist).
     pub int_dot: bool,
+    /// Cooperative matrices are enabled (the COOPMAT_KERNELS pipelines exist).
+    pub coopmat: bool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     ts_period: f64,
     ts_valid: bool,
@@ -332,7 +339,8 @@ impl DeviceCtx {
 
         let mut f12_query = vk::PhysicalDeviceVulkan12Features::default();
         let mut dot_query = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_query).push_next(&mut dot_query);
+        let mut cm_query = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_query).push_next(&mut dot_query).push_next(&mut cm_query);
         unsafe { raw.get_physical_device_features2(pd, &mut f2) };
         if f12_query.buffer_device_address != vk::TRUE {
             return Err(String::from("device lacks bufferDeviceAddress"));
@@ -343,15 +351,55 @@ impl DeviceCtx {
             .map(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME)))
             .unwrap_or(false);
         let int_dot = dot_ext && dot_query.shader_integer_dot_product == vk::TRUE && std::env::var("VOXVK_INT_DOT").map(|v| v != "0").unwrap_or(true);
+        // Cooperative matrices (VK_KHR_cooperative_matrix) for the f16 GEMM:
+        // 16x16x16 f16 products into f32 at subgroup scope, half-precision
+        // shader arithmetic, and subgroups of 32 or 64 lanes (the kernel
+        // splits its tile between 4 or 8 of them). VOXVK_COOPMAT=0 turns
+        // them off.
+        let cm_ext = unsafe { raw.enumerate_device_extension_properties(pd) }
+            .map(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(vk::KHR_COOPERATIVE_MATRIX_NAME)))
+            .unwrap_or(false);
+        let mut sub_props = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sub_props);
+        unsafe { raw.get_physical_device_properties2(pd, &mut p2) };
+        let cm_shape = cm_ext && {
+            let cm = ash::khr::cooperative_matrix::Instance::new(&instance._entry, raw);
+            unsafe { cm.get_physical_device_cooperative_matrix_properties(pd) }
+                .map(|v| {
+                    v.iter().any(|c| {
+                        c.m_size == 16
+                            && c.n_size == 16
+                            && c.k_size == 16
+                            && c.a_type == vk::ComponentTypeKHR::FLOAT16
+                            && c.b_type == vk::ComponentTypeKHR::FLOAT16
+                            && c.c_type == vk::ComponentTypeKHR::FLOAT32
+                            && c.result_type == vk::ComponentTypeKHR::FLOAT32
+                            && c.scope == vk::ScopeKHR::SUBGROUP
+                    })
+                })
+                .unwrap_or(false)
+        };
+        let coopmat = cm_shape
+            && cm_query.cooperative_matrix == vk::TRUE
+            && f12_query.shader_float16 == vk::TRUE
+            && matches!(sub_props.subgroup_size, 32 | 64)
+            && std::env::var("VOXVK_COOPMAT").map(|v| v != "0").unwrap_or(true);
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true).shader_float16(coopmat);
         let mut dot_on = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default().shader_integer_dot_product(true);
-        let ext_names = [vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME.as_ptr()];
+        let mut cm_on = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut ext_names = Vec::new();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut f12);
         if int_dot {
-            dinfo = dinfo.enabled_extension_names(&ext_names).push_next(&mut dot_on);
+            ext_names.push(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME.as_ptr());
+            dinfo = dinfo.push_next(&mut dot_on);
         }
+        if coopmat {
+            ext_names.push(vk::KHR_COOPERATIVE_MATRIX_NAME.as_ptr());
+            dinfo = dinfo.push_next(&mut cm_on);
+        }
+        dinfo = dinfo.enabled_extension_names(&ext_names);
         let device = unsafe { raw.create_device(pd, &dinfo, None) }.map_err(|e| format!("vkCreateDevice: {:?}", e))?;
         let queue = unsafe { device.get_device_queue(family, 0) };
         let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(PUSH_BYTES)];
@@ -365,7 +413,7 @@ impl DeviceCtx {
         let mut pipelines = Vec::new();
         let mut failed = None;
         for (k, code) in SPIRV.iter().enumerate() {
-            if !int_dot && INT_DOT_KERNELS.contains(&(k as u32)) {
+            if (!int_dot && INT_DOT_KERNELS.contains(&(k as u32))) || (!coopmat && COOPMAT_KERNELS.contains(&(k as u32))) {
                 pipelines.push(vk::Pipeline::null());
                 continue;
             }
@@ -396,6 +444,7 @@ impl DeviceCtx {
             layout,
             pipelines,
             int_dot,
+            coopmat,
             mem_props,
             ts_period: props.limits.timestamp_period as f64,
             ts_valid,

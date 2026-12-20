@@ -12,3 +12,11 @@ NAT=${NAT:-$ROOT/target-dev/release/voxasr}
 REFCPU=$ROOT/tools/whisperref/target-cpu/release/whisperref
 REFVK=$ROOT/tools/whisperref/target-vk/release/whisperref
 LOCK=/home/pete/Work/rattle-src/bench.lock
+# Multilingual: LibriVox cuts (public domain; models-cache/audio/SOURCES.txt)
+# in 7 languages, plus two English clips.
+MLCLIPS="$(ls $AUD/ml/*.wav | tr '\n' ' ') $FIX/speech_long.wav $AUD/corpus/c1_IS1009a_300_14.wav"
+[ "${CLIPSET:-en}" = ml ] && CLIPS=$MLCLIPS
+# Inputs that fall back to sampling or beam search: silence, noise, tones,
+# quiet speech.
+DEGEN="$FIX/speech_quiet.wav $AUD/silence5.wav $FIX/silence_2s.wav $FIX/white_noise.wav $FIX/low_noise.wav $FIX/tone_440hz.wav $FIX/mixed_tones.wav $AUD/corpus/c1_IS1009a_300_14.wav"
+[ "${CLIPSET:-en}" = degen ] && CLIPS=$DEGEN

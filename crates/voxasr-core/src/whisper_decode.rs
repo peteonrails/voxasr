@@ -195,6 +195,11 @@ pub struct StepTrace {
     pub decoder: usize,
     pub chosen: usize,
     pub top: [(usize, f32); 2],
+    /// The timestamp rule's two sides: the log of the summed timestamp
+    /// probability and the best text token's log probability (text is
+    /// masked when the first is larger).
+    pub ts_logprob: f32,
+    pub max_text_logprob: f32,
 }
 
 fn top2(lp: &[f32]) -> [(usize, f32); 2] {
@@ -329,6 +334,8 @@ struct Decoder {
     rng: Mt19937,
     /// The self-attention cache this decoder uses.
     set: usize,
+    /// The last `process_logits`'s timestamp rule (for traces).
+    ts_rule: (f32, f32),
 }
 
 /// The non-speech tokens whisper.cpp suppresses with `suppress_nst`.
@@ -526,6 +533,7 @@ fn process_logits(vocab: &Vocab, dims: &Dims, dec: &mut Decoder, raw: &[f32], p:
             ts_logprob = lse.ln() + lp_max;
         }
         let max_text = max_of(&lp[..vocab.beg]);
+        dec.ts_rule = (ts_logprob, max_text);
         if ts_logprob > max_text {
             for i in 0..vocab.beg {
                 logits[i] = ninf;
@@ -766,6 +774,7 @@ pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, para
             logprobs: vec![0.0; n],
             rng,
             set: j,
+            ts_rule: (0.0, 0.0),
         });
     }
     let r_out = run(r, vocab, dims, st, &mut p, mel, seek_start, seek_end, &temperatures, &mut decoders, &mut out);
@@ -922,7 +931,16 @@ fn run(
                         Strategy::Greedy => {
                             let t = sample_token(vocab, dims, d, t_cur < 1e-6);
                             if p.trace {
-                                out.steps.push(StepTrace { seek, temperature: t_cur, step: i, decoder: j, chosen: t.id, top: top2(&d.logprobs) });
+                                out.steps.push(StepTrace {
+                                    seek,
+                                    temperature: t_cur,
+                                    step: i,
+                                    decoder: j,
+                                    chosen: t.id,
+                                    top: top2(&d.logprobs),
+                                    ts_logprob: d.ts_rule.0,
+                                    max_text_logprob: d.ts_rule.1,
+                                });
                             }
                             d.seq.tokens.push(t);
                             d.seq.sum_logprobs_all += t.plog as f64;

@@ -15,6 +15,8 @@
 //!   --prompt STR      initial prompt
 //!   --audio-ctx N     audio_ctx (voxtype's context_window_optimization)
 //!   --no-fallback     temperature_inc 0
+//!   --ctx-opt         voxtype's context_window_optimization (audio_ctx from the duration)
+//!   --temperature T   the request's temperature (voxtype's API path)
 //!   --detect L1,L2    voxtype's constrained detection: pcm_to_mel + lang_detect,
 //!                     print the probabilities of these languages
 //!   --tokens          print every token (id, p, plog, tid, pt)
@@ -32,6 +34,8 @@ struct Opts {
     translate: bool,
     prompt: Option<String>,
     audio_ctx: Option<i32>,
+    ctx_opt: bool,
+    temperature: Option<f32>,
     no_fallback: bool,
     detect: Option<Vec<String>>,
     tokens: bool,
@@ -61,15 +65,28 @@ fn params<'a>(o: &'a Opts, dur: f32) -> FullParams<'a, 'a> {
     if dur < 30.0 && !o.beam && !o.timed {
         p.set_single_segment(true);
     }
-    if let Some(a) = o.audio_ctx {
+    if let Some(a) = o.audio_ctx.or(if o.ctx_opt { calculate_audio_ctx(dur) } else { None }) {
         if !o.beam {
             p.set_audio_ctx(a);
         }
+    }
+    if let Some(t) = o.temperature {
+        p.set_temperature(t);
     }
     if o.no_fallback {
         p.set_temperature_inc(0.0);
     }
     p
+}
+
+/// voxtype's `calculate_audio_ctx` (context_window_optimization).
+fn calculate_audio_ctx(duration_secs: f32) -> Option<i32> {
+    if duration_secs <= 22.5 {
+        let raw = (duration_secs * 50.0) as i32 + 128;
+        Some((raw.max(384) + 7) / 8 * 8)
+    } else {
+        None
+    }
 }
 
 fn main() {
@@ -83,6 +100,8 @@ fn main() {
         translate: false,
         prompt: None,
         audio_ctx: None,
+        ctx_opt: false,
+        temperature: None,
         no_fallback: false,
         detect: None,
         tokens: false,
@@ -111,6 +130,8 @@ fn main() {
             "--prompt" => o.prompt = Some(next()),
             "--audio-ctx" => o.audio_ctx = Some(next().parse().unwrap()),
             "--no-fallback" => o.no_fallback = true,
+            "--ctx-opt" => o.ctx_opt = true,
+            "--temperature" => o.temperature = Some(next().parse().unwrap()),
             "--detect" => o.detect = Some(next().split(',').map(String::from).collect()),
             "--tokens" => o.tokens = true,
             "--fresh" => o.fresh = true,
@@ -134,6 +155,7 @@ fn main() {
             if o.fresh && run > 0 {
                 state = ctx.create_state().expect("state");
             }
+            let mut chosen: Option<String> = None;
             if let Some(langs) = &o.detect {
                 let t = Instant::now();
                 state.pcm_to_mel(&pcm, o.threads as usize).expect("mel");
@@ -150,8 +172,12 @@ fn main() {
                     }
                 }
                 println!("## {} detect_ms {:.2} detected {} selected {}{}", name, t.elapsed().as_secs_f64() * 1e3, whisper_rs::get_lang_str(id).unwrap_or("?"), best, line);
+                chosen = Some(best.clone());
             }
-            let p = params(&o, dur);
+            let mut p = params(&o, dur);
+            if let Some(l) = &chosen {
+                p.set_language(Some(l));
+            }
             let t = Instant::now();
             state.full(p, &pcm).expect("full");
             let call_ms = t.elapsed().as_secs_f64() * 1e3;

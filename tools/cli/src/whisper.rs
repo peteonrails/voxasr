@@ -13,6 +13,8 @@
 //!   --prompt STR       initial prompt
 //!   --audio-ctx N      audio_ctx (voxtype's context_window_optimization)
 //!   --no-fallback      temperature_inc 0
+//!   --ctx-opt          voxtype's context_window_optimization (audio_ctx from the duration)
+//!   --temperature T    the request's temperature (voxtype's API path)
 //!   --detect L1,L2     voxtype's constrained detection before each run
 //!   --tokens           print every token
 //!   --runs N           calls per file on one session (default 1)
@@ -43,6 +45,8 @@ pub fn main(args: &[String]) {
     let mut kernels_s = String::from("auto");
     let (mut runs, mut beam, mut timed, mut translate, mut no_fallback, mut tokens, mut fresh) = (1usize, false, false, false, false, false, false);
     let mut profile = false;
+    let mut ctx_opt = false;
+    let mut temperature: Option<f32> = None;
     let mut trace = false;
     let mut lang: Option<String> = Some(String::from("en"));
     let mut prompt: Option<String> = None;
@@ -75,6 +79,8 @@ pub fn main(args: &[String]) {
             "--tokens" => tokens = true,
             "--fresh" => fresh = true,
             "--profile" => profile = true,
+            "--ctx-opt" => ctx_opt = true,
+            "--temperature" => temperature = Some(next().parse().unwrap_or_else(|e| die(e))),
             "--trace" => trace = true,
             _ if a.starts_with("--") => die(format!("unknown option {}", a)),
             _ => pos.push(args[i].clone()),
@@ -105,6 +111,7 @@ pub fn main(args: &[String]) {
                 s = model.whisper_session().unwrap_or_else(|e| die(e));
                 s.prepare().unwrap_or_else(|e| die(e));
             }
+            let mut chosen: Option<String> = None;
             if let Some(langs) = &detect {
                 let t = Instant::now();
                 let (id, probs) = s.lang_detect(&pcm).unwrap_or_else(|e| die(e));
@@ -120,9 +127,10 @@ pub fn main(args: &[String]) {
                     }
                 }
                 println!("## {} detect_ms {:.2} detected {} selected {}{}", name, t.elapsed().as_secs_f64() * 1e3, lang_str(id).unwrap_or("?"), best, line);
+                chosen = Some(best.clone());
             }
             let mut p = if beam { Params::beam(5) } else { Params::greedy(1) };
-            p.language = lang.clone();
+            p.language = chosen.clone().or_else(|| lang.clone());
             p.translate = translate;
             p.suppress_blank = true;
             p.suppress_nst = true;
@@ -131,8 +139,12 @@ pub fn main(args: &[String]) {
             if dur < 30.0 && !beam && !timed {
                 p.single_segment = true;
             }
-            if let (Some(a), false) = (audio_ctx, beam) {
+            let ctx = audio_ctx.or(if ctx_opt && dur <= 22.5 { Some((((dur * 50.0) as i32 + 128).max(384) + 7) / 8 * 8) } else { None });
+            if let (Some(a), false) = (ctx, beam) {
                 p.audio_ctx = a;
+            }
+            if let Some(t) = temperature {
+                p.temperature = t;
             }
             if no_fallback {
                 p.temperature_inc = 0.0;
@@ -167,8 +179,8 @@ pub fn main(args: &[String]) {
             }
             for st in &out.steps {
                 println!(
-                    "step seek {} t {:.1} i {} dec {} chose {} top {} {:.5} {} {:.5}",
-                    st.seek, st.temperature, st.step, st.decoder, st.chosen, st.top[0].0, st.top[0].1, st.top[1].0, st.top[1].1
+                    "step seek {} t {:.1} i {} dec {} chose {} top {} {:.5} {} {:.5} tsrule {:.5} {:.5}",
+                    st.seek, st.temperature, st.step, st.decoder, st.chosen, st.top[0].0, st.top[0].1, st.top[1].0, st.top[1].1, st.ts_logprob, st.max_text_logprob
                 );
             }
         }

@@ -63,7 +63,7 @@ pub struct KernelNeeds {
 /// Read a module's workgroup memory and local size.
 pub fn needs(code: &[u8]) -> KernelNeeds {
     use std::collections::HashMap;
-    let w: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut sizes: HashMap<u32, u64> = HashMap::new();
     let mut consts: HashMap<u32, u64> = HashMap::new();
     let mut ptrs: HashMap<u32, (u32, u32)> = HashMap::new();

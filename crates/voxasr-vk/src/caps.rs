@@ -8,8 +8,12 @@
 //! limits: a kernel that does not fit is left out when another kernel can
 //! do its work ([`OPTIONAL`]), and otherwise the device is not used.
 //!
-//! Optional: `shaderIntegerDotProduct` (the int8 GEMMs; the f32 GEMMs run
-//! otherwise).
+//! Optional: `shaderIntegerDotProduct` with signed 4x8-bit packed dot
+//! products reported as accelerated (the int8 GEMMs; the f32 GEMMs run
+//! otherwise). Mesa's turnip exposes the extension on Adreno but reports
+//! signed packed products as not accelerated (it emulates them), so there
+//! the f32 GEMMs are the default; `VOXVK_INT_DOT=1` uses the int8 GEMMs
+//! anyway.
 //!
 //! Each kernel's workgroup memory and local size are read from its SPIR-V
 //! (the `Workgroup` variables and the `LocalSize` execution mode), so the
@@ -209,8 +213,10 @@ impl Caps {
                 _ => {}
             }
         }
-        if std::env::var("VOXVK_INT_DOT").map(|v| v == "0").unwrap_or(false) {
-            self.int_dot = false;
+        match std::env::var("VOXVK_INT_DOT").as_deref() {
+            Ok("0") => self.int_dot = false,
+            Ok("1") => {}
+            _ => self.int_dot &= self.int_dot_accel,
         }
         if let Some(s) = env_u32("VOXVK_MAX_SHARED") {
             self.max_shared = self.max_shared.min(s);

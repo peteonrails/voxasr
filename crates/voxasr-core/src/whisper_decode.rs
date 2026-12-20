@@ -336,6 +336,8 @@ struct Decoder {
     set: usize,
     /// The last `process_logits`'s timestamp rule (for traces).
     ts_rule: (f32, f32),
+    /// `probs` holds every token's probability (else only the timestamps').
+    probs_full: bool,
 }
 
 /// The non-speech tokens whisper.cpp suppresses with `suppress_nst`.
@@ -434,7 +436,11 @@ fn max_of(v: &[f32]) -> f32 {
 }
 
 /// `whisper_process_logits`: filters, then log-probabilities and probabilities.
-fn process_logits(vocab: &Vocab, dims: &Dims, dec: &mut Decoder, raw: &[f32], p: &Params, temperature: f32) {
+/// `full`: compute every token's probability. A greedy step at
+/// temperature 0 needs only the timestamps' and those of the tokens that
+/// can be the most probable, which `sample_token` computes itself (the
+/// same values, so the same choice).
+fn process_logits(vocab: &Vocab, dims: &Dims, dec: &mut Decoder, raw: &[f32], p: &Params, temperature: f32, full: bool) {
     let n = dims.n_vocab;
     let is_initial = dec.seq.tokens.is_empty();
     let logits = &mut dec.logits;
@@ -541,7 +547,12 @@ fn process_logits(vocab: &Vocab, dims: &Dims, dec: &mut Decoder, raw: &[f32], p:
             }
         }
     }
-    compute_probs(logits, &dec.logprobs, &mut dec.probs);
+    if full {
+        compute_probs(logits, &dec.logprobs, &mut dec.probs);
+    } else {
+        compute_probs(&logits[vocab.beg..n], &dec.logprobs[vocab.beg..n], &mut dec.probs[vocab.beg..n]);
+    }
+    dec.probs_full = full;
 }
 
 /// `whisper_sample_token`: the most probable token (`best`) or a sample.
@@ -565,7 +576,29 @@ fn sample_token(vocab: &Vocab, dims: &Dims, dec: &mut Decoder, best: bool) -> To
         r.pt = (max_ts / (sum_ts + 1e-10)) as f32;
         r.ptsum = sum_ts as f32;
     }
-    if best {
+    if best && !dec.probs_full {
+        // The first most probable token: only tokens within 1e-3 of the
+        // largest log probability can round to the largest probability;
+        // every other one is strictly less probable.
+        let mut mlp = f32::NEG_INFINITY;
+        for &v in &dec.logprobs[..n] {
+            if v > mlp {
+                mlp = v;
+            }
+        }
+        for i in 0..n {
+            let lp = dec.logprobs[i];
+            if lp < mlp - 1e-3 {
+                continue;
+            }
+            let pr = if dec.logits[i] == f32::NEG_INFINITY { 0.0 } else { lp.exp() };
+            if r.p < pr {
+                r.id = i;
+                r.p = pr;
+                r.plog = lp;
+            }
+        }
+    } else if best {
         for i in 0..n {
             if r.p < dec.probs[i] {
                 r.id = i;
@@ -775,6 +808,7 @@ pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, para
             rng,
             set: j,
             ts_rule: (0.0, 0.0),
+            probs_full: true,
         });
     }
     let r_out = run(r, vocab, dims, st, &mut p, mel, seek_start, seek_end, &temperatures, &mut decoders, &mut out);
@@ -903,12 +937,11 @@ fn run(
             r.decode(s0, &prompt, 0, &mut raw)?;
             {
                 let mut lp = vec![0.0f32; n];
-                let mut pr = vec![0.0f32; n];
                 compute_logprobs(&raw[..n], &mut lp);
-                compute_probs(&raw[..n], &lp, &mut pr);
-                no_speech_prob = pr[vocab.nosp];
+                no_speech_prob = if raw[vocab.nosp] == f32::NEG_INFINITY { 0.0 } else { lp[vocab.nosp].exp() };
             }
-            process_logits(vocab, dims, &mut decoders[0], &raw, p, t_cur);
+            let full = !(p.strategy == Strategy::Greedy && t_cur < 1e-6);
+            process_logits(vocab, dims, &mut decoders[0], &raw, p, t_cur, full);
             for j in 1..n_cur {
                 let (head, tail) = decoders.split_at_mut(j);
                 let d0 = &head[0];
@@ -1035,7 +1068,7 @@ fn run(
                     }
                     let tok = d.seq.tokens.last().unwrap().id;
                     r.decode(d.set, &[tok], n_past, &mut raw)?;
-                    process_logits(vocab, dims, d, &raw, p, t_cur);
+                    process_logits(vocab, dims, d, &raw, p, t_cur, full);
                 }
                 i += 1;
             }

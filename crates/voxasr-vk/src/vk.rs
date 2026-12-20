@@ -56,6 +56,8 @@ const CHUNK_BYTES: u64 = 64 << 20;
 /// command submission migrates only so many bytes. Pieces this size are
 /// placed in VRAM by evicting idle buffers, as the reference's are.
 const BULK_PIECE: u64 = 64 << 20;
+/// The largest gap between tensors that one bulk piece spans.
+const BULK_GAP: usize = 64 << 10;
 pub const ATT_MAX_T: usize = 6144;
 /// Whether matmul takes Q8_0 weights.
 pub const Q8_MATMUL: bool = true;
@@ -112,8 +114,10 @@ impl VkLoader {
     /// Upload the file ranges `tensors` (`(start, len)`, the tensors to be
     /// used as they are) of the file at `path` into resident buffers of
     /// about `BULK_PIECE` bytes, split between tensors; `weight_in_file`
-    /// then hands out views of them. Ranges between tensors in one piece are
-    /// uploaded too (the file is read in long runs).
+    /// then hands out views of them. A piece covers a run of tensors whose
+    /// gaps are at most `BULK_GAP` (alignment, small F32 vectors): in a
+    /// Q8_0 file the F16 tensors sit between Q8_0 ones, and spanning those
+    /// put ~400 MB of unused Q8_0 bytes in VRAM.
     pub fn load_bulk(&mut self, path: &str, tensors: &[(usize, usize)]) -> Result<(), String> {
         let mut t: Vec<(usize, usize)> = tensors.iter().copied().filter(|r| r.1 > 0).collect();
         t.sort_unstable();
@@ -122,7 +126,7 @@ impl VkLoader {
             let start = t[i].0;
             let mut end = t[i].0 + t[i].1;
             i += 1;
-            while i < t.len() && ((t[i].0 + t[i].1 - start) as u64) <= BULK_PIECE {
+            while i < t.len() && t[i].0 <= end + BULK_GAP && ((t[i].0 + t[i].1 - start) as u64) <= BULK_PIECE {
                 end = end.max(t[i].0 + t[i].1);
                 i += 1;
             }

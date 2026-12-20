@@ -36,13 +36,20 @@ pub fn is_ggml_bin(path: &str) -> bool {
 impl Runtime {
     /// A Whisper model from a ggml `.bin` (F32, F16 or Q8_0 weights).
     pub(crate) fn load_whisper(&self, path: &str, choice: &crate::device::Choice) -> Result<Arc<Model>, Error> {
+        let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
+        let tl = Instant::now();
         let src = MmapSource::open(path).map_err(Error::Model)?;
         let h = whisper::read_header(&src).map_err(Error::Model)?;
+        if trace {
+            eprintln!("load: header {:.1} ms", ms(tl));
+        }
         if !matches!(h.hp.ftype, 0 | 1 | 7) {
             return Err(Error::Model(format!("whisper: weight type {} is not supported (F32, F16 and Q8_0 are)", h.hp.ftype)));
         }
         let id = gguf::model_id(&h.g, &src).map_err(Error::Model)?;
         let mut info = info_of(&h, src.len());
+        // One Vulkan instance for the listing and the device (each costs ~70 ms).
+        let _instance = if *choice != crate::device::Choice::Cpu { self.instance().ok() } else { None };
         let selected = self.select(choice)?;
         let (backend, def, device) = match selected {
             crate::device::Selected::Cpu => {
@@ -52,11 +59,23 @@ impl Runtime {
             }
             crate::device::Selected::Vulkan(desc) => {
                 let instance = self.instance().map_err(Error::Device)?;
+                if trace {
+                    eprintln!("load: instance {:.1} ms", ms(tl));
+                }
                 let ctx = DeviceCtx::open(instance, desc.index).map_err(Error::Device)?;
+                if trace {
+                    eprintln!("load: device and pipelines {:.1} ms", ms(tl));
+                }
                 let reserve = ctx.buffer(crate::runtime::arena_reserve(), false).ok();
                 let mut loader = VkLoader::new(&ctx)?;
                 let def = whisper::load(&h, &src, &mut loader).map_err(Error::Model)?;
+                if trace {
+                    eprintln!("load: weights staged {:.1} ms", ms(tl));
+                }
                 let weights = loader.finish()?;
+                if trace {
+                    eprintln!("load: weights resident {:.1} ms", ms(tl));
+                }
                 (Backend::Vk { ctx, weights, dec: None, reserve: Mutex::new(reserve) }, def, format!("vulkan:{} ({})", desc.index, desc.name))
             }
         };

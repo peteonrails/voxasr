@@ -539,7 +539,7 @@ impl VkOps {
             p.push(v as u32);
         }
         p.push(accumulate.to_bits());
-        self.dispatch(K_GEMM_CM_F16, &p, ceil_div(n, 64), ceil_div(m, 128), 1, (m * n * k) as f64);
+        self.dispatch(K_GEMM_CM_F16, &p, ceil_div(n, 128), ceil_div(m, 128), 1, (m * n * k) as f64);
     }
 
     /// Run head-width-64 attention from `t` frames on on `attention_rows64`.

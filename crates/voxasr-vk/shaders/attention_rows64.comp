@@ -1,0 +1,80 @@
+#version 460
+#include "common.glsl"
+// Multi-head attention for head width 64 (the plain kernels' interface):
+// one query row per invocation, 64 rows of one head per workgroup. Keys and
+// values come through shared memory in blocks of 32, which every lane reads
+// at the same address (a broadcast); the softmax is online, per row, in
+// registers, so no lane waits on another between blocks. Scores are scaled
+// by 1/8 = 1/sqrt(64) on the queries (exact: a power of two).
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uvec2 qkv; uvec2 o; uint t; uint heads; uint dk; uint masked; uint future; } p;
+
+shared vec4 ks[32][16];
+shared vec4 vs[32][16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint i0 = gl_WorkGroupID.x * 64u;
+    uint i = i0 + tid;
+    uint h = gl_WorkGroupID.y;
+    uint d = p.heads * 64u;
+    uint stride = 3u * d;
+    FBuf QKV = FBuf(p.qkv);
+    bool live = i < p.t;
+    vec4 q[16];
+    for (uint e = 0u; e < 16u; e++) {
+        uint b = i * stride + h * 64u + 4u * e;
+        q[e] = live ? vec4(QKV.v[b], QKV.v[b + 1u], QKV.v[b + 2u], QKV.v[b + 3u]) * 0.125 : vec4(0.0);
+    }
+    uint hi = p.masked != 0u ? min(p.t, i + p.future + 1u) : p.t;
+    uint last = min(p.t, i0 + 64u) - 1u;
+    uint jstop = p.masked != 0u ? min(p.t, last + p.future + 1u) : p.t;
+    float m = -1e30;
+    float l = 0.0;
+    vec4 acc[16];
+    for (uint e = 0u; e < 16u; e++) acc[e] = vec4(0.0);
+    for (uint j0 = 0u; j0 < jstop; j0 += 32u) {
+        barrier();
+        for (uint x = tid; x < 512u; x += 64u) {
+            uint j = x >> 4u;
+            uint e = x & 15u;
+            bool in_t = j0 + j < p.t;
+            uint b = (j0 + j) * stride + h * 64u + 4u * e;
+            ks[j][e] = in_t ? vec4(QKV.v[b + d], QKV.v[b + d + 1u], QKV.v[b + d + 2u], QKV.v[b + d + 3u]) : vec4(0.0);
+            vs[j][e] = in_t ? vec4(QKV.v[b + 2u * d], QKV.v[b + 2u * d + 1u], QKV.v[b + 2u * d + 2u], QKV.v[b + 2u * d + 3u]) : vec4(0.0);
+        }
+        barrier();
+        float s[32];
+        float bm = m;
+        for (uint jj = 0u; jj < 32u; jj++) {
+            vec4 a = vec4(0.0);
+            for (uint e = 0u; e < 16u; e++) a = fma(q[e], ks[jj][e], a);
+            float v = (a.x + a.y) + (a.z + a.w);
+            v = j0 + jj < hi ? v : -1e30;
+            s[jj] = v;
+            bm = max(bm, v);
+        }
+        float corr = exp(m - bm);
+        l *= corr;
+        for (uint e = 0u; e < 16u; e++) acc[e] *= corr;
+        m = bm;
+        for (uint jj = 0u; jj < 32u; jj++) {
+            if (s[jj] > -1e29) {
+                float w = exp(s[jj] - m);
+                l += w;
+                for (uint e = 0u; e < 16u; e++) acc[e] = fma(vec4(w), vs[jj][e], acc[e]);
+            }
+        }
+    }
+    if (live) {
+        float inv = 1.0 / l;
+        uint b = i * d + h * 64u;
+        for (uint e = 0u; e < 16u; e++) {
+            vec4 r = acc[e] * inv;
+            FBuf(p.o).v[b + 4u * e] = r.x;
+            FBuf(p.o).v[b + 4u * e + 1u] = r.y;
+            FBuf(p.o).v[b + 4u * e + 2u] = r.z;
+            FBuf(p.o).v[b + 4u * e + 3u] = r.w;
+        }
+    }
+}

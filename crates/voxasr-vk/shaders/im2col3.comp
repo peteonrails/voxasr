@@ -1,0 +1,18 @@
+#version 460
+#include "common.glsl"
+// The im2col of a 3-tap 1-D conv with padding 1: x is [t_in][c], y is
+// [t_out][c * 3] with y[t][ch * 3 + k] = x[t * stride + k - 1][ch], 0 outside.
+// One invocation per input value and tap: reads are coalesced along ch.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 x; uvec2 y; uint t_in; uint c; uint stride; uint t_out; } p;
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    if (ch >= p.c || t >= p.t_out) return;
+    for (uint k = 0u; k < 3u; k++) {
+        uint src = t * p.stride + k;
+        float v = 0.0;
+        if (src >= 1u && src - 1u < p.t_in) v = FBuf(p.x).v[(src - 1u) * p.c + ch];
+        FBuf(p.y).v[t * 3u * p.c + ch * 3u + k] = v;
+    }
+}

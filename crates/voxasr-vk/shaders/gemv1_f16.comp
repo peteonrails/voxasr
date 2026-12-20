@@ -1,0 +1,63 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+// One activation row times F16 weights: y[n] (= or +=) act(sum_k x[k] *
+// W[n][k] + bias[n]), in one dispatch with no split-K reduce (the
+// decoder's products). The row is staged in shared memory; 8 outputs of 32
+// lanes per workgroup stream the weights, 16 halves per lane per step, and
+// each output's sum is reduced in clusters of 8 lanes, then in shared
+// memory. Push constants as gemm.glsl (M = 1, no split); flags bit 4 is
+// GELU (x * sigmoid(2y), as the act kernel). K a multiple of 16, at most 5120.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4Buf { uvec4 v[]; };
+layout(push_constant) uniform P {
+    uvec2 a; uvec2 b; uvec2 c; uvec2 bias;
+    uint M; uint N; uint K; uint flags;
+    uint lda; uint ldb; uint ldc; uint kchunk;
+    float alpha;
+    uvec2 bscale;
+} p;
+shared vec4 xs[1280];
+shared float red[32];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    F4Buf X = F4Buf(p.a);
+    uint k4 = p.K / 4u;
+    for (uint i = tid; i < k4; i += 256u) xs[i] = X.v[i];
+    barrier();
+    uint n = gl_WorkGroupID.x * 8u + (tid >> 5u);
+    uint lane = tid & 31u;
+    float acc = 0.0;
+    if (n < p.N) {
+        U4Buf W = U4Buf(p.b);
+        uint row = (n * p.ldb) >> 3u;
+        for (uint k = 16u * lane; k < p.K; k += 512u) {
+            uvec4 w0 = W.v[row + (k >> 3u)];
+            uvec4 w1 = W.v[row + (k >> 3u) + 1u];
+            uint q = k >> 2u;
+            vec4 a0 = vec4(unpackHalf2x16(w0.x), unpackHalf2x16(w0.y));
+            vec4 a1 = vec4(unpackHalf2x16(w0.z), unpackHalf2x16(w0.w));
+            vec4 a2 = vec4(unpackHalf2x16(w1.x), unpackHalf2x16(w1.y));
+            vec4 a3 = vec4(unpackHalf2x16(w1.z), unpackHalf2x16(w1.w));
+            acc += dot(a0, xs[q]) + dot(a1, xs[q + 1u]) + dot(a2, xs[q + 2u]) + dot(a3, xs[q + 3u]);
+        }
+    }
+    acc = subgroupClusteredAdd(acc, 8u);
+    if ((tid & 7u) == 0u) red[tid >> 3u] = acc;
+    barrier();
+    if (lane != 0u || n >= p.N) return;
+    uint r0 = tid >> 3u;
+    float v = red[r0] + red[r0 + 1u] + red[r0 + 2u] + red[r0 + 3u];
+    if ((p.flags & 1u) != 0u) v += FBuf(p.bias).v[n];
+    uint act = (p.flags >> 1u) & 3u;
+    if ((p.flags & 16u) != 0u) v = v / (1.0 + exp(-(((v * v) * 0.044715 + 1.0) * v) * 1.5957691));
+    else if (act == 1u) v = max(v, 0.0);
+    else if (act == 2u) v = silu(v);
+    else if (act == 3u) v = sigm(v);
+    FBuf C = FBuf(p.c);
+    if ((p.flags & 8u) != 0u) C.v[n] += p.alpha * v;
+    else C.v[n] = v;
+}

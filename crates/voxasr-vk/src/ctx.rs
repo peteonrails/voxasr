@@ -31,7 +31,7 @@ pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
 // The profiler keeps per-kernel sums in arrays of 64.
 const _: () = assert!(KERNEL_NAMES.len() <= 64);
 
-pub const KERNEL_NAMES: [&str; 51] = [
+pub const KERNEL_NAMES: [&str; 55] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -83,9 +83,13 @@ pub const KERNEL_NAMES: [&str; 51] = [
     "quant_q8i",
     "gemm_big4_q8i",
     "gemm_big4_q4ki",
+    "add",
+    "im2col3",
+    "attention_rows64",
+    "gemv1_f16",
 ];
 
-const SPIRV: [&[u8]; 51] = [
+const SPIRV: [&[u8]; 55] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -137,6 +141,10 @@ const SPIRV: [&[u8]; 51] = [
     include_bytes!("../spv/quant_q8i.spv"),
     include_bytes!("../spv/gemm_big4_q8i.spv"),
     include_bytes!("../spv/gemm_big4_q4ki.spv"),
+    include_bytes!("../spv/add.spv"),
+    include_bytes!("../spv/im2col3.spv"),
+    include_bytes!("../spv/attention_rows64.spv"),
+    include_bytes!("../spv/gemv1_f16.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;

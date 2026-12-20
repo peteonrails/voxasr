@@ -47,3 +47,6 @@ pub mod sortformer;
 pub mod tdt;
 pub mod v8;
 pub mod wav;
+pub mod whisper;
+pub mod whisper_decode;
+pub mod whisper_mel;

@@ -15,9 +15,12 @@ pub mod diarize;
 pub mod pool;
 pub mod runtime;
 pub mod source;
+pub mod whisper;
 
 pub use diarize::{DiarUpdate, DiarizeMode, DiarizeParams, DiarizeStream, Preset, Turn};
 pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Embedder, Error, KernelChoice, Model, ModelInfo, Runtime, RuntimeOptions, Session, Timings, Transcript};
 pub use voxasr_core::ops::EngineError;
 pub use voxasr_core::parakeet::Word;
+pub use whisper::{WhisperSession, WhisperTimings};
+pub use voxasr_core::{whisper as whisper_model, whisper_decode, whisper_mel};
 pub use voxasr_x86::{detect as cpu_features, Features as CpuFeatures};

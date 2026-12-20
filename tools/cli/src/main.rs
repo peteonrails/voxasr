@@ -32,6 +32,7 @@
 //! Nth GPU submission.
 
 mod diarize;
+mod whisper;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -598,6 +599,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|a| a == "diarize").unwrap_or(false) {
         return diarize::main(&args[2..]);
+    }
+    if args.get(1).map(|a| a == "whisper").unwrap_or(false) {
+        return whisper::main(&args[2..]);
     }
     if args.get(1).map(|a| a == "embed").unwrap_or(false) {
         return embed_main(&args[2..]);

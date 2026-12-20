@@ -1092,6 +1092,71 @@ impl Ops for CpuOps {
         self.note("activate", t0);
     }
 
+    fn copy(&mut self, src: Buf, dst: Buf, n: usize) -> Result<(), EngineError> {
+        if src.len < n || dst.len < n {
+            return Err(EngineError::Failed(String::from("copy: too long")));
+        }
+        if src.id == dst.id {
+            self.bufs[src.id as usize].copy_within(src.off..src.off + n, dst.off);
+            return Ok(());
+        }
+        let o = self.take(dst);
+        let mut o = o;
+        o[dst.off..dst.off + n].copy_from_slice(&self.bufs[src.id as usize][src.off..src.off + n]);
+        self.give(dst, o);
+        Ok(())
+    }
+
+    fn add(&mut self, x: Buf, out: Buf, n: usize) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && x.len >= n && out.len >= n, "add: shapes");
+        let par = self.par.clone();
+        let parts = self.parts(n, n);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + n];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + n], 1, n, parts, &|first, chunk| {
+                for (i, v) in chunk.iter_mut().enumerate() {
+                    *v += xs[first + i];
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("add", t0);
+    }
+
+    fn im2col_k3(&mut self, x: Buf, out: Buf, t_in: usize, c: usize, stride: usize) {
+        let t0 = self.clock();
+        let t_out = (t_in - 1) / stride + 1;
+        assert!(x.id != out.id && crate::extents::fits(x.len, t_in, c) && crate::extents::fits(out.len, t_out, 3 * c), "im2col_k3: shapes");
+        let par = self.par.clone();
+        let parts = self.parts(t_out, t_out * c * 3);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + t_in * c];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t_out * 3 * c], 3 * c, t_out, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(3 * c).enumerate() {
+                    let t = first + r;
+                    for k in 0..3 {
+                        let src = t * stride + k;
+                        if src >= 1 && src - 1 < t_in {
+                            let xr = &xs[(src - 1) * c..src * c];
+                            for ch in 0..c {
+                                row[ch * 3 + k] = xr[ch];
+                            }
+                        } else {
+                            for ch in 0..c {
+                                row[ch * 3 + k] = 0.0;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("im2col_k3", t0);
+    }
+
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
         let t0 = self.clock();
         let c = w.rows;

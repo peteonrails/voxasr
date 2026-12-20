@@ -434,6 +434,14 @@ fn mask(n: usize) -> __mmask16 {
     }
 }
 
+#[inline(always)]
+unsafe fn gelu16(x: __m512) -> __m512 {
+    use voxasr_core::kernels::{GELU_A, GELU_C2};
+    let c = |v: f32| _mm512_set1_ps(v);
+    let t = _mm512_mul_ps(_mm512_mul_ps(_mm512_add_ps(_mm512_mul_ps(_mm512_mul_ps(x, x), c(GELU_A)), c(1.0)), x), c(GELU_C2));
+    _mm512_div_ps(x, _mm512_add_ps(c(1.0), exp16(_mm512_sub_ps(_mm512_setzero_ps(), t))))
+}
+
 fn epilogue(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &mut [f32]) {
     let n = dst.len();
     assert!(src.len() >= n && bias.map(|b| b.len() >= n).unwrap_or(true), "epilogue: shapes");
@@ -442,6 +450,7 @@ fn epilogue(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &
         Act::Relu => 1,
         Act::Silu => 2,
         Act::Sigmoid => 3,
+        Act::Gelu => 4,
     };
     unsafe { epilogue_k(src.as_ptr(), bias.map(|b| b.as_ptr()).unwrap_or(std::ptr::null()), a, accumulate, dst.as_mut_ptr(), n) }
 }
@@ -460,6 +469,7 @@ unsafe fn epilogue_k(src: *const f32, bias: *const f32, act: u32, accumulate: f3
             1 => _mm512_max_ps(v, _mm512_setzero_ps()),
             2 => silu16(v),
             3 => sigmoid16(v),
+            4 => gelu16(v),
             _ => v,
         };
         if accumulate != 0.0 {

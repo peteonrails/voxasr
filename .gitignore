@@ -3,3 +3,8 @@ tools/reftool/target/
 *.log
 bench/parity/
 target-next/
+models-cache/
+tools/whisperref/target-*/
+bench/whisper/parity/
+bench/whisper/logs/
+target-dev/

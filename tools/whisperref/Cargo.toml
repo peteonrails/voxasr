@@ -1,0 +1,17 @@
+[package]
+name = "whisperref"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The Whisper reference: whisper-rs exactly as voxtype pins it (0.16.0 over
+# whisper-rs-sys 0.15.0, whisper.cpp 1.8.3), with voxtype's FullParams.
+[dependencies]
+whisper-rs = { version = "=0.16.0", features = ["raw-api"] }
+whisper-rs-sys = "=0.15.0"
+voxasr-core = { path = "../../crates/voxasr-core" }
+
+[features]
+vulkan = ["whisper-rs/vulkan"]
+
+[workspace]

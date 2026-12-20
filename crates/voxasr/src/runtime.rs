@@ -199,7 +199,12 @@ impl Runtime {
         self.par.clone()
     }
 
-    fn instance(&self) -> Result<Arc<Instance>, String> {
+    /// The pool that packs weights at load.
+    pub(crate) fn load_parallel(&self) -> Arc<dyn Parallel> {
+        self.load_par.clone()
+    }
+
+    pub(crate) fn instance(&self) -> Result<Arc<Instance>, String> {
         let mut g = match self.instance.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -241,6 +246,9 @@ impl Runtime {
     /// `host_decoder`: on a GPU, also keep the TDT head on the host so a
     /// session can decode on the CPU (for --compare).
     pub fn load_with(&self, path: &str, choice: &Choice, host_decoder: bool) -> Result<Arc<Model>, Error> {
+        if crate::whisper::is_ggml_bin(path) {
+            return self.load_whisper(path, choice);
+        }
         let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
         let tl = Instant::now();
         {
@@ -324,7 +332,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) => {}
+                Def::Ecapa(_) | Def::Whisper(_) => {}
             }
         }
         let mel = match &def {
@@ -332,6 +340,7 @@ impl Runtime {
             Def::Sortformer(s) => &s.mel,
             Def::Cohere(c) => &c.mel,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
+            Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
         let frontend = Frontend::new(MelConfig {
             sample_rate: mel.sample_rate,
@@ -454,6 +463,7 @@ pub(crate) enum Def {
     Sortformer(Sortformer),
     Cohere(Cohere),
     Ecapa(Ecapa),
+    Whisper(voxasr_core::whisper::Whisper),
 }
 
 // One per model or session: the size difference costs nothing.
@@ -477,7 +487,7 @@ pub(crate) enum Backend {
 /// weights are read once, so the weights should be the ones that spill. The
 /// reserve is freed just before the session's arena is allocated, which
 /// then takes its place.
-fn arena_reserve() -> u64 {
+pub(crate) fn arena_reserve() -> u64 {
     std::env::var("VOXASR_VK_ARENA_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128) << 20
 }
 
@@ -509,6 +519,12 @@ impl Drop for Trim {
 }
 
 impl Model {
+    /// A model from its parts, with no mel frontend (models that compute
+    /// their own features).
+    pub(crate) fn assemble(device: String, info: ModelInfo, model_id: u64, def: Def, backend: Backend, rt: &Runtime) -> Arc<Model> {
+        Arc::new(Model { device, info, model_id, def, frontend: None, backend, ks: rt.kernels(), par: rt.parallel(), host_decoder: false, _trim: Trim })
+    }
+
     /// Free the VRAM set aside at load (see `arena_reserve`): called just
     /// before a session or stream allocates its arena, which takes its place.
     pub(crate) fn release_reserve(&self) {
@@ -589,6 +605,7 @@ impl Model {
             Def::Parakeet(_) | Def::Cohere(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
+            Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
         }
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),

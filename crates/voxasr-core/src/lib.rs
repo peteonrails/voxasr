@@ -28,6 +28,7 @@
     clippy::unwrap_or_default
 )]
 
+pub mod cohere;
 pub mod conformer;
 pub mod diarize;
 pub mod cpu;

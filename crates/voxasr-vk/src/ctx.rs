@@ -25,7 +25,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use voxasr_core::ops::EngineError;
 
-pub const KERNEL_NAMES: [&str; 42] = [
+// The profiler keeps per-kernel sums in arrays of 64.
+const _: () = assert!(KERNEL_NAMES.len() <= 64);
+
+pub const KERNEL_NAMES: [&str; 48] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -68,9 +71,15 @@ pub const KERNEL_NAMES: [&str; 42] = [
     "gemm_small64_q6k",
     "gemm_big4_q6k",
     "quant_q8k",
+    "mha",
+    "mha_combine",
+    "attention_flash160",
+    "gemv1_q8",
+    "gemv1_q4k",
+    "gemv1_q6k",
 ];
 
-const SPIRV: [&[u8]; 42] = [
+const SPIRV: [&[u8]; 48] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -113,6 +122,12 @@ const SPIRV: [&[u8]; 42] = [
     include_bytes!("../spv/gemm_small64_q6k.spv"),
     include_bytes!("../spv/gemm_big4_q6k.spv"),
     include_bytes!("../spv/quant_q8k.spv"),
+    include_bytes!("../spv/mha.spv"),
+    include_bytes!("../spv/mha_combine.spv"),
+    include_bytes!("../spv/attention_flash160.spv"),
+    include_bytes!("../spv/gemv1_q8.spv"),
+    include_bytes!("../spv/gemv1_q4k.spv"),
+    include_bytes!("../spv/gemv1_q6k.spv"),
 ];
 
 const PUSH_BYTES: u32 = 128;
@@ -573,8 +588,8 @@ pub struct Stream {
     queries: vk::QueryPool,
     prof_pool: vk::QueryPool,
     prof_kernels: Vec<u32>,
-    prof_ns: [u64; 32],
-    prof_calls: [u64; 32],
+    prof_ns: [u64; 64],
+    prof_calls: [u64; 64],
     recording: bool,
     /// Work recorded in the open batch, for the fence timeout.
     batch_macs: f64,
@@ -616,8 +631,8 @@ impl Stream {
             queries: vk::QueryPool::null(),
             prof_pool: vk::QueryPool::null(),
             prof_kernels: Vec::new(),
-            prof_ns: [0; 32],
-            prof_calls: [0; 32],
+            prof_ns: [0; 64],
+            prof_calls: [0; 64],
             recording: false,
             batch_macs: 0.0,
             batch_dispatches: 0,
@@ -965,8 +980,8 @@ impl Stream {
             if unsafe { d.get_query_pool_results(self.prof_pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.is_ok() {
                 for (i, k) in self.prof_kernels.iter().enumerate() {
                     let dt = (ts[i + 1].wrapping_sub(ts[i]) as f64 * self.ctx.ts_period) as u64;
-                    self.prof_ns[*k as usize & 31] += dt;
-                    self.prof_calls[*k as usize & 31] += 1;
+                    self.prof_ns[*k as usize & 63] += dt;
+                    self.prof_calls[*k as usize & 63] += 1;
                 }
             }
         }
@@ -1042,13 +1057,13 @@ impl Stream {
     }
 
     /// Per-kernel GPU ns and calls since the last call (VOXVK_PROFILE=1).
-    pub fn take_kernel_times(&mut self) -> Option<([u64; 32], [u64; 32])> {
+    pub fn take_kernel_times(&mut self) -> Option<([u64; 64], [u64; 64])> {
         if !self.profiling() {
             return None;
         }
         let r = (self.prof_ns, self.prof_calls);
-        self.prof_ns = [0; 32];
-        self.prof_calls = [0; 32];
+        self.prof_ns = [0; 64];
+        self.prof_calls = [0; 64];
         Some(r)
     }
 }

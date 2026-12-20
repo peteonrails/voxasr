@@ -22,7 +22,8 @@ use crate::pool::Pool;
 use crate::source::MmapSource;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
-use voxasr_core::conformer::{encoder_len, rel_positions, Plan};
+use voxasr_core::cohere::{self, Cohere, DecPlan};
+use voxasr_core::conformer::{encoder_len, rel_positions, Plan, Positions};
 use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
 use voxasr_core::ecapa::{self, Ecapa};
 use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
@@ -265,6 +266,7 @@ impl Runtime {
                 let def = match arch(&g)? {
                     Arch::Parakeet => Def::Parakeet(parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -304,6 +306,7 @@ impl Runtime {
                         (Def::Parakeet(def), Some(dec))
                     }
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -320,12 +323,14 @@ impl Runtime {
             match &mut def {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
+                Def::Cohere(c) => c.encoder.att_window = w,
                 Def::Ecapa(_) => {}
             }
         }
         let mel = match &def {
             Def::Parakeet(p) => &p.mel,
             Def::Sortformer(s) => &s.mel,
+            Def::Cohere(c) => &c.mel,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
         };
         let frontend = Frontend::new(MelConfig {
@@ -340,6 +345,15 @@ impl Runtime {
             normalize: mel.normalize,
         })
         .map_err(Error::Model)?;
+        let mut frontend = frontend;
+        // VOXASR_COHERE_PROMPT=id,id,...: another decoder prompt (experiments).
+        if let (Def::Cohere(c), Ok(p)) = (&mut def, std::env::var("VOXASR_COHERE_PROMPT")) {
+            c.prompt = p.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        }
+        if let Def::Cohere(c) = &def {
+            frontend.pad_frame = true;
+            frontend.set_tables(c.mel_filters.as_deref(), c.mel_window.as_deref()).map_err(Error::Model)?;
+        }
         // The CPU path always keeps the host head: it decodes there.
         let host_decoder = host_decoder || matches!(backend, Backend::Cpu(_));
         if trace {
@@ -399,6 +413,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
         architecture: g.get_str("general.architecture").unwrap_or("?").to_string(),
         head: match g.get_str("general.architecture") {
             Ok("sortformer") => String::from("diarizer"),
+            Ok("cohere_asr") => String::from("transformer"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
         },
         tensors: g.tensors.len(),
@@ -417,6 +432,7 @@ fn host_decode_env() -> bool {
 enum Arch {
     Parakeet,
     Sortformer,
+    Cohere,
     Ecapa,
 }
 
@@ -424,6 +440,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
     match g.get_str("general.architecture").map_err(Error::Model)? {
         "parakeet" => Ok(Arch::Parakeet),
         "sortformer" => Ok(Arch::Sortformer),
+        "cohere_asr" => Ok(Arch::Cohere),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
     }
@@ -435,6 +452,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
 pub(crate) enum Def {
     Parakeet(Parakeet),
     Sortformer(Sortformer),
+    Cohere(Cohere),
     Ecapa(Ecapa),
 }
 
@@ -568,7 +586,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) => {}
+            Def::Parakeet(_) | Def::Cohere(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
         }
@@ -576,12 +594,19 @@ impl Model {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
             Backend::Vk { ctx, weights, dec, .. } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
-                let Some(dec) = dec else { return Err(Error::Model(String::from("no decoder weights"))) };
-                let st = VkTdtState::new(dec, &mut v)?;
-                SessionOps::Vk(v, st)
+                if let Def::Cohere(_) = self.def {
+                    SessionOps::Vk(v, None)
+                } else {
+                    let Some(dec) = dec else { return Err(Error::Model(String::from("no decoder weights"))) };
+                    let st = VkTdtState::new(dec, &mut v)?;
+                    SessionOps::Vk(v, Some(st))
+                }
             }
         };
-        let state = self.parakeet().head.state();
+        let state = match &self.def {
+            Def::Parakeet(p) => p.head.state(),
+            _ => DecodeState::default(),
+        };
         Ok(Session {
             ops,
             model: self.clone(),
@@ -592,6 +617,7 @@ impl Model {
             pos_table: Vec::new(),
             proj_host: Vec::new(),
             state,
+            co: None,
         })
     }
 }
@@ -600,7 +626,8 @@ impl Model {
 #[allow(clippy::large_enum_variant)]
 enum SessionOps {
     Cpu(CpuOps),
-    Vk(VkOps, VkTdtState),
+    /// The GPU TDT decoder's state, on Parakeet models.
+    Vk(VkOps, Option<VkTdtState>),
 }
 
 impl SessionOps {
@@ -627,6 +654,14 @@ pub struct Session {
     pos_table: Vec<f32>,
     proj_host: Vec<f32>,
     state: DecodeState,
+    /// The decoder's buffers and scratch, on Cohere models.
+    co: Option<CohereState>,
+}
+
+struct CohereState {
+    dec: DecPlan,
+    logits: Vec<f32>,
+    host: Vec<f32>,
 }
 
 impl Session {
@@ -643,6 +678,9 @@ impl Session {
     }
 
     fn ensure(&mut self, n_mel: usize) -> Result<(), Error> {
+        if let Def::Cohere(_) = self.model.def {
+            return self.ensure_cohere(n_mel);
+        }
         if let Some(p) = &self.plan {
             if p.cap_mel >= n_mel {
                 return Ok(());
@@ -688,8 +726,132 @@ impl Session {
         Ok(())
     }
 
+    /// Size the encoder and decoder buffers of a Cohere model for `n_mel` frames.
+    fn ensure_cohere(&mut self, n_mel: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel >= n_mel {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena);
+            self.co = None;
+        }
+        let cap = n_mel + n_mel / 4 + 64;
+        let model = self.model.clone();
+        let Def::Cohere(c) = &model.def else { unreachable!() };
+        let t = encoder_len(cap);
+        let n_mels = c.mel.n_mels;
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging((cap * n_mels * 4) as u64)?;
+        }
+        model.release_reserve();
+        let ops = self.ops.ops();
+        let plan = c.encoder.plan(ops, cap)?;
+        let d = c.encoder.d_model;
+        self.pos_table = vec![0.0f32; (2 * t - 1) * d];
+        rel_positions(t, d, &mut self.pos_table);
+        let r = (|| -> Result<DecPlan, EngineError> {
+            ops.write(plan.pos_in, &self.pos_table)?;
+            c.plan_decoder(ops, plan.arena, t, c.prompt.len())
+        })();
+        let dec = match r {
+            Ok(dec) => dec,
+            Err(e) => {
+                ops.arena_free(plan.arena);
+                return Err(e.into());
+            }
+        };
+        self.mel_host = vec![0.0f32; cap * n_mels];
+        self.co = Some(CohereState { dec, logits: Vec::new(), host: Vec::new() });
+        self.plan = Some(plan);
+        Ok(())
+    }
+
+    fn transcribe_cohere(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::Cohere(c) = &model.def else { unreachable!() };
+        let n_mel = model.frontend().n_frames(pcm.len());
+        if n_mel < 9 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure(n_mel)?;
+        let n_mels = c.mel.n_mels;
+        model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        let mel_ms = ms(t0);
+        let t1 = Instant::now();
+        let d = c.encoder.d_model;
+        let t = encoder_len(n_mel);
+        let cap_t = (self.pos_table.len() / d).div_ceil(2);
+        let (Some(plan), Some(co)) = (&self.plan, &mut self.co) else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let ops = self.ops.ops();
+        ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
+        let (t_out, out) = c.encoder.run(ops, plan, plan.pos_in.view((cap_t - t) * d), n_mel);
+        c.queue_cross(ops, &co.dec, out, t_out);
+        ops.flush()?;
+        let encode_ms = ms(t1);
+        let t2 = Instant::now();
+        let tokens = c.greedy(ops, &co.dec, t_out, &mut co.logits, &mut co.host)?;
+        let text = cohere::detokenize(&c.vocab, &tokens);
+        let decode_ms = ms(t2);
+        Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
+
+    /// Debug hook (Cohere): run the encoder on `pcm` and return each
+    /// stage's output, read back after it ran: the subsampling, every
+    /// conformer layer, and the projection to the decoder width.
+    pub fn trace_encoder(&mut self, pcm: &[f32]) -> Result<Vec<(String, Vec<f32>)>, Error> {
+        let model = self.model.clone();
+        let Def::Cohere(c) = &model.def else {
+            return Err(Error::Model(String::from("trace_encoder: Cohere models only")));
+        };
+        let n_mel = model.frontend().n_frames(pcm.len());
+        if n_mel < 9 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure(n_mel)?;
+        let n_mels = c.mel.n_mels;
+        model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        let d = c.encoder.d_model;
+        let t = encoder_len(n_mel);
+        let cap_t = (self.pos_table.len() / d).div_ceil(2);
+        let (Some(plan), Some(co)) = (&self.plan, &mut self.co) else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let ops = self.ops.ops();
+        ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
+        let t_out = c.encoder.subsample(ops, plan, n_mel);
+        let mut out: Vec<(String, Vec<f32>)> = Vec::new();
+        let mut v = vec![0.0f32; t_out * d];
+        ops.read(plan.x, &mut v)?;
+        out.push((String::from("subsampling"), v));
+        let mut err: Option<EngineError> = None;
+        let pos = Positions::Table(plan.pos_in.view((cap_t - t) * d));
+        let last = c.encoder.layers_each(ops, plan, pos, t_out, &mut |ops, li, b| {
+            let mut v = vec![0.0f32; t_out * d];
+            if let Err(e) = ops.read(b, &mut v) {
+                err.get_or_insert(e);
+            }
+            out.push((format!("layer {}", li), v));
+        });
+        if let Some(e) = err {
+            return Err(e.into());
+        }
+        c.queue_cross(ops, &co.dec, last, t_out);
+        let mut v = vec![0.0f32; t_out * c.d];
+        ops.read(co.dec.enc, &mut v)?;
+        out.push((String::from("projection"), v));
+        Ok(out)
+    }
+
     /// Transcribe mono samples in [-1, 1] at the model's sample rate (16 kHz).
     pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        if let Def::Cohere(_) = self.model.def {
+            return self.transcribe_cohere(pcm);
+        }
         let t0 = Instant::now();
         let model = self.model.clone();
         let m = model.parakeet();
@@ -733,7 +895,7 @@ impl Session {
             // The encoder batch is still open: the first decoder window joins
             // it, so the whole encoder plus the first step is one submit.
             match (&mut self.ops, &model.backend) {
-                (SessionOps::Vk(v, st), Backend::Vk { dec: Some(dec), .. }) => {
+                (SessionOps::Vk(v, Some(st)), Backend::Vk { dec: Some(dec), .. }) => {
                     let mut src = st.source(dec, v, enc_proj, t);
                     let h = &m.head;
                     let tokens = voxasr_core::tdt::greedy(&mut src, t, h.blank, &h.durations, h.max_symbols);

@@ -6,6 +6,8 @@
 //!   voxasr --selftest [--device vulkan:N]          every op on every kernel set and the
 //!                                                  GPU, against the portable reference
 //!   voxasr --compare <model.gguf> <audio.wav>...   run CPU and GPU, compare encoder outputs
+//!   voxasr --compare-layers <model.gguf> <wav>...  (Cohere) CPU vs GPU after every encoder
+//!                                                  stage, then both transcripts
 //!   voxasr --bench-ops [--device D]                time each op at encoder sizes
 //!   voxasr --reload N <model.gguf> <audio.wav>     load, transcribe and drop N times;
 //!                                                  report RSS, open files and VRAM
@@ -173,6 +175,42 @@ fn selftest_all(rt: &Runtime, choice: &Choice, threads: usize) {
 fn read_wav(path: &str) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| die(format!("{}: {}", path, e)));
     voxasr::wav::parse(&bytes).unwrap_or_else(|e| die(format!("{}: {}", path, e)))
+}
+
+/// CPU against GPU after every encoder stage of a Cohere model (each
+/// stage's max relative error), then both transcripts.
+fn compare_layers(rt: &Runtime, files: &[String]) {
+    let cpu = rt.load(&files[0], &Choice::Cpu).unwrap_or_else(|e| die(e));
+    let gpu = rt.load(&files[0], &Choice::Vulkan(None)).unwrap_or_else(|e| die(e));
+    let mut cs = cpu.session().unwrap_or_else(|e| die(e));
+    let mut gs = gpu.session().unwrap_or_else(|e| die(e));
+    println!("compare-layers: {} vs {}", cpu.device, gpu.device);
+    let mut bad = false;
+    for f in &files[1..] {
+        let pcm = read_wav(f);
+        let a = cs.trace_encoder(&pcm).unwrap_or_else(|e| die(e));
+        let b = gs.trace_encoder(&pcm).unwrap_or_else(|e| die(e));
+        let mut worst = 0.0f32;
+        let mut line = String::new();
+        for ((name, x), (_, y)) in a.iter().zip(b.iter()) {
+            let e = selftest::rel_err(x, y);
+            worst = if e.is_nan() { f32::INFINITY } else { worst.max(e) };
+            if name == "subsampling" || name == "projection" || name.ends_with('0') || name == "layer 47" {
+                line.push_str(&format!(" {}={:.1e}", name.replace("layer ", "L"), e));
+            }
+        }
+        let ta = cs.transcribe(&pcm).unwrap_or_else(|e| die(e));
+        let tb = gs.transcribe(&pcm).unwrap_or_else(|e| die(e));
+        let same = ta.text == tb.text;
+        bad |= !same || worst.partial_cmp(&1e-2) != Some(std::cmp::Ordering::Less);
+        println!("  {}: {} stages, worst {:.2e};{}; transcripts {}", f, a.len(), worst, line, if same { "identical" } else { "DIFFER" });
+        if !same {
+            println!("    cpu: {}\n    gpu: {}", ta.text, tb.text);
+        }
+    }
+    if bad {
+        std::process::exit(1);
+    }
 }
 
 fn compare(rt: &Runtime, files: &[String]) {
@@ -559,6 +597,7 @@ fn main() {
             "--selftest" => mode = "selftest",
             "--bench-ops" => mode = "bench",
             "--compare" => mode = "compare",
+            "--compare-layers" => mode = "compare-layers",
             "--inspect" => mode = "inspect",
             "--vram-ballast" => mode = "ballast",
             "--reload" => {
@@ -638,6 +677,7 @@ fn main() {
     let _ = MODEL_PATH.set(files[0].clone());
     match mode {
         "compare" => return compare(&rt, &files),
+        "compare-layers" => return compare_layers(&rt, &files),
         "reload" => return reload_loop(&rt, &choice, reload, &files[0], &files[1]),
         _ => {}
     }

@@ -151,6 +151,14 @@ pub trait Ops {
     }
     /// Runs all queued work, then copies `out.len()` values from the start of `b`.
     fn read(&mut self, b: Buf, out: &mut [f32]) -> Result<(), EngineError>;
+    /// Runs all queued work, then the index of the first largest of the
+    /// first `n` values of `x` (NaN never wins). `x` must hold `n + 1`
+    /// values (a GPU kernel may read one past).
+    fn argmax(&mut self, x: Buf, n: usize) -> Result<usize, EngineError> {
+        let mut v = vec![0.0f32; n];
+        self.read(x, &mut v)?;
+        Ok(argmax(&v))
+    }
 
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32);
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32);
@@ -172,6 +180,15 @@ pub trait Ops {
     /// [t][d]. Query i attends to every key j, or with `future = Some(f)`
     /// only to keys j <= i + f (NeMo's `diag` mask; 0 is causal).
     fn attention(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, future: Option<usize>);
+    /// Multi-head scaled dot-product attention of `rows` queries over `n_kv`
+    /// keys (the Transformer decoder's self- and cross-attention), without
+    /// the output projection. Query `r`, head `h` is `q[r * q_stride + h *
+    /// dk ..]`; key and value `j` of head `h` are `k[j * kv_stride + h * dk
+    /// ..]` and `v[j * kv_stride + h * dk ..]` (k and v may be views of one
+    /// buffer); out is [rows][heads * dk]. Scores are scaled by 1/sqrt(dk).
+    /// With `causal = Some(p0)`, query r sits at position p0 + r and attends
+    /// keys j <= p0 + r; with `None`, every key.
+    fn mha(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, dk: usize, causal: Option<usize>);
     /// out[i] = act(x[i]) for the first `n` values.
     fn activate(&mut self, x: Buf, out: Buf, n: usize, act: Act);
     /// 3x3, stride 2, padding 1 conv from one input channel to `c` channels,
@@ -189,6 +206,19 @@ pub trait Ops {
     fn take_profile(&mut self) -> String {
         String::new()
     }
+}
+
+/// The index of the first largest value (NaN never wins).
+pub fn argmax(v: &[f32]) -> usize {
+    let mut best = 0;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &x) in v.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = i;
+        }
+    }
+    best
 }
 
 /// Output length of a 3-wide, stride-2, padding-1 conv.

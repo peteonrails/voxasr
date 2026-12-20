@@ -1,0 +1,8 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#define B_Q8 1
+#define QA 1
+#include "common.glsl"
+#include "gemv_q.glsl"

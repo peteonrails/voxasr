@@ -246,6 +246,35 @@ Turn { t0_ms, t1_ms, slot, p, open }   slot 0.. in order of first speech
   it is lost (`Model::is_lost`; on the CPU if need be), make a new stream,
   `restore` the last snapshot and feed the audio since it again.
 
+### K-quants (Q4_K, Q6_K)
+
+Q4_K_M files mix Q4_K (most matrices), Q8_0 and F16, and Cohere's ties its
+head to a Q6_K embedding. On the CPU a K-quant matrix is repacked once into
+16-column panels per 256-value super-block (scales, mins and quants laid out
+for `vpdpbusd` / `vpmaddubsw`, Q4_K's nibbles kept packed) and multiplied
+against activations quantized as ggml's Q8_K (per row and 256 values); each
+super-block's dot product is an exact integer sum, followed by one (Q6_K) or
+two (Q4_K) multiply-adds, so the kernel sets agree to the bit (the portable
+set up to its unfused multiply-add). On Vulkan Q4_K is read in place from
+the file's blocks (bulk-uploaded like F16) and Q6_K is repacked at load to
+int8 values with an f32 scale per 16; activations are Q8_K-quantized in a
+pass of their own and the GEMM/GEMV shaders dequantize the weights.
+
+### Cohere Transcribe (encoder-decoder)
+
+`general.architecture = cohere_asr`: the FastConformer encoder (`conformer.rs`
+with biases, 48 x 1280), a projection to 1024, and an 8-layer pre-LN
+Transformer decoder decoded greedily. The decoder is written against `Ops`
+like everything else: per layer the self-attention keys and values are
+cached in a buffer of `max_seq` rows (the step's K/V product writes straight
+into its row), the cross-attention keys and values are computed once per
+clip, and attention is a new coarse op, `mha` (queries over a separate
+key/value buffer, causal from a position or not). The prompt runs as one
+pass of P rows; every later token is one pass of one row whose only
+readback is the next token: `Ops::argmax` (on Vulkan a kernel and an 8-byte
+copy in the same submission). Embedding rows are looked up on the host from
+the file's bytes (the same matrix is the head on the device).
+
 ## 3. Proofs
 
 The Rattle build and its proofs (the `extents` contracts, the engine's

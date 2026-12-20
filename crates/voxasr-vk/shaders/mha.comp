@@ -1,0 +1,88 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+// Multi-head attention of separate queries, keys and values (a Transformer
+// decoder's self- and cross-attention), split over keys: workgroup (r, h,
+// s) takes query row r, head h and keys [s * chunk, (s + 1) * chunk) of
+// those it attends (j < hi; hi = n_kv, or p0 + r + 1 when causal), and
+// writes its softmax partial (max m, sum l, unnormalized sum acc of V) to
+// `part`; mha_combine merges the splits. With one split it writes the
+// output directly. score_j = q_r . k_j / sqrt(dk). Query r of head h is
+// q[r * qs + h * dk ..]; key / value j of head h is k[j * kvs + h * dk ..] /
+// v[j * kvs + h * dk ..]. 16 groups of 8 lanes score one key each per
+// round; one thread per output dimension sums V.
+const uint MAXC = 256u;
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uvec2 q; uvec2 k; uvec2 v; uvec2 o; uvec2 part; uint qs; uint kvs; uint nkv; uint heads; uint dk; uint causal; uint p0; uint chunk; } p;
+
+shared float sc[MAXC];
+shared float qv[256];
+shared float red[128];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint s = gl_WorkGroupID.z;
+    uint splits = gl_NumWorkGroups.z;
+    uint tid = gl_LocalInvocationID.x;
+    uint d = p.heads * p.dk;
+    FBuf Q = FBuf(p.q);
+    FBuf K = FBuf(p.k);
+    FBuf V = FBuf(p.v);
+    for (uint e = tid; e < p.dk; e += 128u) qv[e] = Q.v[r * p.qs + h * p.dk + e];
+    barrier();
+    uint hi = p.causal != 0u ? min(p.nkv, p.p0 + r + 1u) : p.nkv;
+    uint j0 = s * p.chunk;
+    uint j1 = min(hi, j0 + p.chunk);
+    uint n = j1 > j0 ? j1 - j0 : 0u;
+    float scale = inversesqrt(float(p.dk));
+    uint lane = tid & 7u;
+    uint group = tid >> 3u;
+    for (uint i = group; i < n; i += 16u) {
+        uint kb = (j0 + i) * p.kvs + h * p.dk;
+        float x = 0.0;
+        for (uint e = lane; e < p.dk; e += 8u) x = fma(qv[e], K.v[kb + e], x);
+        x = subgroupClusteredAdd(x, 8u);
+        if (lane == 0u) sc[i] = x * scale;
+    }
+    barrier();
+    float mx = -1e30;
+    for (uint i = tid; i < n; i += 128u) mx = max(mx, sc[i]);
+    red[tid] = mx;
+    barrier();
+    for (uint w = 64u; w > 0u; w >>= 1u) {
+        if (tid < w) red[tid] = max(red[tid], red[tid + w]);
+        barrier();
+    }
+    mx = red[0];
+    barrier();
+    float total = 0.0;
+    for (uint i = tid; i < n; i += 128u) {
+        float e = exp(sc[i] - mx);
+        sc[i] = e;
+        total += e;
+    }
+    red[tid] = total;
+    barrier();
+    for (uint w = 64u; w > 0u; w >>= 1u) {
+        if (tid < w) red[tid] += red[tid + w];
+        barrier();
+    }
+    total = red[0];
+    FBuf O = FBuf(p.o);
+    FBuf PT = FBuf(p.part);
+    uint pb = ((r * p.heads + h) * splits + s) * (p.dk + 2u);
+    if (splits > 1u && tid == 0u) {
+        PT.v[pb] = n > 0u ? mx : -1e30;
+        PT.v[pb + 1u] = total;
+    }
+    for (uint e = tid; e < p.dk; e += 128u) {
+        float acc = 0.0;
+        uint vb = h * p.dk + e;
+        for (uint i = 0u; i < n; i++) acc = fma(sc[i], V.v[(j0 + i) * p.kvs + vb], acc);
+        if (splits > 1u) PT.v[pb + 2u + e] = acc;
+        else O.v[r * d + h * p.dk + e] = acc / total;
+    }
+}

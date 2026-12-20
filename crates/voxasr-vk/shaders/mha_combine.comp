@@ -1,0 +1,27 @@
+#version 460
+#include "common.glsl"
+// Merge mha's key splits: workgroup (r, h), one thread per output
+// dimension: m = max_s m_s, out = sum_s e^(m_s - m) acc_s / sum_s e^(m_s - m) l_s.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uvec2 part; uvec2 o; uint heads; uint dk; uint splits; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    FBuf PT = FBuf(p.part);
+    uint base = (r * p.heads + h) * p.splits * (p.dk + 2u);
+    float m = -1e30;
+    for (uint s = 0u; s < p.splits; s++) m = max(m, PT.v[base + s * (p.dk + 2u)]);
+    float l = 0.0;
+    for (uint s = 0u; s < p.splits; s++) {
+        uint b = base + s * (p.dk + 2u);
+        l += exp(PT.v[b] - m) * PT.v[b + 1u];
+    }
+    for (uint e = gl_LocalInvocationID.x; e < p.dk; e += 128u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < p.splits; s++) {
+            uint b = base + s * (p.dk + 2u);
+            acc += exp(PT.v[b] - m) * PT.v[b + 2u + e];
+        }
+        FBuf(p.o).v[r * p.heads * p.dk + h * p.dk + e] = acc / l;
+    }
+}

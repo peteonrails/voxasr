@@ -182,7 +182,17 @@ pub fn build_weights(s: &mut dyn WeightSink, with_q8: bool) -> Result<TestWeight
             w.push(s.weight_kquant(&[&bytes], n, k, if q6 { crate::ops::DType::Q6K } else { crate::ops::DType::Q4K })?);
             w.push(s.weight_f32(&deq, n, k)?);
         }
+        // 20, 21: Q4_K 1000 x 1024 and Q6_K 520 x 2048 (one-row GPU kernels
+        // take K in whole 1024s).
+        for (q6, n, k) in [(false, 1000usize, 1024usize), (true, 520, 2048)] {
+            let (bytes, _) = random_kquant(&mut rng, n, k, q6);
+            w.push(s.weight_kquant(&[&bytes], n, k, if q6 { crate::ops::DType::Q6K } else { crate::ops::DType::Q4K })?);
+        }
     }
+    // Attention biases u, v for 8 heads of 160 (Cohere's encoder), after
+    // the optional weights so their indices depend on `with_q8`.
+    w.push(s.weight_f32(&rng.fill(1280, 0.1), 8, 160)?);
+    w.push(s.weight_f32(&rng.fill(1280, 0.1), 8, 160)?);
     Ok(TestWeights { w })
 }
 
@@ -256,6 +266,17 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
                 out.push((format!("matmul {} m={}", tag, m), r, 3e-3));
                 let r = case(ops, &x, m * n, &mut |o, i, r| o.matmul(i, &w[wi + 1], (!q6).then_some(&w[4]), r, m, Act::None, 0.0))?;
                 out.push((format!("matmul {} dequantized m={}", tag, m), r, 1e-3));
+            }
+        }
+    }
+    for (wi, n, k, tag) in [(20usize, 1000usize, 1024usize, "q4_k"), (21, 520, 2048, "q6_k")] {
+        for &m in [1usize, 2].iter() {
+            let mut x = rng.fill(m * k, 1.0);
+            x[k / 3] = 25.0;
+            if w.len() > 23 {
+                let b = (wi == 20).then_some(&w[4]);
+                let r = case(ops, &x, m * n, &mut |o, i, r| o.matmul(i, &w[wi], b, r, m, Act::Relu, 0.0))?;
+                out.push((format!("matmul {} k={} relu m={}", tag, k, m), r, 3e-3));
             }
         }
     }
@@ -341,6 +362,56 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
         })();
         ops.arena_free(a);
         out.push((format!("rel_attention dk=64 t={} window={}", t, window), r?, 1e-3));
+    }
+    // Cohere's encoder: 8 heads of 160.
+    let (u160, v160) = (&w[w.len() - 2], &w[w.len() - 1]);
+    for &(t, window) in [(61usize, 0usize), (130, 0), (376, 0), (455, 64)].iter() {
+        let d = 1280;
+        let qkv = rng.fill(t * 3 * d, 1.0);
+        let pos = rng.fill((2 * t - 1) * d, 1.0);
+        let a = ops.arena_create();
+        let r = (|| {
+            let q = ops.buffer(a, t * 3 * d)?;
+            let p = ops.buffer(a, (2 * t - 1) * d)?;
+            let o = ops.buffer(a, t * d)?;
+            ops.write(q, &qkv)?;
+            ops.write(p, &pos)?;
+            ops.rel_attention(q, p, u160, v160, o, t, 8, 160, window);
+            ops.flush()?;
+            let mut r = vec![0.0f32; t * d];
+            ops.read(o, &mut r)?;
+            Ok(r)
+        })();
+        ops.arena_free(a);
+        out.push((format!("rel_attention dk=160 t={} window={}", t, window), r?, 1e-3));
+    }
+    // The decoder's attention: queries over a key/value buffer [n][2d] (k
+    // then v), causal from a position or over every key; one row and a
+    // prompt's worth, one key split and several.
+    for &(rows, n_kv, causal) in [(1usize, 1usize, Some(0usize)), (9, 9, Some(0)), (1, 40, Some(39)), (1, 376, None), (9, 376, None), (3, 700, None), (2, 1100, Some(1098))].iter() {
+        let (heads, dk) = (8, 128);
+        let d = heads * dk;
+        let qv = rng.fill(rows * d, 1.5);
+        let kv = rng.fill(n_kv * 2 * d, 1.5);
+        let a = ops.arena_create();
+        let r = (|| {
+            let q = ops.buffer(a, rows * d)?;
+            let c = ops.buffer(a, n_kv * 2 * d)?;
+            let o = ops.buffer(a, rows * d)?;
+            ops.write(q, &qv)?;
+            ops.write(c, &kv)?;
+            ops.mha(q, d, c, c.view(d), 2 * d, o, rows, n_kv, heads, dk, causal);
+            ops.flush()?;
+            let mut r = vec![0.0f32; rows * d];
+            ops.read(o, &mut r)?;
+            Ok(r)
+        })();
+        ops.arena_free(a);
+        let name = match causal {
+            Some(p0) => format!("mha rows={} keys={} causal from {}", rows, n_kv, p0),
+            None => format!("mha rows={} keys={}", rows, n_kv),
+        };
+        out.push((name, r?, 1e-3));
     }
     for (act, name) in [(Act::Relu, "relu"), (Act::Sigmoid, "sigmoid"), (Act::Silu, "silu")] {
         let mut x = rng.fill(4099, 8.0);

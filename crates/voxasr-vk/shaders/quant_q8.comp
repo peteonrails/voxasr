@@ -1,23 +1,25 @@
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #include "common.glsl"
 // Activations of a Q8_0 product, quantized as ggml does before its integer
 // dot products: per row and block of 32 values, d = max|x| / 127 (kept as
 // f16), q = roundEven(x * 127 / max|x|) in [-127, 127]; written back as q * d, so the
-// f32 GEMMs that follow see exactly the quantized values.
+// f32 GEMMs that follow see exactly the quantized values. Four values per
+// lane, eight lanes per block (a clustered max), so loads coalesce.
 layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
 layout(push_constant) uniform P { uvec2 x; uvec2 y; uint M; uint K; } p;
 void main() {
-    uint b = gl_GlobalInvocationID.x;
-    uint nb = p.K / 32u;
-    if (b >= p.M * nb) return;
-    uint m = b / nb;
-    uint at = m * p.K + (b - m * nb) * 32u;
-    FBuf X = FBuf(p.x);
-    FBuf Y = FBuf(p.y);
-    float amax = 0.0;
-    for (uint i = 0u; i < 32u; i++) amax = max(amax, abs(X.v[at + i]));
+    uint g = gl_GlobalInvocationID.x;
+    bool live = g < p.M * p.K / 4u;
+    vec4 v = live ? F4Buf(p.x).v[g] : vec4(0.0);
+    vec4 a = abs(v);
+    float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+    if (!live) return;
     float d = amax / 127.0;
     float id = amax != 0.0 ? 127.0 / amax : 0.0;
     float dh = unpackHalf2x16(packHalf2x16(vec2(d, 0.0))).x;
-    for (uint i = 0u; i < 32u; i++) Y.v[at + i] = clamp(roundEven(X.v[at + i] * id), -127.0, 127.0) * dh;
+    F4Buf(p.y).v[g] = clamp(roundEven(v * id), -127.0, 127.0) * dh;
 }

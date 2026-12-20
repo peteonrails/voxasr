@@ -1,0 +1,7 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+const uint DK = 160u;
+#include "attention_flash.glsl"

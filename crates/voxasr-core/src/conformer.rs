@@ -269,6 +269,12 @@ impl Encoder {
     /// As `layers`, with the positions given either as the table (projected
     /// per layer here) or already projected for `cap_t` frames.
     pub fn layers_with(&self, ops: &mut dyn Ops, plan: &Plan, pos: Positions, t: usize) -> Buf {
+        self.layers_each(ops, plan, pos, t, &mut |_, _, _| {})
+    }
+
+    /// As `layers_with`, calling `after(ops, layer, output)` once each
+    /// layer is queued (for tracing a backend layer by layer).
+    pub fn layers_each(&self, ops: &mut dyn Ops, plan: &Plan, pos: Positions, t: usize, after: &mut dyn FnMut(&mut dyn Ops, usize, Buf)) -> Buf {
         let d = self.d_model;
         let dk = d / self.heads;
         let eps = 1e-5;
@@ -308,6 +314,7 @@ impl Encoder {
             let tmp = cur;
             cur = other;
             other = tmp;
+            after(ops, li, cur);
             li += 1;
         }
         cur

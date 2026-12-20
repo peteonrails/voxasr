@@ -57,6 +57,17 @@ const K_REPACK_Q8: u32 = 30;
 const K_GEMM_Q4K: u32 = 31;
 const K_GEMM_Q6K: u32 = 36;
 const K_QUANT_Q8K: u32 = 41;
+const K_MHA: u32 = 42;
+const K_MHA_COMBINE: u32 = 43;
+const K_ATTENTION_FLASH160: u32 = 44;
+/// One-row products with the activation quantized in the workgroup: Q8_0, Q4_K, Q6_K.
+const K_GEMV1_Q8: u32 = 45;
+const K_GEMV1_Q4K: u32 = 46;
+const K_GEMV1_Q6K: u32 = 47;
+/// Longest K the one-row products take (their shared activation row).
+const GEMV1_MAX_K: usize = 4096;
+/// Most keys `mha` takes (its score array).
+pub const MHA_MAX_KEYS: usize = 4096;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -386,6 +397,10 @@ pub struct VkOps {
     scratch: Option<Buffer>,
     /// Quantized activations for Q8_0 products.
     qscratch: Option<Buffer>,
+    /// `argmax`'s result (two floats).
+    argbuf: Option<Buffer>,
+    /// `mha`'s per-split partials.
+    mhascratch: Option<Buffer>,
     /// The first failure while recording, returned by the next flush or read.
     error: Option<EngineError>,
     pub gpu_ns: i64,
@@ -408,6 +423,8 @@ impl VkOps {
             arenas: Vec::new(),
             scratch: None,
             qscratch: None,
+            argbuf: None,
+            mhascratch: None,
             error: None,
             gpu_ns: 0,
             dispatches: 0,
@@ -598,6 +615,44 @@ impl Ops for VkOps {
             Act::Silu => 4,
             Act::Sigmoid => 6,
         };
+        // One row against quantized weights: one dispatch that quantizes
+        // the row in the workgroup (as the passes below would) and reduces
+        // each output's K without a split.
+        let gemv = match w.dtype {
+            DType::Q8_0 => Some(K_GEMV1_Q8),
+            DType::Q4K if self.kq_act == 2 => Some(K_GEMV1_Q4K),
+            DType::Q6K if self.kq_act == 2 => Some(K_GEMV1_Q6K),
+            _ => None,
+        };
+        // Q8_0 rows in steps of 32 values; Q8_K's reduction walks whole 1024s.
+        let qblock = if w.dtype == DType::Q8_0 { 32 } else { 1024 };
+        if let (1, Some(kernel)) = (m, gemv) {
+            if k <= GEMV1_MAX_K && k.is_multiple_of(qblock) && self.baddr(x).is_multiple_of(16) {
+                let mut p: Vec<u32> = Vec::with_capacity(22);
+                push_addr(&mut p, self.baddr(x));
+                push_addr(&mut p, self.waddr(w));
+                push_addr(&mut p, self.baddr(out));
+                match bias {
+                    Some(b) => {
+                        flags |= 1;
+                        push_addr(&mut p, self.waddr(b));
+                    }
+                    None => push_addr(&mut p, 0),
+                }
+                if accumulate != 0.0 {
+                    flags |= 8;
+                }
+                for v in [1, n, k, flags as usize, k, k, n, k] {
+                    p.push(v as u32);
+                }
+                p.push(accumulate.to_bits());
+                p.push(0);
+                let sa = self.wscale(w);
+                push_addr(&mut p, sa);
+                self.dispatch(kernel, &p, ceil_div(n, 8), 1, 1, (n * k) as f64);
+                return;
+            }
+        }
         // Q8_0: the activations are quantized first, as ggml does (on the
         // CPU and in its Vulkan integer-dot paths), and the GEMM reads those.
         let mut xaddr = self.baddr(x);
@@ -607,8 +662,8 @@ impl Ops for VkOps {
             return;
         }
         let quant_kernel = match w.dtype {
-            DType::Q8_0 => Some((K_QUANT_Q8, 32usize, 256usize)),
-            DType::Q4K | DType::Q6K if self.kq_act == 1 => Some((K_QUANT_Q8, 32, 256)),
+            DType::Q8_0 => Some((K_QUANT_Q8, 4usize, 256usize)),
+            DType::Q4K | DType::Q6K if self.kq_act == 1 => Some((K_QUANT_Q8, 4, 256)),
             DType::Q4K | DType::Q6K if self.kq_act == 2 => Some((K_QUANT_Q8K, 256, 64)),
             _ => None,
         };
@@ -844,6 +899,8 @@ impl Ops for VkOps {
         let macs = (3 * t * span * d) as f64;
         if dk == 128 && t >= FLASH_T {
             self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1, macs);
+        } else if dk == 160 && t >= FLASH_T {
+            self.dispatch(K_ATTENTION_FLASH160, &p, ceil_div(t, 6), heads as u32, 1, macs);
         } else if dk == 64 && t >= FLASH_T {
             self.dispatch(K_ATTENTION_FLASH64, &p, ceil_div(t, 16), heads as u32, 1, macs);
         } else {
@@ -875,6 +932,94 @@ impl Ops for VkOps {
             self.dispatch(K_ATTENTION_PLAIN_FLASH, &p, ceil_div(t, 32), heads as u32, 1, (2 * t * t * d) as f64);
         } else {
             self.dispatch(K_ATTENTION_PLAIN, &p, t as u32, heads as u32, 1, (2 * t * t * d) as f64);
+        }
+    }
+
+    fn argmax(&mut self, x: Buf, n: usize) -> Result<usize, EngineError> {
+        if x.len < n + 1 || n == 0 {
+            return Err(EngineError::Failed(String::from("argmax: bad shape")));
+        }
+        if self.argbuf.is_none() {
+            if self.stream.recording() {
+                self.flush()?;
+            }
+            self.argbuf = Some(self.ctx.buffer(16, false)?);
+        }
+        let ra = self.argbuf.as_ref().map(|b| b.addr).unwrap_or(0);
+        let mut p: Vec<u32> = Vec::with_capacity(7);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, ra);
+        p.push(n as u32);
+        p.push(n as u32);
+        p.push(0);
+        self.dispatch(K_ARGMAX, &p, 1, 1, 1, n as f64);
+        let at = self.decode_staging();
+        let r = match self.argbuf.as_ref() {
+            Some(b) => self.stream.copy(true, b, 0, at, 8),
+            None => Err(EngineError::Failed(String::from("argmax: no buffer"))),
+        };
+        self.keep(r);
+        self.flush()?;
+        let mut res = [0.0f32; 2];
+        self.stage_read(at, &mut res)?;
+        Ok(res[0] as usize)
+    }
+
+    fn mha(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, dk: usize, causal: Option<usize>) {
+        let d = heads * dk;
+        let need = |b: Buf, n: usize, stride: usize| n == 0 || b.len >= (n - 1) * stride + d;
+        if n_kv == 0 || n_kv > MHA_MAX_KEYS || dk > 256 || rows == 0 {
+            self.keep(Err(EngineError::Unsupported(format!("mha over {} keys (at most {}), head width {}", n_kv, MHA_MAX_KEYS, dk))));
+            return;
+        }
+        if !(need(q, rows, q_stride) && need(k, n_kv, kv_stride) && need(v, n_kv, kv_stride) && voxasr_core::extents::fits(out.len, rows, d) && causal.is_none_or(|p0| p0 + rows <= n_kv)) {
+            self.keep(Err(EngineError::Failed(String::from("mha: bad shape"))));
+            return;
+        }
+        // Split the keys so even one row keeps the GPU busy: about 8 splits
+        // of 32 to 256 keys (mha.comp's score array), merged by mha_combine.
+        let chunk = n_kv.div_ceil(8).clamp(32, 256).div_ceil(16) * 16;
+        let splits = n_kv.div_ceil(chunk);
+        let need = (rows * heads * splits * (dk + 2) * 4) as u64;
+        if splits > 1 && self.mhascratch.as_ref().map(|s| s.size < need).unwrap_or(true) {
+            if self.stream.recording() {
+                if let Err(e) = self.flush() {
+                    self.keep(Err(e));
+                    return;
+                }
+            }
+            match self.ctx.buffer(need.max(1 << 20), false) {
+                Ok(b) => self.mhascratch = Some(b),
+                Err(e) => {
+                    self.keep(Err(e));
+                    return;
+                }
+            }
+        }
+        let part = if splits > 1 { self.mhascratch.as_ref().map(|s| s.addr).unwrap_or(0) } else { 0 };
+        let mut p: Vec<u32> = Vec::with_capacity(18);
+        push_addr(&mut p, self.baddr(q));
+        push_addr(&mut p, self.baddr(k));
+        push_addr(&mut p, self.baddr(v));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, part);
+        p.push(q_stride as u32);
+        p.push(kv_stride as u32);
+        p.push(n_kv as u32);
+        p.push(heads as u32);
+        p.push(dk as u32);
+        p.push(causal.is_some() as u32);
+        p.push(causal.unwrap_or(0) as u32);
+        p.push(chunk as u32);
+        self.dispatch(K_MHA, &p, rows as u32, heads as u32, splits as u32, (2 * rows * n_kv * d) as f64);
+        if splits > 1 {
+            let mut c: Vec<u32> = Vec::with_capacity(7);
+            push_addr(&mut c, part);
+            push_addr(&mut c, self.baddr(out));
+            c.push(heads as u32);
+            c.push(dk as u32);
+            c.push(splits as u32);
+            self.dispatch(K_MHA_COMBINE, &c, rows as u32, heads as u32, 1, (rows * d * splits) as f64);
         }
     }
 

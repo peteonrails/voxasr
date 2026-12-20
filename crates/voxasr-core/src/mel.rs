@@ -26,6 +26,11 @@ pub struct MelConfig {
 
 pub struct Frontend {
     pub cfg: MelConfig,
+    /// Keep the centered STFT's last frame as padding: `n / hop + 1`
+    /// frames, statistics over the `n / hop` valid ones, the last frame set
+    /// to 0 (NeMo's pad value) after normalization. Cohere's reference
+    /// behaviour (measured); Parakeet's drops the frame.
+    pub pad_frame: bool,
     window: Vec<f64>,   // n_fft long, the win_length Hann centered
     filters: Vec<f32>,  // [n_mels][n_bins]
     n_bins: usize,
@@ -143,40 +148,77 @@ impl Frontend {
             bitrev[i] = r;
             i += 1;
         }
-        let mut band_lo = vec![0usize; n_mels];
-        let mut band_hi = vec![0usize; n_mels];
-        let mut m = 0;
-        while m < n_mels {
-            let mut lo = n_bins;
-            let mut hi = 0;
-            let mut b = 0;
-            while b < n_bins {
-                if filters[m * n_bins + b] != 0.0 {
-                    if b < lo {
-                        lo = b;
-                    }
-                    hi = b + 1;
-                }
-                b += 1;
-            }
-            if lo > hi {
-                lo = hi;
-            }
-            band_lo[m] = lo;
-            band_hi[m] = hi;
-            m += 1;
-        }
-        Ok(Frontend { cfg, window, filters, n_bins, band_lo, band_hi, cos_tab, sin_tab, bitrev })
+        let (band_lo, band_hi) = bands(&filters, n_mels, n_bins);
+        Ok(Frontend { cfg, pad_frame: false, window, filters, n_bins, band_lo, band_hi, cos_tab, sin_tab, bitrev })
     }
 
+    /// Use a model's own tables instead of the computed ones: `filters`
+    /// `[n_mels][n_bins]` and/or the `win_length`-long `window` (centered in
+    /// n_fft). Cohere's file carries both; its filterbank is the computed
+    /// one rounded to bfloat16, as the checkpoint stored it.
+    pub fn set_tables(&mut self, filters: Option<&[f32]>, window: Option<&[f32]>) -> Result<(), String> {
+        let (n_mels, n_bins, n_fft, wl) = (self.cfg.n_mels, self.n_bins, self.cfg.n_fft, self.cfg.win_length);
+        if let Some(f) = filters {
+            if f.len() != n_mels * n_bins {
+                return Err(String::from("mel: filterbank has the wrong shape"));
+            }
+            self.filters = f.to_vec();
+            let (lo, hi) = bands(&self.filters, n_mels, n_bins);
+            self.band_lo = lo;
+            self.band_hi = hi;
+        }
+        if let Some(w) = window {
+            if w.len() != wl {
+                return Err(String::from("mel: window has the wrong length"));
+            }
+            let off = (n_fft - wl) / 2;
+            self.window = vec![0.0f64; n_fft];
+            for i in 0..wl {
+                self.window[off + i] = w[i] as f64;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Nonzero bin range [lo, hi) of each filter.
+fn bands(filters: &[f32], n_mels: usize, n_bins: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut band_lo = vec![0usize; n_mels];
+    let mut band_hi = vec![0usize; n_mels];
+    let mut m = 0;
+    while m < n_mels {
+        let mut lo = n_bins;
+        let mut hi = 0;
+        let mut b = 0;
+        while b < n_bins {
+            if filters[m * n_bins + b] != 0.0 {
+                if b < lo {
+                    lo = b;
+                }
+                hi = b + 1;
+            }
+            b += 1;
+        }
+        if lo > hi {
+            lo = hi;
+        }
+        band_lo[m] = lo;
+        band_hi[m] = hi;
+        m += 1;
+    }
+    (band_lo, band_hi)
+}
+
+impl Frontend {
     /// Number of feature frames for `n_samples` of audio (centered STFT).
     ///
     /// The centered STFT has `n / hop + 1` frames; the last one, which only
     /// reaches into the padding past the audio, is dropped, as
-    /// transcribe.cpp 0.5.2 does (measured: transcripts of audio cut mid-word
-    /// match only without it).
+    /// transcribe.cpp 0.5.2 does for Parakeet (measured: transcripts of audio
+    /// cut mid-word match only without it). With `pad_frame` it is kept as
+    /// padding.
     pub fn n_frames(&self, n_samples: usize) -> usize {
-        n_samples / self.cfg.hop
+        n_samples / self.cfg.hop + self.pad_frame as usize
     }
 
     fn fft(&self, re: &mut [f64], im: &mut [f64]) {
@@ -302,28 +344,30 @@ impl Frontend {
         if !self.cfg.normalize {
             return;
         }
+        // Statistics over the valid frames; a padding frame (`pad_frame`) is 0.
+        let valid = (n / self.cfg.hop).min(frames);
         // Per-feature normalization (unbiased std, +1e-5 on the std).
         let mut m = 0;
         while m < n_mels {
             let mut mean = 0.0f64;
             let mut t = 0;
-            while t < frames {
+            while t < valid {
                 mean += out[t * n_mels + m] as f64;
                 t += 1;
             }
-            mean /= frames as f64;
+            mean /= valid.max(1) as f64;
             let mut var = 0.0f64;
             let mut t = 0;
-            while t < frames {
+            while t < valid {
                 let d = (out[t * n_mels + m] as f64) - mean;
                 var += d * d;
                 t += 1;
             }
-            let denom = if frames > 1 { (frames - 1) as f64 } else { 1.0 };
+            let denom = if valid > 1 { (valid - 1) as f64 } else { 1.0 };
             let std = (var / denom).sqrt() + 1e-5;
             let mut t = 0;
             while t < frames {
-                let v = ((out[t * n_mels + m] as f64) - mean) / std;
+                let v = if t < valid { ((out[t * n_mels + m] as f64) - mean) / std } else { 0.0 };
                 out[t * n_mels + m] = v as f32;
                 t += 1;
             }

@@ -1037,6 +1037,44 @@ impl Ops for CpuOps {
         self.note("attention", t0);
     }
 
+    fn mha(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, dk: usize, causal: Option<usize>) {
+        let t0 = self.clock();
+        let d = heads * dk;
+        let need = |b: Buf, n: usize, stride: usize| n == 0 || b.len >= (n - 1) * stride + d;
+        assert!(out.id != q.id && out.id != k.id && out.id != v.id, "mha: in place");
+        assert!(need(q, rows, q_stride) && need(k, n_kv, kv_stride) && need(v, n_kv, kv_stride) && crate::extents::fits(out.len, rows, d), "mha: shapes");
+        assert!(causal.is_none_or(|p0| p0 + rows <= n_kv), "mha: causal rows past the keys");
+        let ks = self.ks;
+        let par = self.par.clone();
+        let mut o = self.take(out);
+        {
+            let qs = &self.bufs[q.id as usize][q.off..];
+            let kb = &self.bufs[k.id as usize][k.off..];
+            let vb = &self.bufs[v.id as usize][v.off..];
+            let units = rows * heads;
+            let slots = Slots::new(&mut o[out.off..out.off + rows * d], &vec![dk; units]);
+            let one = |u: usize| {
+                let Some(dst) = slots.take(u) else { return };
+                let (r, h) = (u / heads, u % heads);
+                let hi = match causal {
+                    Some(p0) => p0 + r + 1,
+                    None => n_kv,
+                };
+                mha_row(ks, &qs[r * q_stride + h * dk..r * q_stride + (h + 1) * dk], kb, vb, kv_stride, h * dk, hi, dst);
+            };
+            // Small (a decoder step): a pool round costs more than the work.
+            if units * n_kv * dk < (1 << 16) || par.threads() == 1 {
+                for u in 0..units {
+                    one(u);
+                }
+            } else {
+                par.run(units, &one);
+            }
+        }
+        self.give(out, o);
+        self.note("mha", t0);
+    }
+
     fn activate(&mut self, x: Buf, out: Buf, n: usize, act: Act) {
         let t0 = self.clock();
         assert!(x.id != out.id && x.len >= n && out.len >= n, "activate: shapes");
@@ -1179,6 +1217,31 @@ impl Ops for CpuOps {
 #[inline(always)]
 fn mul_acc(ks: &KernelSet, a: &[f32], b: &[f32], y: &mut [f32]) {
     (ks.mul_acc)(a, b, y)
+}
+
+/// One query of one head over keys `[0, hi)`: softmax(q . k_j / sqrt(dk)) . v.
+/// Keys and values of that head start at `off` in each `stride`-long row.
+pub fn mha_row(ks: &KernelSet, q: &[f32], k: &[f32], v: &[f32], stride: usize, off: usize, hi: usize, out: &mut [f32]) {
+    let dk = q.len();
+    let scale = 1.0 / (dk as f32).sqrt();
+    let mut sc = vec![0.0f32; hi];
+    let mut mx = f32::NEG_INFINITY;
+    for j in 0..hi {
+        let s = (ks.dot)(q, &k[j * stride + off..j * stride + off + dk]) * scale;
+        sc[j] = s;
+        if s > mx {
+            mx = s;
+        }
+    }
+    let total = (ks.exp_sum)(&mut sc, mx);
+    out.fill(0.0);
+    for j in 0..hi {
+        (ks.axpy)(sc[j], &v[j * stride + off..j * stride + off + dk], out);
+    }
+    let inv = 1.0 / total;
+    for e in 0..dk {
+        out[e] *= inv;
+    }
 }
 
 pub fn layer_norm_rows(x: &[f32], rows: usize, cols: usize, gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {

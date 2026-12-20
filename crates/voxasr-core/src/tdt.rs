@@ -160,6 +160,7 @@ pub struct TdtHead {
 }
 
 /// Preallocated decoder state; nothing is allocated per step.
+#[derive(Default)]
 pub struct DecodeState {
     h: Vec<Vec<f32>>,
     c: Vec<Vec<f32>>,

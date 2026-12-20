@@ -1,5 +1,6 @@
-// Body of attention_flash.comp (DK = 128) and attention_flash64.comp
-// (DK = 64). Relative-position attention for long sequences: a workgroup
+// Body of attention_flash.comp (DK = 128), attention_flash64.comp (DK =
+// 64) and attention_flash160.comp (DK = 160; 6 rows, 240 of the 256
+// threads own an output vec4). Relative-position attention for long sequences: a workgroup
 // takes QR = 8 * 128 / DK query rows of one head and walks the keys 32 at a
 // time with an online softmax (running max and sum), so its memory doesn't
 // grow with T and each K and V row it reads serves all QR queries.
@@ -12,6 +13,8 @@ layout(push_constant) uniform P { uvec2 qkv; uvec2 pos; uvec2 u; uvec2 vb; uvec2
 
 const uint QR = 1024u / DK;
 const uint C4 = DK / 4u;
+// Threads that own a query row's output vec4 (all 256 unless DK = 160).
+const uint OWN = QR * C4;
 shared vec4 qu4[QR][C4];
 shared vec4 qv4[QR][C4];
 shared float sc[QR][33];
@@ -26,7 +29,7 @@ void main() {
     uint h4 = (h * DK) >> 2u;
     F4Buf QKV = F4Buf(p.qkv);
     F4Buf POS = F4Buf(p.pos);
-    {
+    if (tid < OWN) {
         uint q = tid / C4;
         uint c = tid % C4;
         uint i = i0 + q;
@@ -68,20 +71,22 @@ void main() {
             if (lane == 0u) sc[q][g] = live ? s * scale : -1e30;
         }
         barrier();
-        float bm = -1e30;
-        for (uint jj = 0u; jj < 32u; jj++) bm = max(bm, sc[oq][jj]);
-        float mn = max(m, bm);
-        float corr = exp(m - mn);
-        l *= corr;
-        acc *= corr;
-        uint jend = min(32u, p.t - j0);
-        for (uint jj = 0u; jj < jend; jj++) {
-            float e = sc[oq][jj] > -1e29 ? exp(sc[oq][jj] - mn) : 0.0;
-            l += e;
-            acc += e * QKV.v[(j0 + jj) * stride4 + 2u * d4 + h4 + oc];
+        if (tid < OWN) {
+            float bm = -1e30;
+            for (uint jj = 0u; jj < 32u; jj++) bm = max(bm, sc[oq][jj]);
+            float mn = max(m, bm);
+            float corr = exp(m - mn);
+            l *= corr;
+            acc *= corr;
+            uint jend = min(32u, p.t - j0);
+            for (uint jj = 0u; jj < jend; jj++) {
+                float e = sc[oq][jj] > -1e29 ? exp(sc[oq][jj] - mn) : 0.0;
+                l += e;
+                acc += e * QKV.v[(j0 + jj) * stride4 + 2u * d4 + h4 + oc];
+            }
+            m = mn;
         }
-        m = mn;
         barrier();
     }
-    if (i0 + oq < p.t) F4Buf(p.o).v[(i0 + oq) * d4 + h4 + oc] = acc / l;
+    if (tid < OWN && i0 + oq < p.t) F4Buf(p.o).v[(i0 + oq) * d4 + h4 + oc] = acc / l;
 }

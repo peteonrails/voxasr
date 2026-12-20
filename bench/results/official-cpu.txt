@@ -1,0 +1,84 @@
+# 2026-12-19T19:49:05-05:00 backend cpu; voxasr fef6712; ref /home/pete/Work/rattle-src/ref-native/target/release/transcribe-ref
+# cpu kernel sets: avx512, avx2, portable (using avx512);vulkan:0  AMD Radeon RX 7800 XT (RADV NAVI32)  [AMD discrete GPU, vendor 0x1002 device 0x747e, 16368 MiB device-local, driver 0x6803002];
+prec  clip          thr |    ref st    vox st  ratio |   ref e2e   vox e2e  ratio | text | zmm, load at start (1/5/15 min)
+#   F16 speech_hello t1 round 1: steady ref 240.7 vox 180.17 | e2e ref [ 679 664 677 647 618 ] vox [ 506 466 509 520 441 ] -> 664 / 506
+#   F16 speech_hello t1 round 2: steady ref 214.5 vox 152.47 | e2e ref [ 573 583 620 597 648 ] vox [ 501 443 464 502 457 ] -> 597 / 464
+#   F16 speech_hello t1 round 3: steady ref 197.9 vox 140.64 | e2e ref [ 612 631 599 578 590 ] vox [ 483 442 439 446 427 ] -> 599 / 442
+F16   speech_hello    1 |  214.5 ms  152.5 ms   0.71 |    599 ms    464 ms   0.77 | yes  | 17336, 21.95 141.08 157.04; ratios st [ 0.75 0.71 0.71 ] e2e [ 0.76 0.78 0.74 ]
+#   F16 speech_hello t8 round 1: steady ref 71.7 vox 68.86 | e2e ref [ 388 433 483 411 391 ] vox [ 310 313 346 306 319 ] -> 411 / 313
+#   F16 speech_hello t8 round 2: steady ref 66.4 vox 68.64 | e2e ref [ 385 418 420 423 420 ] vox [ 322 342 344 348 547 ] -> 420 / 344
+#   F16 speech_hello t8 round 3: steady ref 69.0 vox 69.52 | e2e ref [ 394 413 507 459 457 ] vox [ 296 318 456 482 457 ] -> 457 / 456
+F16   speech_hello    8 |   69.0 ms   68.9 ms   1.00 |    420 ms    344 ms   0.82 | yes  | 17336, 18.12 18.81 52.78; ratios st [ 0.96 1.03 1.01 ] e2e [ 0.76 0.82 1.00 ]
+#   F16 speech_long t1 round 1: steady ref 641.0 vox 526.85 | e2e ref [ 1053 1089 1006 1033 1022 ] vox [ 805 835 993 881 993 ] -> 1033 / 881
+#   F16 speech_long t1 round 2: steady ref 659.7 vox 509.40 | e2e ref [ 1152 1044 1082 1053 981 ] vox [ 991 945 878 853 827 ] -> 1053 / 878
+#   F16 speech_long t1 round 3: steady ref 650.2 vox 506.85 | e2e ref [ 1175 1013 937 1002 1052 ] vox [ 831 809 856 788 1023 ] -> 1013 / 831
+F16   speech_long     1 |  650.2 ms  509.4 ms   0.78 |   1033 ms    878 ms   0.85 | yes  | 17336, 13.00 15.28 39.69; ratios st [ 0.82 0.77 0.78 ] e2e [ 0.85 0.83 0.82 ]
+#   F16 speech_long t8 round 1: steady ref 167.1 vox 183.98 | e2e ref [ 675 557 498 521 583 ] vox [ 695 465 424 444 565 ] -> 557 / 465
+#   F16 speech_long t8 round 2: steady ref 155.8 vox 140.17 | e2e ref [ 758 505 531 517 524 ] vox [ 464 470 419 495 499 ] -> 524 / 470
+#   F16 speech_long t8 round 3: steady ref 162.3 vox 157.73 | e2e ref [ 531 792 543 580 480 ] vox [ 449 463 512 419 459 ] -> 543 / 459
+F16   speech_long     8 |  162.3 ms  157.7 ms   0.97 |    543 ms    465 ms   0.86 | yes  | 17336, 18.57 16.48 32.34; ratios st [ 1.10 0.90 0.97 ] e2e [ 0.83 0.90 0.85 ]
+#   F16 hello16k t1 round 1: steady ref 647.7 vox 580.83 | e2e ref [ 1205 1124 3465 1324 4319 ] vox [ 1106 1136 946 1906 1395 ] -> 1324 / 1136
+#   F16 hello16k t1 round 2: steady ref 741.5 vox 614.02 | e2e ref [ 1383 1211 1393 1353 1287 ] vox [ 1150 1125 1205 1013 947 ] -> 1353 / 1125
+#   F16 hello16k t1 round 3: steady ref 765.4 vox 626.09 | e2e ref [ 1170 1292 1308 1180 1119 ] vox [ 1126 1304 998 1236 1125 ] -> 1180 / 1126
+F16   hello16k        1 |  741.5 ms  614.0 ms   0.83 |   1324 ms   1126 ms   0.85 | yes  | 17336, 16.87 14.94 22.45; ratios st [ 0.90 0.83 0.82 ] e2e [ 0.86 0.83 0.95 ]
+#   F16 hello16k t8 round 1: steady ref 167.7 vox 196.32 | e2e ref [ 686 556 634 1112 637 ] vox [ 535 540 495 538 509 ] -> 637 / 535
+#   F16 hello16k t8 round 2: steady ref 155.7 vox 193.87 | e2e ref [ 620 558 606 568 594 ] vox [ 582 442 758 492 466 ] -> 594 / 492
+#   F16 hello16k t8 round 3: steady ref 167.7 vox 173.87 | e2e ref [ 545 538 579 563 549 ] vox [ 504 414 420 447 405 ] -> 549 / 420
+F16   hello16k        8 |  167.7 ms  193.9 ms   1.16 |    594 ms    492 ms   0.83 | yes  | 17336, 70.33 217.44 179.16; ratios st [ 1.17 1.25 1.04 ] e2e [ 0.84 0.83 0.77 ]
+#   F16 long30 t1 round 1: steady ref 4882.6 vox 3283.13 | e2e ref [ 6068 4828 4834 4989 5005 ] vox [ 4114 4380 3877 3615 3609 ] -> 4989 / 3877
+#   F16 long30 t1 round 2: steady ref 4442.9 vox 3209.58 | e2e ref [ 5190 4130 5635 4970 4888 ] vox [ 3121 3581 3996 3581 3649 ] -> 4970 / 3581
+#   F16 long30 t1 round 3: steady ref 4423.8 vox 3191.29 | e2e ref [ 4751 4681 3755 5834 5262 ] vox [ 3473 3626 3509 3916 3773 ] -> 4751 / 3626
+F16   long30          1 | 4442.9 ms 3209.6 ms   0.72 |   4970 ms   3626 ms   0.73 | yes  | 17336, 26.72 164.79 164.01; ratios st [ 0.67 0.72 0.72 ] e2e [ 0.78 0.72 0.76 ]
+#   F16 long30 t8 round 1: steady ref 645.9 vox 470.53 | e2e ref [ 1313 1302 1295 895 863 ] vox [ 1749 1104 1492 1553 628 ] -> 1295 / 1492
+#   F16 long30 t8 round 2: steady ref 1116.7 vox 486.88 | e2e ref [ 1312 1088 1842 1234 1310 ] vox [ 1400 1214 1287 1404 1417 ] -> 1310 / 1400
+#   F16 long30 t8 round 3: steady ref 1117.4 vox 979.50 | e2e ref [ 1041 1746 1792 857 857 ] vox [ 988 1357 1482 635 643 ] -> 1041 / 988
+F16   long30          8 | 1116.7 ms  486.9 ms   0.44 |   1295 ms   1400 ms   1.08 | yes  | 17336, 27.44 23.92 23.40; ratios st [ 0.73 0.44 0.88 ] e2e [ 1.15 1.07 0.95 ]
+#   F16 long35 t1 round 1: steady ref 4121.6 vox 3204.30 | e2e ref [ 5283 5229 5103 6028 5885 ] vox [ 3785 3854 4517 4541 3859 ] -> 5283 / 3859
+#   F16 long35 t1 round 2: steady ref 4989.8 vox 3993.36 | e2e ref [ 5367 5221 5687 5567 4277 ] vox [ 3606 3628 4038 3776 3435 ] -> 5367 / 3628
+#   F16 long35 t1 round 3: steady ref 4435.7 vox 2529.23 | e2e ref [ 4197 5098 4483 4862 4594 ] vox [ 2748 3893 3046 3634 2771 ] -> 4594 / 3046
+F16   long35          1 | 4435.7 ms 3204.3 ms   0.72 |   5283 ms   3628 ms   0.69 | yes  | 17336, 27.81 26.45 25.82; ratios st [ 0.78 0.80 0.57 ] e2e [ 0.73 0.68 0.66 ]
+#   F16 long35 t8 round 1: steady ref 894.6 vox 464.59 | e2e ref [ 1545 1580 1264 1348 1584 ] vox [ 1479 1437 1160 1059 1174 ] -> 1545 / 1174
+#   F16 long35 t8 round 2: steady ref 995.3 vox 802.04 | e2e ref [ 1838 1523 1467 1418 1487 ] vox [ 1283 1204 853 1059 1183 ] -> 1487 / 1183
+#   F16 long35 t8 round 3: steady ref 1033.3 vox 431.68 | e2e ref [ 877 1485 1366 1320 1317 ] vox [ 612 1157 1190 1308 1145 ] -> 1320 / 1157
+F16   long35          8 |  995.3 ms  464.6 ms   0.47 |   1487 ms   1174 ms   0.79 | yes  | 17336, 8.95 14.52 19.46; ratios st [ 0.52 0.81 0.42 ] e2e [ 0.76 0.80 0.88 ]
+#   Q8_0 speech_hello t1 round 1: steady ref 173.6 vox 70.90 | e2e ref [ 348 343 371 334 344 ] vox [ 194 194 201 204 332 ] -> 344 / 201
+#   Q8_0 speech_hello t1 round 2: steady ref 268.1 vox 154.03 | e2e ref [ 393 336 364 372 396 ] vox [ 347 194 197 237 243 ] -> 372 / 237
+#   Q8_0 speech_hello t1 round 3: steady ref 193.4 vox 75.56 | e2e ref [ 396 401 377 401 369 ] vox [ 229 227 234 239 233 ] -> 396 / 233
+Q8_0  speech_hello    1 |  193.4 ms   75.6 ms   0.39 |    372 ms    233 ms   0.63 | yes  | 17336, 11.58 14.09 16.10; ratios st [ 0.41 0.57 0.39 ] e2e [ 0.58 0.64 0.59 ]
+#   Q8_0 speech_hello t8 round 1: steady ref 56.5 vox 61.61 | e2e ref [ 427 362 325 321 284 ] vox [ 276 323 270 284 272 ] -> 325 / 276
+#   Q8_0 speech_hello t8 round 2: steady ref 36.7 vox 51.84 | e2e ref [ 215 245 229 230 227 ] vox [ 136 167 173 176 180 ] -> 229 / 173
+#   Q8_0 speech_hello t8 round 3: steady ref 44.4 vox 39.02 | e2e ref [ 231 217 234 262 252 ] vox [ 172 183 188 183 182 ] -> 234 / 183
+Q8_0  speech_hello    8 |   44.4 ms   51.8 ms   1.17 |    234 ms    183 ms   0.78 | yes  | 17336, 10.63 13.71 15.93; ratios st [ 1.09 1.41 0.88 ] e2e [ 0.85 0.76 0.78 ]
+#   Q8_0 speech_long t1 round 1: steady ref 703.8 vox 286.11 | e2e ref [ 795 775 778 935 1060 ] vox [ 493 441 590 642 603 ] -> 795 / 590
+#   Q8_0 speech_long t1 round 2: steady ref 585.3 vox 343.30 | e2e ref [ 1010 1104 890 771 797 ] vox [ 447 595 682 475 503 ] -> 890 / 503
+#   Q8_0 speech_long t1 round 3: steady ref 693.5 vox 345.73 | e2e ref [ 755 754 752 758 767 ] vox [ 409 399 399 400 399 ] -> 755 / 399
+Q8_0  speech_long     1 |  693.5 ms  343.3 ms   0.50 |    795 ms    503 ms   0.63 | yes  | 17336, 12.27 13.95 15.97; ratios st [ 0.41 0.59 0.50 ] e2e [ 0.74 0.57 0.53 ]
+#   Q8_0 speech_long t8 round 1: steady ref 102.1 vox 65.69 | e2e ref [ 319 407 504 483 453 ] vox [ 209 212 472 364 292 ] -> 453 / 292
+#   Q8_0 speech_long t8 round 2: steady ref 186.7 vox 112.75 | e2e ref [ 587 411 462 495 328 ] vox [ 311 318 327 333 332 ] -> 462 / 327
+#   Q8_0 speech_long t8 round 3: steady ref 92.5 vox 57.32 | e2e ref [ 292 290 281 271 261 ] vox [ 184 168 164 173 175 ] -> 281 / 173
+Q8_0  speech_long     8 |  102.1 ms   65.7 ms   0.64 |    453 ms    292 ms   0.64 | yes  | 17336, 10.87 13.36 15.68; ratios st [ 0.64 0.60 0.62 ] e2e [ 0.64 0.71 0.62 ]
+#   Q8_0 hello16k t1 round 1: steady ref 610.9 vox 396.24 | e2e ref [ 1105 791 829 837 843 ] vox [ 660 577 460 460 563 ] -> 837 / 563
+#   Q8_0 hello16k t1 round 2: steady ref 803.5 vox 378.02 | e2e ref [ 762 817 774 886 1160 ] vox [ 418 435 417 582 647 ] -> 817 / 435
+#   Q8_0 hello16k t1 round 3: steady ref 614.4 vox 360.52 | e2e ref [ 982 1073 1039 786 769 ] vox [ 785 604 635 493 418 ] -> 982 / 604
+Q8_0  hello16k        1 |  614.4 ms  378.0 ms   0.62 |    837 ms    563 ms   0.67 | NO   | 17336, 12.14 13.55 15.71; ratios st [ 0.65 0.47 0.59 ] e2e [ 0.67 0.53 0.62 ]
+#   Q8_0 hello16k t8 round 1: steady ref 98.9 vox 58.09 | e2e ref [ 280 309 323 316 305 ] vox [ 190 180 248 243 208 ] -> 309 / 208
+#   Q8_0 hello16k t8 round 2: steady ref 105.1 vox 63.17 | e2e ref [ 314 319 321 309 302 ] vox [ 205 215 210 267 259 ] -> 314 / 215
+#   Q8_0 hello16k t8 round 3: steady ref 178.9 vox 121.66 | e2e ref [ 539 696 376 280 279 ] vox [ 295 306 190 189 198 ] -> 376 / 198
+Q8_0  hello16k        8 |  105.1 ms   63.2 ms   0.60 |    314 ms    208 ms   0.66 | NO   | 17336, 12.29 13.37 15.53; ratios st [ 0.59 0.60 0.68 ] e2e [ 0.67 0.68 0.53 ]
+#   Q8_0 long30 t1 round 1: steady ref 4025.2 vox 2097.57 | e2e ref [ 4622 5297 4529 5083 4298 ] vox [ 2484 2256 2255 2820 2852 ] -> 4622 / 2484
+#   Q8_0 long30 t1 round 2: steady ref 4702.6 vox 2585.20 | e2e ref [ 5390 4238 4845 4663 4241 ] vox [ 2400 3119 3023 2968 3041 ] -> 4663 / 3023
+#   Q8_0 long30 t1 round 3: steady ref 4332.9 vox 2378.79 | e2e ref [ 4433 4662 4209 4405 4181 ] vox [ 2384 3179 2769 3144 2326 ] -> 4405 / 2769
+Q8_0  long30          1 | 4332.9 ms 2378.8 ms   0.55 |   4622 ms   2769 ms   0.60 | yes  | 17336, 12.35 13.32 15.48; ratios st [ 0.52 0.55 0.55 ] e2e [ 0.54 0.65 0.63 ]
+#   Q8_0 long30 t8 round 1: steady ref 1110.0 vox 346.74 | e2e ref [ 853 836 905 910 1609 ] vox [ 537 494 541 559 832 ] -> 905 / 541
+#   Q8_0 long30 t8 round 2: steady ref 695.0 vox 556.25 | e2e ref [ 891 1005 893 905 957 ] vox [ 537 529 525 537 533 ] -> 905 / 533
+#   Q8_0 long30 t8 round 3: steady ref 1162.4 vox 346.38 | e2e ref [ 853 876 915 932 920 ] vox [ 490 510 533 540 555 ] -> 915 / 533
+Q8_0  long30          8 | 1110.0 ms  346.7 ms   0.31 |    905 ms    533 ms   0.59 | yes  | 17336, 8.41 11.31 14.13; ratios st [ 0.31 0.80 0.30 ] e2e [ 0.60 0.59 0.58 ]
+#   Q8_0 long35 t1 round 1: steady ref 4769.9 vox 2715.06 | e2e ref [ 5581 5326 4617 4927 5149 ] vox [ 3602 3895 2575 3686 3212 ] -> 5149 / 3602
+#   Q8_0 long35 t1 round 2: steady ref 5071.0 vox 2312.12 | e2e ref [ 6207 5246 5400 4407 4675 ] vox [ 2411 2753 3198 2359 3046 ] -> 5246 / 2753
+#   Q8_0 long35 t1 round 3: steady ref 4607.0 vox 2401.13 | e2e ref [ 4709 5354 4964 5231 4423 ] vox [ 2308 2343 2591 2359 2395 ] -> 4964 / 2359
+Q8_0  long35          1 | 4769.9 ms 2401.1 ms   0.50 |   5149 ms   2753 ms   0.53 | yes  | 17336, 10.88 11.53 14.04; ratios st [ 0.57 0.46 0.52 ] e2e [ 0.70 0.52 0.48 ]
+#   Q8_0 long35 t8 round 1: steady ref 732.7 vox 584.33 | e2e ref [ 1409 885 1399 1559 1034 ] vox [ 845 892 885 910 510 ] -> 1399 / 885
+#   Q8_0 long35 t8 round 2: steady ref 726.8 vox 376.40 | e2e ref [ 977 925 942 947 1480 ] vox [ 876 561 566 889 1106 ] -> 947 / 876
+#   Q8_0 long35 t8 round 3: steady ref 1191.5 vox 654.23 | e2e ref [ 1102 874 876 873 959 ] vox [ 532 531 513 516 566 ] -> 876 / 531
+Q8_0  long35          8 |  732.7 ms  584.3 ms   0.80 |    947 ms    876 ms   0.93 | yes  | 17336, 8.63 10.21 12.84; ratios st [ 0.80 0.52 0.55 ] e2e [ 0.63 0.93 0.61 ]
+# done 2026-12-19T23:24:42-05:00

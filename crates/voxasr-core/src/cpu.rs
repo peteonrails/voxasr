@@ -1216,7 +1216,7 @@ impl Ops for CpuOps {
     fn copy_cols(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, out_stride: usize, out_col: usize) {
         let t0 = self.clock();
         assert!(x.id != out.id && cols <= x_stride && out_col + cols <= out_stride);
-        assert!(crate::extents::fits(x.len, rows, x_stride) && crate::extents::fits(out.len, rows, out_stride), "copy_cols: shapes");
+        assert!(rows == 0 || ((rows - 1) * x_stride + cols <= x.len && crate::extents::fits(out.len, rows, out_stride)), "copy_cols: shapes");
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize][x.off..];
@@ -1227,6 +1227,42 @@ impl Ops for CpuOps {
         }
         self.give(out, o);
         self.note("copy_cols", t0);
+    }
+
+    fn add_to(&mut self, x: Buf, out: Buf, n: usize) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && x.len >= n && out.len >= n, "add_to: shapes");
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + n];
+            for (y, v) in o[out.off..out.off + n].iter_mut().zip(xs) {
+                *y += *v;
+            }
+        }
+        self.give(out, o);
+        self.note("add_to", t0);
+    }
+
+    fn argmax_rows(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && cols > 0 && crate::extents::fits(x.len, rows, cols) && out.len >= 2 * rows, "argmax_rows: shapes");
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + rows * cols];
+            for r in 0..rows {
+                let row = &xs[r * cols..(r + 1) * cols];
+                let mut best = 0;
+                for (j, &v) in row.iter().enumerate() {
+                    if v > row[best] {
+                        best = j;
+                    }
+                }
+                o[out.off + 2 * r] = best as f32;
+                o[out.off + 2 * r + 1] = 0.0;
+            }
+        }
+        self.give(out, o);
+        self.note("argmax_rows", t0);
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {

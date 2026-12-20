@@ -338,6 +338,21 @@ fn run_variants(ops: &mut dyn Ops, w: &[Weight], rng: &mut Rng, out: &mut Vec<(S
     }
     let x = rng.fill(37 * 120, 1.0);
     out.push((String::from("copy_cols"), case(ops, &x, 37 * 300, &mut |o, i, r| o.copy_cols(i, r, 37, 100, 120, 300, 150))?, 0.0));
+    // A strided view whose last row is short (SenseVoice's v columns).
+    let x = rng.fill(29 * 96, 1.0);
+    out.push((String::from("copy_cols view"), case(ops, &x, 29 * 32, &mut |o, i, r| o.copy_cols(i.view(64), r, 29, 32, 96, 32, 0))?, 0.0));
+    let (a, b) = (rng.fill(4099, 1.0), rng.fill(4099, 1.0));
+    out.push((String::from("add_to n=4099"), case2(ops, &a, &b, 4099, &mut |o, x, y, r| {
+        o.copy_cols(y, r, 1, 4099, 4099, 4099, 0);
+        o.add_to(x, r, 4099);
+    })?, 0.0));
+    for &(rows, cols) in [(1usize, 25055usize), (37, 1000), (5, 7)].iter() {
+        let mut x = rng.fill(rows * cols, 1.0);
+        // A tie: the first of two equal maxima wins.
+        x[cols / 3] = 9.0;
+        x[cols / 2] = 9.0;
+        out.push((format!("argmax_rows rows={} cols={}", rows, cols), case(ops, &x, 2 * rows, &mut |o, i, r| o.argmax_rows(i, r, rows, cols))?, 0.0));
+    }
     Ok(())
 }
 

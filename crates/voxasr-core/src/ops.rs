@@ -201,6 +201,11 @@ pub trait Ops {
     /// `out_col .. out_col + cols` of out (row stride `out_stride`).
     #[allow(clippy::too_many_arguments)]
     fn copy_cols(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, out_stride: usize, out_col: usize);
+    /// out[i] += x[i] for the first `n` values.
+    fn add_to(&mut self, x: Buf, out: Buf, n: usize);
+    /// For each row r of x [rows][cols]: out[2r] = the index of its largest
+    /// value (the first on ties), out[2r + 1] = 0.
+    fn argmax_rows(&mut self, x: Buf, out: Buf, rows: usize, cols: usize);
 
     /// Run what is queued and wait for it (a no-op on the CPU), returning
     /// the first failure since the last flush.

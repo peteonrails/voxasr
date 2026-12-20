@@ -57,6 +57,7 @@ const K_DWCONV1D_PLAIN: u32 = 31;
 const K_UNFOLD1D: u32 = 32;
 const K_ROPE: u32 = 33;
 const K_COPY_COLS: u32 = 34;
+const K_ADD_TO: u32 = 35;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -953,7 +954,7 @@ impl Ops for VkOps {
 
     fn copy_cols(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, out_stride: usize, out_col: usize) {
         use voxasr_core::extents::fits;
-        if !(cols <= x_stride && out_col + cols <= out_stride && fits(x.len, rows, x_stride) && fits(out.len, rows, out_stride)) {
+        if !(cols <= x_stride && out_col + cols <= out_stride && (rows == 0 || (rows - 1) * x_stride + cols <= x.len) && fits(out.len, rows, out_stride)) {
             self.keep(Err(EngineError::Failed(String::from("copy_cols: bad shape"))));
             return;
         }
@@ -966,6 +967,34 @@ impl Ops for VkOps {
         p.push(out_stride as u32);
         p.push(out_col as u32);
         self.dispatch(K_COPY_COLS, &p, ceil_div(rows * cols, 256), 1, 1, (rows * cols) as f64);
+    }
+
+    fn add_to(&mut self, x: Buf, out: Buf, n: usize) {
+        if x.len < n || out.len < n {
+            self.keep(Err(EngineError::Failed(String::from("add_to: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(5);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(n as u32);
+        self.dispatch(K_ADD_TO, &p, ceil_div(n, 256), 1, 1, n as f64);
+    }
+
+    fn argmax_rows(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        use voxasr_core::extents::fits;
+        if !(cols > 0 && fits(x.len, rows, cols) && out.len >= 2 * rows) {
+            self.keep(Err(EngineError::Failed(String::from("argmax_rows: bad shape"))));
+            return;
+        }
+        // The decoder's argmax: tokens [0, cols), no duration outputs.
+        let mut p: Vec<u32> = Vec::with_capacity(7);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(cols as u32);
+        p.push(cols as u32);
+        p.push(0);
+        self.dispatch(K_ARGMAX, &p, rows as u32, 1, 1, (rows * cols) as f64);
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {

@@ -26,6 +26,7 @@ use voxasr_core::conformer::{rel_positions, Plan};
 use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
 use voxasr_core::ecapa::{self, Ecapa};
 use voxasr_core::gigaam::{self, GigaAm};
+use voxasr_core::sensevoice::{self, SenseVoice};
 use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
 use voxasr_core::kernels::KernelSet;
 use voxasr_core::mel::{Frontend, MelConfig};
@@ -173,6 +174,15 @@ pub struct ModelInfo {
     pub dtype_bytes: Vec<(String, u64)>,
 }
 
+impl ModelInfo {
+    /// Whether `Model::session` transcribes with this file: Parakeet with a
+    /// TDT head, Parakeet-architecture RNN-T models (Nemotron ASR), GigaAM
+    /// RNN-T and SenseVoice (CTC). Callers route other files elsewhere.
+    pub fn transcribes(&self) -> bool {
+        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc"))
+    }
+}
+
 impl Runtime {
     pub fn new(opts: RuntimeOptions) -> Result<Runtime, Error> {
         let threads = if opts.threads == 0 {
@@ -266,6 +276,7 @@ impl Runtime {
                 let def = match arch(&g)? {
                     Arch::Parakeet => Def::Parakeet(parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
                     Arch::GigaAm => Def::GigaAm(gigaam::load(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
+                    Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
@@ -310,6 +321,7 @@ impl Runtime {
                         let dec = VkTdtWeights::load_dims(&g, &src, &mut loader, &gigaam::head_dims(&g).map_err(Error::Model)?).map_err(Error::Model)?;
                         (Def::GigaAm(def), Some(dec))
                     }
+                    Arch::SenseVoice => (Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
@@ -327,14 +339,14 @@ impl Runtime {
             match &mut def {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) => {}
             }
         }
         let mel = match &def {
             Def::Parakeet(p) => Some(&p.mel),
             Def::Sortformer(s) => Some(&s.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
         };
         let frontend = match mel {
@@ -410,6 +422,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
         head: match g.get_str("general.architecture") {
             Ok("sortformer") => String::from("diarizer"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
+            Ok("sensevoice") => String::from("ctc"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
         },
         tensors: g.tensors.len(),
@@ -428,6 +441,7 @@ fn host_decode_env() -> bool {
 enum Arch {
     Parakeet,
     GigaAm,
+    SenseVoice,
     Sortformer,
     Ecapa,
 }
@@ -436,6 +450,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
     match g.get_str("general.architecture").map_err(Error::Model)? {
         "parakeet" => Ok(Arch::Parakeet),
         "gigaam" => Ok(Arch::GigaAm),
+        "sensevoice" => Ok(Arch::SenseVoice),
         "sortformer" => Ok(Arch::Sortformer),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
@@ -448,6 +463,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
 pub(crate) enum Def {
     Parakeet(Parakeet),
     GigaAm(GigaAm),
+    SenseVoice(SenseVoice),
     Sortformer(Sortformer),
     Ecapa(Ecapa),
 }
@@ -540,6 +556,7 @@ impl Model {
         match (&self.def, &self.frontend) {
             (Def::Ecapa(e), _) => e.cfg.sample_rate,
             (Def::GigaAm(m), _) => m.frontend.sample_rate,
+            (Def::SenseVoice(m), _) => m.frontend.sample_rate,
             (_, Some(f)) => f.cfg.sample_rate,
             (_, None) => 16000,
         }
@@ -589,7 +606,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
         }
@@ -597,15 +614,20 @@ impl Model {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
             Backend::Vk { ctx, weights, dec, .. } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
-                let Some(dec) = dec else { return Err(Error::Model(String::from("no decoder weights"))) };
-                let st = VkTdtState::new(dec, &mut v)?;
+                // A CTC model decodes on the host from the argmax of each frame.
+                let st = match (dec, &self.def) {
+                    (_, Def::SenseVoice(_)) => None,
+                    (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
+                    (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
+                };
                 SessionOps::Vk(v, st)
             }
         };
-        let state = self.asr().head().state();
-        let prompt = match &self.def {
-            Def::Parakeet(Parakeet { prompt: Some(p), .. }) => Some(p.auto),
-            _ => None,
+        let (state, prompt) = match &self.def {
+            Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
+            // SenseVoice's language query (automatic by default).
+            Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
+            _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
             ops,
@@ -627,7 +649,7 @@ impl Model {
 #[allow(clippy::large_enum_variant)]
 enum SessionOps {
     Cpu(CpuOps),
-    Vk(VkOps, VkTdtState),
+    Vk(VkOps, Option<VkTdtState>),
 }
 
 impl SessionOps {
@@ -695,6 +717,7 @@ impl<'a> Asr<'a> {
 enum EncPlan {
     Fast(Plan),
     Giga(gigaam::Plan),
+    Ctc(sensevoice::Plan),
 }
 
 impl EncPlan {
@@ -702,6 +725,7 @@ impl EncPlan {
         match self {
             EncPlan::Fast(p) => p.arena,
             EncPlan::Giga(p) => p.arena,
+            EncPlan::Ctc(p) => p.arena,
         }
     }
 
@@ -709,6 +733,7 @@ impl EncPlan {
         match self {
             EncPlan::Fast(p) => p.cap_mel,
             EncPlan::Giga(p) => p.cap_mel,
+            EncPlan::Ctc(p) => p.cap,
         }
     }
 }
@@ -731,7 +756,8 @@ pub struct Session {
     /// middle rows (positions T-1 .. -(T-1)).
     pos_table: Vec<f32>,
     proj_host: Vec<f32>,
-    state: DecodeState,
+    /// The transducer's decoder state (none for a CTC model).
+    state: Option<DecodeState>,
 }
 
 impl Session {
@@ -743,6 +769,9 @@ impl Session {
     /// with the same or a shorter length.
     pub fn prepare(&mut self, seconds: f64) -> Result<(), Error> {
         let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
+        if let Def::SenseVoice(sv) = &self.model.clone().def {
+            return self.ensure_ctc(sv, sv.frontend.n_frames(samples));
+        }
         let n_mel = match self.model.asr() {
             Asr::Parakeet(_) => self.model.frontend().n_frames(samples),
             Asr::GigaAm(g) => g.frontend.n_frames(samples),
@@ -825,15 +854,88 @@ impl Session {
     /// from the model's prompt dictionary, e.g. "en-US" or "de"). Other
     /// models ignore the language.
     pub fn set_language(&mut self, language: Option<&str>) -> Result<(), Error> {
-        if let Def::Parakeet(Parakeet { prompt: Some(p), .. }) = &self.model.def {
-            let lang = language.filter(|l| !l.is_empty() && *l != "auto");
-            self.prompt = Some(p.index(lang).map_err(Error::Model)?);
+        match &self.model.def {
+            Def::Parakeet(Parakeet { prompt: Some(p), .. }) => {
+                let lang = language.filter(|l| !l.is_empty() && *l != "auto");
+                self.prompt = Some(p.index(lang).map_err(Error::Model)?);
+            }
+            // SenseVoice: "auto", "zh", "en", "yue", "ja", "ko".
+            Def::SenseVoice(sv) => self.prompt = Some(sv.language(language).map_err(Error::Model)?),
+            _ => {}
         }
         Ok(())
     }
 
+    /// Buffers for a CTC model (SenseVoice) up to `n` feature frames.
+    fn ensure_ctc(&mut self, sv: &SenseVoice, n: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel() >= n {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let cap = n + n / 4 + 16;
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging(((cap + sensevoice::QUERIES) * sv.frontend.dim() * 4) as u64)?;
+        }
+        self.model.release_reserve();
+        let plan = sv.plan(self.ops.ops(), cap)?;
+        self.mel_host = vec![0.0f32; cap * sv.frontend.dim()];
+        self.proj_host = vec![0.0f32; 2 * (cap + sensevoice::QUERIES)];
+        self.plan = Some(EncPlan::Ctc(plan));
+        Ok(())
+    }
+
+    /// Transcribe with a CTC model (SenseVoice): features, the encoder and
+    /// the CTC head's argmax per frame on the device, the greedy collapse on
+    /// the host. Text normalization (punctuation, case) is on, as
+    /// transcribe.cpp 0.5.2 gives it.
+    fn transcribe_ctc(&mut self, sv: &SenseVoice, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let n = sv.frontend.n_frames(pcm.len());
+        if n == 0 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure_ctc(sv, n)?;
+        let dim = sv.frontend.dim();
+        sv.frontend.compute(pcm, &mut self.mel_host[..n * dim], model.par.as_ref());
+        let lang = self.prompt.unwrap_or(0);
+        let itn = std::env::var("VOXASR_SENSEVOICE_ITN").map(|v| v != "0").unwrap_or(true);
+        sv.input(&self.mel_host, n, lang, itn, &mut self.pos_table);
+        let mel_ms = ms(t0);
+        let t1 = Instant::now();
+        let t = n + sensevoice::QUERIES;
+        let Some(EncPlan::Ctc(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        {
+            let ops = self.ops.ops();
+            ops.upload(plan.x, &self.pos_table[..t * dim])?;
+            sv.run(ops, plan, t);
+            ops.flush()?;
+            ops.read(plan.best, &mut self.proj_host[..2 * t])?;
+        }
+        let encode_ms = ms(t1);
+        let t2 = Instant::now();
+        let runs = sensevoice::ctc_collapse(&self.proj_host, t, sv.blank);
+        let tokens: Vec<usize> = runs.iter().map(|r| r.0).collect();
+        let text = parakeet::detokenize(&sv.vocab, &tokens);
+        // Frames of 60 ms after the four query rows.
+        let emissions: Vec<voxasr_core::tdt::Emission> =
+            runs.iter().filter(|r| r.1 >= sensevoice::QUERIES).map(|r| voxasr_core::tdt::Emission { token: r.0, frame: r.1 - sensevoice::QUERIES, duration: r.2 }).collect();
+        let frame = ((sv.frontend.hop * sv.frontend.lfr_n * 1000) as i64, sv.frontend.sample_rate.max(1) as i64);
+        let words = parakeet::words(&sv.vocab, &emissions, frame);
+        Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) } })
+    }
+
     /// Transcribe mono samples in [-1, 1] at the model's sample rate (16 kHz).
     pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        if let Def::SenseVoice(sv) = &self.model.clone().def {
+            return self.transcribe_ctc(sv, pcm);
+        }
         let t0 = Instant::now();
         let model = self.model.clone();
         let m = model.asr();
@@ -901,7 +1003,7 @@ impl Session {
             // The encoder batch is still open: the first decoder window joins
             // it, so the whole encoder plus the first step is one submit.
             match (&mut self.ops, &model.backend) {
-                (SessionOps::Vk(v, st), Backend::Vk { dec: Some(dec), .. }) => {
+                (SessionOps::Vk(v, Some(st)), Backend::Vk { dec: Some(dec), .. }) => {
                     let mut src = st.source(dec, v, enc_proj, t);
                     let tokens = voxasr_core::tdt::greedy(&mut src, t, h.blank, &h.durations, h.max_symbols);
                     if let Some(e) = src.error.take() {
@@ -912,7 +1014,10 @@ impl Session {
                 _ => Vec::new(),
             }
         } else {
-            h.decode(&mut self.state, &self.proj_host[..t * jh], t, model.ks, model.par.as_ref())
+            match self.state.as_mut() {
+                Some(state) => h.decode(state, &self.proj_host[..t * jh], t, model.ks, model.par.as_ref()),
+                None => return Err(Error::Engine(EngineError::Failed(String::from("no decoder state")))),
+            }
         };
         let tokens: Vec<usize> = emissions.iter().map(|e| e.token).collect();
         let vocab = m.vocab();

@@ -42,6 +42,7 @@ pub mod ops;
 pub mod par;
 pub mod parakeet;
 pub mod selftest;
+pub mod sensevoice;
 pub mod sortformer;
 pub mod tdt;
 pub mod v8;

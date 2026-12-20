@@ -39,7 +39,7 @@ pub struct TorchMel {
 /// A complex DFT of size n = 2^a * m (m odd): m radix-2 FFTs of size 2^a
 /// over the decimated sequences x[r + m j], combined by a direct DFT of
 /// size m per output bin (mixed-radix Cooley-Tukey, decimation in time).
-struct Dft {
+pub(crate) struct Dft {
     n: usize,
     m: usize,
     p: usize,
@@ -49,7 +49,7 @@ struct Dft {
 }
 
 impl Dft {
-    fn new(n: usize) -> Dft {
+    pub(crate) fn new(n: usize) -> Dft {
         let mut p = 1;
         while n % (2 * p) == 0 {
             p *= 2;
@@ -81,7 +81,7 @@ impl Dft {
 
     /// Power |X_k|^2 of the real input `x` (n values) for bins 0..=n/2.
     /// `re`/`im` are scratch of n values each.
-    fn power(&self, x: &[f64], re: &mut [f64], im: &mut [f64], out: &mut [f64]) {
+    pub(crate) fn power(&self, x: &[f64], re: &mut [f64], im: &mut [f64], out: &mut [f64]) {
         let (n, m, p) = (self.n, self.m, self.p);
         // Sub-FFT r (of x[r + m j], j < p) in re/im[r * p .. (r + 1) * p].
         for r in 0..m {

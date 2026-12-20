@@ -20,6 +20,8 @@ pub(crate) static SET: KernelSet = KernelSet {
     block_f32,
     matvec4_f32,
     matvec4_f16,
+    matvec4_q8w,
+    tile_q8w,
     widen,
     q8_rows: 2,
     tile_q8,
@@ -137,6 +139,66 @@ unsafe fn matvec4_f16_k(x: *const f32, w: *const u16, k: usize, y: *mut f32) {
     for p in 0..4 {
         _mm256_storeu_ps(y.add(p * PANEL), a[2 * p]);
         _mm256_storeu_ps(y.add(p * PANEL + 8), a[2 * p + 1]);
+    }
+}
+
+fn matvec4_q8w(x: &[f32], q: &[i8], d: &[f32], y: &mut [f32]) {
+    let k = x.len();
+    assert!(k % 32 == 0 && q.len() == 4 * k * PANEL && d.len() == 4 * (k / 32) * PANEL && y.len() == 4 * PANEL, "matvec4_q8w: shapes");
+    unsafe { matvec4_q8w_k(x.as_ptr(), q.as_ptr(), d.as_ptr(), k, y.as_mut_ptr()) }
+}
+
+/// Eight int8 weights times their scales: exact, as `to_f32` dequantizes.
+#[inline(always)]
+unsafe fn dequant8(q: *const i8, d: *const f32) -> __m256 {
+    _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(q as *const __m128i))), _mm256_loadu_ps(d))
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matvec4_q8w_k(x: *const f32, q: *const i8, d: *const f32, k: usize, y: *mut f32) {
+    let mut a = [_mm256_setzero_ps(); 8];
+    let (qs, ds) = (k * PANEL, (k / 32) * PANEL);
+    for c in 0..k {
+        let s = _mm256_set1_ps(*x.add(c));
+        for p in 0..4 {
+            let (qp, dp) = (q.add(p * qs + c * PANEL), d.add(p * ds + (c / 32) * PANEL));
+            a[2 * p] = _mm256_fmadd_ps(s, dequant8(qp, dp), a[2 * p]);
+            a[2 * p + 1] = _mm256_fmadd_ps(s, dequant8(qp.add(8), dp.add(8)), a[2 * p + 1]);
+        }
+    }
+    for p in 0..4 {
+        _mm256_storeu_ps(y.add(p * PANEL), a[2 * p]);
+        _mm256_storeu_ps(y.add(p * PANEL + 8), a[2 * p + 1]);
+    }
+}
+
+fn tile_q8w(x: &[f32], q: &[i8], d: &[f32], y: &mut [f32]) {
+    let k = q.len() / PANEL;
+    assert!(k % 32 == 0 && q.len() == k * PANEL && d.len() == (k / 32) * PANEL && x.len() == 6 * k && y.len() == 6 * PANEL, "tile_q8w: shapes");
+    unsafe { tile_q8w_k(x.as_ptr(), q.as_ptr(), d.as_ptr(), k, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile_q8w_k(x: *const f32, q: *const i8, d: *const f32, k: usize, y: *mut f32) {
+    let mut a = [_mm256_setzero_ps(); 12];
+    for j in 0..6 {
+        a[2 * j] = _mm256_loadu_ps(y.add(16 * j));
+        a[2 * j + 1] = _mm256_loadu_ps(y.add(16 * j + 8));
+    }
+    for c in 0..k {
+        let (qp, dp) = (q.add(c * PANEL), d.add((c / 32) * PANEL));
+        let w0 = dequant8(qp, dp);
+        let w1 = dequant8(qp.add(8), dp.add(8));
+        let xr = x.add(c * 6);
+        for j in 0..6 {
+            let s = _mm256_set1_ps(*xr.add(j));
+            a[2 * j] = _mm256_fmadd_ps(s, w0, a[2 * j]);
+            a[2 * j + 1] = _mm256_fmadd_ps(s, w1, a[2 * j + 1]);
+        }
+    }
+    for j in 0..6 {
+        _mm256_storeu_ps(y.add(16 * j), a[2 * j]);
+        _mm256_storeu_ps(y.add(16 * j + 8), a[2 * j + 1]);
     }
 }
 

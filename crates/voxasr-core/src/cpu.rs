@@ -624,6 +624,14 @@ pub fn matvec_f16(ks: &KernelSet, par: &dyn Parallel, x: &[f32], w: &[u16], n: u
     matvec_by(ks, par, k, np, bias, act, accumulate, &mut y[..n], &|g, tmp| (ks.matvec4_f16)(x, &w[g * g4..(g + 1) * g4], tmp));
 }
 
+/// As `matvec` for Q8_0 panels in the decoder's layout (`q` `[np][k][16]`,
+/// `d` `[np][k / 32][16]`): bit for bit `matvec` on the dequantized weights.
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_q8w(ks: &KernelSet, par: &dyn Parallel, x: &[f32], q: &[i8], d: &[f32], n: usize, k: usize, np: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, y: &mut [f32]) {
+    let (q4, d4) = (4 * k * PANEL, 4 * (k / 32) * PANEL);
+    matvec_by(ks, par, k, np, bias, act, accumulate, &mut y[..n], &|g, tmp| (ks.matvec4_q8w)(x, &q[g * q4..(g + 1) * q4], &d[g * d4..(g + 1) * d4], tmp));
+}
+
 /// The job split and epilogue of `matvec`; `group(g, tmp)` writes the 64
 /// raw outputs of panel group `g`.
 #[allow(clippy::too_many_arguments)]

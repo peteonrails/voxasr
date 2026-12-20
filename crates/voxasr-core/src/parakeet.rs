@@ -106,14 +106,27 @@ fn host_f16(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Resul
     Ok(Some(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()))
 }
 
-/// A head matrix `[n][k]` (ggml dims `[k, n]`): binary16 stays binary16 (the
-/// decoder reads it every step, so bytes are time); other types become f32.
+/// A Q8_0 tensor's bytes, or `None` if it is stored as another type.
+fn host_q8(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Option<Vec<u8>>, String> {
+    let i = g.expect(name, dims)?;
+    if g.tensors[i].dtype != gguf::TYPE_Q8_0 || g.tensors[i].dims[0] % 32 != 0 {
+        return Ok(None);
+    }
+    Ok(Some(g.tensor_vec(src, i)?))
+}
+
+/// A head matrix `[n][k]` (ggml dims `[k, n]`): binary16 and Q8_0 keep their
+/// type (the decoder reads them every step, so bytes are time); other types
+/// become f32.
 fn host_mat(g: &Gguf, src: &dyn TensorSource, name: &str, n: usize, k: usize, par: &dyn crate::par::Parallel) -> Result<Packed, String> {
     let dims = [k as u64, n as u64];
-    match host_f16(g, src, name, &dims)? {
-        Some(w) => Ok(Packed::new_f16_on(&w, n, k, par)),
-        None => Ok(Packed::new_on(&host(g, src, name, &dims)?, n, k, par)),
+    if let Some(w) = host_f16(g, src, name, &dims)? {
+        return Ok(Packed::new_f16_on(&w, n, k, par));
     }
+    if let Some(w) = host_q8(g, src, name, &dims)? {
+        return Ok(Packed::new_q8_on(&w, n, k, par));
+    }
+    Ok(Packed::new_on(&host(g, src, name, &dims)?, n, k, par))
 }
 
 fn norm(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, prefix: &str, d: usize) -> Result<Norm, String> {
@@ -294,8 +307,12 @@ pub fn load_on(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_
     while host_head && l < pred_layers {
         let (nx, nh) = (format!("pred.lstm.{}.Wx", l), format!("pred.lstm.{}.Wh", l));
         let bias = host(g, src, &format!("pred.lstm.{}.bias", l), &[4 * h64])?;
-        match (host_f16(g, src, &nx, &[h64, 4 * h64])?, host_f16(g, src, &nh, &[h64, 4 * h64])?) {
-            (Some(wx), Some(wh)) => lstm.push(Lstm::new_f16(&wx, &wh, bias, hidden, hidden, par)),
+        let dims = [h64, 4 * h64];
+        let f16 = (host_f16(g, src, &nx, &dims)?, host_f16(g, src, &nh, &dims)?);
+        let q8 = (host_q8(g, src, &nx, &dims)?, host_q8(g, src, &nh, &dims)?);
+        match (f16, q8) {
+            ((Some(wx), Some(wh)), _) => lstm.push(Lstm::new_f16(&wx, &wh, bias, hidden, hidden, par)),
+            (_, (Some(wx), Some(wh))) => lstm.push(Lstm::new_q8(&wx, &wh, bias, hidden, hidden, par)),
             _ => {
                 let wx = host(g, src, &nx, &[h64, 4 * h64])?;
                 let wh = host(g, src, &nh, &[h64, 4 * h64])?;

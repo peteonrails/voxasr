@@ -9,7 +9,7 @@
 //! CPU, with the encoder half of the joint computed for all frames
 //! beforehand (`enc_proj`, [T][joint_hidden]).
 
-use crate::cpu::{matvec, matvec_f16};
+use crate::cpu::{matvec, matvec_f16, matvec_q8w};
 use crate::kernels::{self, KernelSet, PANEL};
 use crate::ops::Act;
 use crate::par::Parallel;
@@ -19,6 +19,9 @@ pub enum PanelData {
     F32(Vec<f32>),
     /// Binary16 bits, widened in the kernels: half the bytes per decode step.
     F16(Vec<u16>),
+    /// Q8_0 in the decoder's layout (`kernels::pack_panel_q8w`), dequantized
+    /// exactly in the kernels: about a quarter of the bytes.
+    Q8 { q: Vec<i8>, d: Vec<f32> },
 }
 
 /// A row-major `[n][k]` matrix packed into panels for `cpu::matvec`.
@@ -58,6 +61,23 @@ impl Packed {
         Packed { n, k, np, data: PanelData::F16(data) }
     }
 
+    /// A Q8_0 matrix (ggml blocks of 34 bytes per 32 values, rows of `k`),
+    /// kept Q8_0. `k` must be a multiple of 32.
+    pub fn new_q8_on(bytes: &[u8], n: usize, k: usize, par: &dyn Parallel) -> Packed {
+        let np = kernels::panel_count(n);
+        let mut q = vec![0i8; np * k * PANEL];
+        let mut d = vec![0.0f32; np * (k / 32) * PANEL];
+        crate::par::rows_mut(par, &mut q, k * PANEL, np, par.threads(), &|first, chunk| {
+            for (i, panel) in chunk.chunks_mut(k * PANEL).enumerate() {
+                kernels::pack_panel_q8w(bytes, n, k, first + i, Some(panel), None);
+            }
+        });
+        for p in 0..np {
+            kernels::pack_panel_q8w(bytes, n, k, p, None, Some(&mut d[p * (k / 32) * PANEL..(p + 1) * (k / 32) * PANEL]));
+        }
+        Packed { n, k, np, data: PanelData::Q8 { q, d } }
+    }
+
     pub fn empty() -> Packed {
         Packed { n: 0, k: 0, np: 0, data: PanelData::F32(Vec::new()) }
     }
@@ -67,17 +87,18 @@ impl Packed {
         match &self.data {
             PanelData::F32(d) => matvec(ks, par, &x[..self.k], d, self.n, self.k, self.np, Some(bias), Act::None, 0.0, &mut y[..self.n]),
             PanelData::F16(d) => matvec_f16(ks, par, &x[..self.k], d, self.n, self.k, self.np, Some(bias), Act::None, 0.0, &mut y[..self.n]),
+            PanelData::Q8 { q, d } => matvec_q8w(ks, par, &x[..self.k], q, d, self.n, self.k, self.np, Some(bias), Act::None, 0.0, &mut y[..self.n]),
         }
     }
 
     /// Rows per call and panels per call of the kernel that runs this
     /// matrix over a window of rows: `block_f32` for f32, `tile_f16` for
-    /// binary16. Either way each output is one FMA chain over `k` from
+    /// binary16, `tile_q8w` for Q8_0. Either way each output is one FMA chain over `k` from
     /// zero, the chain `matvec4` computes.
     fn window_shape(&self, ks: &KernelSet) -> (usize, usize) {
         match &self.data {
             PanelData::F32(_) => (ks.block_rows, ks.block_panels),
-            PanelData::F16(_) => (ks.tile_rows, 1),
+            PanelData::F16(_) | PanelData::Q8 { .. } => (ks.tile_rows, 1),
         }
     }
 }
@@ -105,6 +126,15 @@ impl Lstm {
     pub fn new(wx: &[f32], wh: &[f32], bias: Vec<f32>, input: usize, hidden: usize, par: &dyn Parallel) -> Lstm {
         let w = interleave(wx, wh, 4 * hidden, input, hidden);
         Lstm { w: Packed::new_on(&w, 4 * hidden, input + hidden, par), bias }
+    }
+
+    /// As `new` for Q8_0 weights (rows of ggml blocks), kept Q8_0; `input`
+    /// and `hidden` must be multiples of 32.
+    pub fn new_q8(wx: &[u8], wh: &[u8], bias: Vec<f32>, input: usize, hidden: usize, par: &dyn Parallel) -> Lstm {
+        // A row's blocks are self-contained, so rows join at block boundaries.
+        let (bx, bh) = (input / 32 * 34, hidden / 32 * 34);
+        let w = interleave(wx, wh, 4 * hidden, bx, bh);
+        Lstm { w: Packed::new_q8_on(&w, 4 * hidden, input + hidden, par), bias }
     }
 
     /// As `new` for binary16 weights (as bits), kept binary16.
@@ -304,6 +334,10 @@ impl TdtHead {
                     match &w.data {
                         PanelData::F32(d) => (ks.block_f32)(wz, &d[p * jh * PANEL..p * jh * PANEL + span], y),
                         PanelData::F16(d) => (ks.tile_f16)(wz, &d[p * jh * PANEL..p * jh * PANEL + span], y),
+                        PanelData::Q8 { q, d } => {
+                            let ds = (jh / 32) * PANEL;
+                            (ks.tile_q8w)(wz, &q[p * jh * PANEL..(p + 1) * jh * PANEL], &d[p * ds..(p + 1) * ds], y)
+                        }
                     }
                 }
             });

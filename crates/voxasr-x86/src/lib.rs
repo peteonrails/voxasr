@@ -110,4 +110,85 @@ mod tests {
             }
         }
     }
+
+    /// The Q8_0 decoder paths likewise: `matvec4_q8w` equals `matvec4_f32`
+    /// on the dequantized weights (`q * d`, as `gguf::to_f32` computes it),
+    /// and each row of `tile_q8w` equals `matvec4`.
+    #[test]
+    fn q8_decoder_kernels_match_f32_bitwise() {
+        for ks in sets() {
+            for &k in &[32usize, 640, 1280] {
+                let mut s = k as u32 * 17 + 3;
+                let mut next = move || {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    s >> 8
+                };
+                let q: Vec<i8> = (0..4 * k * PANEL).map(|_| (next() & 0xff) as u8 as i8).collect();
+                let d: Vec<f32> = (0..4 * (k / 32) * PANEL).map(|_| f16_to_f32(f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-6))).collect();
+                let x: Vec<f32> = (0..k).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+                // The f32 panels: weight (c, l) of panel p is q * d of its block.
+                let mut wide = vec![0.0f32; 4 * k * PANEL];
+                for p in 0..4 {
+                    for c in 0..k {
+                        for l in 0..PANEL {
+                            let i = (p * k + c) * PANEL + l;
+                            wide[i] = d[(p * (k / 32) + c / 32) * PANEL + l] * (q[i] as f32);
+                        }
+                    }
+                }
+                let mut a = vec![0.0f32; 4 * PANEL];
+                let mut b = vec![0.0f32; 4 * PANEL];
+                (ks.matvec4_f32)(&x, &wide, &mut a);
+                (ks.matvec4_q8w)(&x, &q, &d, &mut b);
+                assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()), "{} k={}: matvec4_q8w", ks.name, k);
+                let r = ks.tile_rows;
+                for p in 0..4 {
+                    let (pq, pd) = (&q[p * k * PANEL..(p + 1) * k * PANEL], &d[p * (k / 32) * PANEL..(p + 1) * (k / 32) * PANEL]);
+                    let mut xw = vec![0.0f32; k * r];
+                    for c in 0..k {
+                        for j in 0..r {
+                            xw[c * r + j] = if j == 0 { x[c] } else { x[(c + j) % k] * 0.25 };
+                        }
+                    }
+                    let mut y = vec![0.0f32; r * PANEL];
+                    (ks.tile_q8w)(&xw, pq, pd, &mut y);
+                    let want = &a[p * PANEL..(p + 1) * PANEL];
+                    assert!(y[..PANEL].iter().zip(want).all(|(p, q)| p.to_bits() == q.to_bits()), "{} k={}: tile_q8w row", ks.name, k);
+                }
+            }
+        }
+    }
+
+    /// `pack_panel_q8w` puts each weight where `matvec4_q8w` reads it.
+    #[test]
+    fn q8w_packing_dequantizes_like_to_f32() {
+        use voxasr_core::kernels::pack_panel_q8w;
+        let (n, k) = (20usize, 64usize);
+        let mut bytes = Vec::new();
+        let mut want = vec![0.0f32; n * k];
+        for r in 0..n {
+            for b in 0..k / 32 {
+                let dh = f32_to_f16(0.01 * (r + b + 1) as f32);
+                bytes.extend_from_slice(&dh.to_le_bytes());
+                for i in 0..32 {
+                    let v = ((r * 7 + b * 3 + i * 5) % 255) as i32 - 127;
+                    bytes.push(v as i8 as u8);
+                    want[r * k + b * 32 + i] = f16_to_f32(dh) * (v as f32);
+                }
+            }
+        }
+        for p in 0..2 {
+            let mut q = vec![0i8; k * PANEL];
+            let mut d = vec![0.0f32; (k / 32) * PANEL];
+            pack_panel_q8w(&bytes, n, k, p, Some(&mut q), Some(&mut d));
+            for c in 0..k {
+                for l in 0..PANEL {
+                    let r = p * PANEL + l;
+                    let got = q[c * PANEL + l] as f32 * d[(c / 32) * PANEL + l];
+                    let w = if r < n { want[r * k + c] } else { 0.0 };
+                    assert_eq!(got.to_bits(), w.to_bits(), "row {} col {}", r, c);
+                }
+            }
+        }
+    }
 }

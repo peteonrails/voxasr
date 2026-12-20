@@ -558,6 +558,10 @@ pub struct Stream {
     /// Measured device rate (MAC/ns), the slowest seen on a large batch.
     rate: f64,
     pub last_timeout_ns: u64,
+    /// Copies written into staging and not yet submitted (`stage`):
+    /// destination buffer and region, and the staging bytes in use.
+    staged: Vec<(vk::Buffer, vk::BufferCopy)>,
+    staged_at: u64,
     // Last, so it is dropped after the handles above.
     ctx: Arc<DeviceCtx>,
 }
@@ -595,6 +599,8 @@ impl Stream {
             batch_dispatches: 0,
             rate: prior_rate(ctx.desc.kind),
             last_timeout_ns: 0,
+            staged: Vec::new(),
+            staged_at: 0,
             ctx: ctx.clone(),
         };
         let cbs = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2)) }
@@ -685,11 +691,51 @@ impl Stream {
         self.wait(MIN_TIMEOUT_NS * 5)
     }
 
+    /// Queue a copy of `len` bytes into `dst` at `offset`: `fill` writes
+    /// them straight into staging, and the copies go in one submission when
+    /// staging is full or at `flush_staged` (loading ~200 tensors with a
+    /// submit-and-wait each cost a round trip per tensor). `dst` must live
+    /// until the flush.
+    pub fn stage(&mut self, dst: &Buffer, offset: u64, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> Result<(), EngineError> {
+        if !voxasr_core::extents::range_fits(dst.size, offset, len as u64) {
+            return Err(EngineError::Failed(String::from("stage: out of range")));
+        }
+        if len as u64 > self.staging.size {
+            let mut v = vec![0u8; len];
+            fill(&mut v);
+            return self.write(dst, offset, &v);
+        }
+        if self.staged_at + len as u64 > self.staging.size {
+            self.flush_staged()?;
+        }
+        let at = self.staged_at;
+        fill(self.staging.host_slice(at as usize, len).map_err(EngineError::Failed)?);
+        self.staged.push((dst.buf, vk::BufferCopy { src_offset: at, dst_offset: offset, size: len as u64 }));
+        self.staged_at = (at + len as u64).div_ceil(16) * 16;
+        Ok(())
+    }
+
+    /// Submit the staged copies and wait for them.
+    pub fn flush_staged(&mut self) -> Result<(), EngineError> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        let regions = std::mem::take(&mut self.staged);
+        self.staged_at = 0;
+        let src = self.staging.buf;
+        self.run_xfer(|d, cb| unsafe {
+            for (dst, r) in &regions {
+                d.cmd_copy_buffer(cb, src, *dst, std::slice::from_ref(r));
+            }
+        })
+    }
+
     /// Copy `data` into `dst` at byte `offset`, through staging (synchronous).
     pub fn write(&mut self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<(), EngineError> {
         if !voxasr_core::extents::range_fits(dst.size, offset, data.len() as u64) {
             return Err(EngineError::Failed(String::from("write: out of range")));
         }
+        self.flush_staged()?;
         let mut done: usize = 0;
         let chunk = self.staging.size as usize;
         while done < data.len() {
@@ -711,6 +757,7 @@ impl Stream {
         if !voxasr_core::extents::range_fits(src.size, offset, out.len() as u64) {
             return Err(EngineError::Failed(String::from("read: out of range")));
         }
+        self.flush_staged()?;
         let mut done: usize = 0;
         let chunk = self.staging.size as usize;
         while done < out.len() {
@@ -907,6 +954,7 @@ impl Stream {
         if !voxasr_core::extents::range_fits(dst.size, offset, bytes) {
             return Err(String::from("file_to_buffer: out of range"));
         }
+        self.flush_staged().map_err(|e| e.to_string())?;
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
         let half = self.staging.size / 2;
         let mut done: u64 = 0;

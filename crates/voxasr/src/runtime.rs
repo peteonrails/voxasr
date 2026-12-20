@@ -302,7 +302,7 @@ impl Runtime {
                 if trace {
                     eprintln!("load: model weights {:.1} ms", ms(tl));
                 }
-                let weights = loader.finish();
+                let weights = loader.finish()?;
                 (Backend::Vk { ctx, weights, dec }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()), id)
             }
         };

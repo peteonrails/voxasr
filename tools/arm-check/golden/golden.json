@@ -1,0 +1,112 @@
+{
+ "source": [
+  "engine 49d2dd9, generated 2026-12-20T18:15:39-05:00",
+  "cpu: x86-64 avx512 kernels, 8 threads,  AMD Ryzen 9 9900X3D 12-Core Processor",
+  "vulkan: vulkan:0  AMD Radeon RX 7800 XT (RADV NAVI32)  ",
+  "models: sha256 as in models.txt"
+ ],
+ "golden": {
+  "cpu": {
+   "cohere-transcribe-03-2026-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in rattle period new line does it work question mark.",
+    "long30": "Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases. Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "Testing.",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-tdt-0.6b-v3-F16": {
+    "hello16k": "Hello comma this is Vox type written in Rattle period new line does it work question mark.",
+    "long30": "Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-tdt-0.6b-v3-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in rattle period new line does it work question mark.",
+    "long30": "Hello, comma. This is Vox type written in rattle period new line Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-ultra-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in Rattle period new line does it work question mark",
+    "long30": "Hello, comma, this is vox type written in rattle period new line does it work question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma this is vox type written in rattle period new line does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma, this is vox type written in rattle period new line does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "Testing.",
+    "speech_quiet": "Quiet test."
+   }
+  },
+  "vulkan-f32": {
+   "cohere-transcribe-03-2026-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in rattle period new line does it work question mark.",
+    "long30": "Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases. Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "Testing.",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-tdt-0.6b-v3-F16": {
+    "hello16k": "Hello comma this is Vox type written in Rattle period new line does it work question mark.",
+    "long30": "Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-tdt-0.6b-v3-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in Rattle period new line does it work question mark.",
+    "long30": "Hello, comma. This is Vox type written in rattle period new line Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-ultra-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in Rattle period new line does it work question mark",
+    "long30": "Hello, comma, this is vox type written in rattle period new line does it work question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma this is vox type written in rattle period new line does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma, this is vox type written in rattle period new line does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "Testing.",
+    "speech_quiet": "Quiet test."
+   }
+  },
+  "vulkan-int8": {
+   "cohere-transcribe-03-2026-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in rattle period new line does it work question mark.",
+    "long30": "Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases. Hello, this is Mox type written in rattle period new line does it work question mark. This is a longer test on voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "Testing.",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-tdt-0.6b-v3-F16": {
+    "hello16k": "Hello comma this is Vox type written in Rattle period new line does it work question mark.",
+    "long30": "Hello, comma. This is vox type written in rattle period new line does it work. Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-tdt-0.6b-v3-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in Rattle period new line does it work question mark.",
+    "long30": "Hello, comma. This is Vox type written in rattle period new line Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma. This is vox type written in rattle period new line. Does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "",
+    "speech_quiet": "Quiet test."
+   },
+   "parakeet-ultra-Q8_0": {
+    "hello16k": "Hello comma this is Vox type written in Rattle period new line does it work question mark",
+    "long30": "Hello, comma, this is vox type written in rattle period new line does it work question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello world. Quiet test. Hello, comma this is vox type written in rattle period new line does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases. Hello, comma, this is vox type written in rattle period new line does it work? Question mark. This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_hello": "Hello world.",
+    "speech_long": "This is a longer test of voice activity detection with multiple words and phrases.",
+    "speech_padded": "Testing.",
+    "speech_quiet": "Quiet test."
+   }
+  }
+ }
+}

@@ -1,0 +1,6 @@
+# The four models the check uses: voxtype's catalog entries (src/setup/model.rs,
+# GgufModelInfo: {MODELS_BASE_URL}/{engine}/{r2_dir}/{name}). Format: name size sha256 url
+parakeet-tdt-0.6b-v3-Q8_0.gguf 739508576 5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7 https://models.voxtype.io/parakeet/parakeet-tdt-0.6b-v3-q8_0-gguf/parakeet-tdt-0.6b-v3-Q8_0.gguf
+parakeet-tdt-0.6b-v3-F16.gguf 1255869856 d9ec7e2c39da7b4fec3e01e71e82c7f7bbe97741e08c0c054091bf3d520a41d3 https://models.voxtype.io/parakeet/parakeet-tdt-0.6b-v3-f16-gguf/parakeet-tdt-0.6b-v3-F16.gguf
+parakeet-ultra-Q8_0.gguf 740363168 007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59 https://models.voxtype.io/parakeet/parakeet-ultra-q8_0-a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q8_0.gguf
+cohere-transcribe-03-2026-Q8_0.gguf 2410655232 931916663432fd895423a4291a8400221802b288967ca2d435fc5e3141c9e71e https://models.voxtype.io/cohere/cohere-transcribe-03-2026-q8_0-gguf/cohere-transcribe-03-2026-Q8_0.gguf

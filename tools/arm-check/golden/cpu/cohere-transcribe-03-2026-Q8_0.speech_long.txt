@@ -1,0 +1,1 @@
+This is a longer test of voice activity detection with multiple words and phrases.

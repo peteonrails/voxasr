@@ -24,6 +24,8 @@
 //!   --mem                               print this process's GPU memory resident in VRAM and in GTT (DRM fdinfo) after load and after each file
 //!   --words                             after the transcript, one line per word: word<TAB>t0_ms<TAB>t1_ms<TAB>text
 //!   --fallback                          if the GPU is lost, reload on the CPU and retry
+//!   --language L                        language prompt of prompt-conditioned models
+//!                                       (Nemotron ASR: auto, en-US, de, ...; env VOXASR_LANGUAGE)
 //!
 //! Fault injection: VOXASR_FAULT=device_lost@N or fence_timeout@N fails the
 //! Nth GPU submission.
@@ -37,7 +39,7 @@ use voxasr::selftest;
 use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript};
 
 fn usage() -> ! {
-    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--words] [--fallback] <model.gguf> <audio.wav>...");
+    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--words] [--fallback] [--language L] <model.gguf> <audio.wav>...");
     eprintln!("       voxasr --list-devices | --inspect <model> | --vram-ballast <MiB> <seconds> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
     eprintln!("       voxasr diarize [options] <model.gguf> <wav>         (speaker turns, Sortformer)");
     eprintln!("       voxasr embed <model.gguf> <wav> [--ranges S:E,...]   (see voxasr embed --help)");
@@ -347,6 +349,7 @@ fn transcribe(rt: &Runtime, model: &mut Arc<Model>, session: &mut voxasr::Sessio
             let path0 = model_path();
             *model = rt.load(&path0, &Choice::Cpu)?;
             *session = model.session()?;
+            session.set_language(LANGUAGE.get().cloned().flatten().as_deref())?;
             session.transcribe(pcm)
         }
         Err(e) => Err(e),
@@ -354,6 +357,7 @@ fn transcribe(rt: &Runtime, model: &mut Arc<Model>, session: &mut voxasr::Sessio
 }
 
 static MODEL_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static LANGUAGE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 fn model_path() -> String {
     MODEL_PATH.get().cloned().unwrap_or_default()
@@ -541,6 +545,7 @@ fn main() {
     let mut fallback = false;
     let mut mem = false;
     let mut words = false;
+    let mut language: Option<String> = std::env::var("VOXASR_LANGUAGE").ok();
     let mut files: Vec<String> = Vec::new();
     let mut mode = "";
     let mut i = 1;
@@ -574,6 +579,7 @@ fn main() {
             "--fallback" => fallback = true,
             "--mem" => mem = true,
             "--words" => words = true,
+            "--language" => language = Some(next(&mut i)),
             _ if a.starts_with("--") => usage(),
             _ => files.push(args[i].clone()),
         }
@@ -645,6 +651,8 @@ fn main() {
     let mut model = rt.load(&files[0], &choice).unwrap_or_else(|e| die(e));
     let t_loaded = ms(t0);
     let mut session = model.session().unwrap_or_else(|e| die(e));
+    let _ = LANGUAGE.set(language.clone());
+    session.set_language(language.as_deref()).unwrap_or_else(|e| die(e));
     if std::env::var("VOXASR_LOAD_TRACE").is_ok() {
         eprintln!("load: returned {:.1} ms, session {:.1} ms", t_loaded, ms(t0));
     }

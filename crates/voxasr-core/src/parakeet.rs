@@ -387,15 +387,24 @@ pub fn words(vocab: &[String], emissions: &[Emission], frame_ms: (i64, i64)) -> 
 
 pub fn detokenize(vocab: &[String], tokens: &[usize]) -> String {
     let mut out: Vec<u8> = Vec::new();
+    // A dropped special token (Nemotron's `<en-US>` language tags) between
+    // two word starts leaves one space, not two: transcribe.cpp 0.5.2 shows
+    // ". This" for the pieces ".", "\u{2581}", "<en-US>", "\u{2581}This".
+    let mut after_special = false;
     for &t in tokens {
         if t >= vocab.len() {
             continue;
         }
         let b = vocab[t].as_bytes();
         if b.len() >= 2 && b[0] == b'<' && b[b.len() - 1] == b'>' {
+            after_special = true;
             continue;
         }
         let mut i = 0;
+        if after_special && b.len() >= 3 && b[0] == 0xe2 && b[1] == 0x96 && b[2] == 0x81 && out.last() == Some(&b' ') {
+            i = 3;
+        }
+        after_special = false;
         while i < b.len() {
             if i + 2 < b.len() && b[i] == 0xe2 && b[i + 1] == 0x96 && b[i + 2] == 0x81 {
                 out.push(b' ');
@@ -440,6 +449,9 @@ mod tests {
             vec![Word { text: String::from("Hello,"), t0_ms: 160, t1_ms: 320 }, Word { text: String::from("world."), t0_ms: 480, t1_ms: 800 }]
         );
         assert_eq!(detokenize(&vocab, &em.iter().map(|e| e.token).collect::<Vec<_>>()), "Hello, world.");
+        // A dropped special token between two word starts leaves one space.
+        let tagged: Vec<String> = ["\u{2581}a", ".", "\u{2581}", "<en-US>", "\u{2581}B", "<de-DE>", "c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(detokenize(&tagged, &[0, 1, 2, 3, 4, 5, 6]), "a. Bc");
         // A first token without U+2581 still starts a word.
         let w = words(&vocab, &[e(2, 0, 1), e(1, 1, 1)], (80, 1));
         assert_eq!(w, vec![Word { text: String::from("lo"), t0_ms: 0, t1_ms: 80 }, Word { text: String::from("Hel"), t0_ms: 80, t1_ms: 160 }]);

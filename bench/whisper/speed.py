@@ -42,9 +42,14 @@ def cmd(tool, backend, model, clips, runs):
 
 
 def run_locked(argv, log):
-    t0 = time.time()
-    r = subprocess.run(['flock', '-x', '-o', LOCK] + argv, capture_output=True, text=True)
-    wall = time.time() - t0
+    """Run argv under the exclusive lock; the wall time is taken inside
+    the lock (the wait for it is not counted)."""
+    timed = ['bash', '-c', 's=$(date +%s%N); "$@"; r=$?; e=$(date +%s%N); echo "E2E_NS $((e - s))"; exit $r', '_'] + argv
+    r = subprocess.run(['flock', '-x', '-o', LOCK] + timed, capture_output=True, text=True)
+    wall = 0.0
+    for line in r.stdout.splitlines():
+        if line.startswith('E2E_NS '):
+            wall = int(line.split()[1]) / 1e9
     log.write(f'$ {" ".join(argv)}\n{r.stdout}\n')
     return r.stdout, wall
 

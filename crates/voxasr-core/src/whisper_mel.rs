@@ -73,53 +73,72 @@ fn dft(input: &[f32], out: &mut [f32], t: &Tables) {
     }
 }
 
-fn fft(input: &[f32], out: &mut [f32], t: &Tables) {
-    let n = input.len();
+/// Recursive radix-2 FFT of `inp[..n]`, falling back to the DFT at odd
+/// lengths, with whisper.cpp's scratch layout: `inp[n..]` holds the even
+/// and then the odd half, `out[2n..]` and `out[3n..]` their transforms
+/// (`inp` at least 2n long, `out` at least 8n), so nothing is allocated.
+fn fft(inp: &mut [f32], n: usize, out: &mut [f32], t: &Tables) {
     if n == 1 {
-        out[0] = input[0];
+        out[0] = inp[0];
         out[1] = 0.0;
         return;
     }
     let half = n / 2;
     if n - half * 2 == 1 {
-        dft(input, out, t);
+        dft(&inp[..n], out, t);
         return;
     }
-    let mut even = Vec::with_capacity(half);
-    let mut odd = Vec::with_capacity(half);
-    for i in 0..half {
-        even.push(input[2 * i]);
-        odd.push(input[2 * i + 1]);
+    {
+        let (a, b) = inp.split_at_mut(n);
+        for i in 0..half {
+            b[i] = a[2 * i];
+        }
     }
-    let mut even_fft = vec![0.0f32; 2 * half];
-    let mut odd_fft = vec![0.0f32; 2 * half];
-    fft(&even, &mut even_fft, t);
-    fft(&odd, &mut odd_fft, t);
+    fft(&mut inp[n..], half, &mut out[2 * n..], t);
+    {
+        let (a, b) = inp.split_at_mut(n);
+        for i in 0..half {
+            b[i] = a[2 * i + 1];
+        }
+    }
+    fft(&mut inp[n..], half, &mut out[3 * n..], t);
     let step = N_FFT / n;
+    let (o, rest) = out.split_at_mut(2 * n);
+    let (even_fft, rest) = rest.split_at(n);
+    let odd_fft = &rest[..n];
     for k in 0..half {
         let idx = k * step;
         let re = t.cos[idx];
         let im = -t.sin[idx];
         let re_odd = odd_fft[2 * k];
         let im_odd = odd_fft[2 * k + 1];
-        out[2 * k] = even_fft[2 * k] + re * re_odd - im * im_odd;
-        out[2 * k + 1] = even_fft[2 * k + 1] + re * im_odd + im * re_odd;
-        out[2 * (k + half)] = even_fft[2 * k] - re * re_odd + im * im_odd;
-        out[2 * (k + half) + 1] = even_fft[2 * k + 1] - re * im_odd - im * re_odd;
+        o[2 * k] = even_fft[2 * k] + re * re_odd - im * im_odd;
+        o[2 * k + 1] = even_fft[2 * k + 1] + re * im_odd + im * re_odd;
+        o[2 * (k + half)] = even_fft[2 * k] - re * re_odd + im * im_odd;
+        o[2 * (k + half) + 1] = even_fft[2 * k + 1] - re * im_odd - im * re_odd;
     }
 }
 
+/// Scratch for one thread's frames.
+struct Scratch {
+    fft_in: Vec<f32>,
+    fft_out: Vec<f32>,
+    power: Vec<f32>,
+}
+
 /// One frame's log10 mel energies into `col` (`n_mel` values).
-fn frame(samples: &[f32], n_samples: usize, filters: &[f32], n_mel: usize, n_fft: usize, t: &Tables, f: usize, col: &mut [f32]) {
-    let mut fft_in = [0.0f32; N_FFT];
-    let mut fft_out = vec![0.0f32; 2 * N_FFT];
+fn frame(samples: &[f32], n_samples: usize, filters: &[f32], n_mel: usize, n_fft: usize, t: &Tables, f: usize, col: &mut [f32], sc: &mut Scratch) {
     let offset = f * HOP_LENGTH;
     let available = if n_samples - offset < N_FFT { n_samples - offset } else { N_FFT };
     for j in 0..available {
-        fft_in[j] = t.hann[j] * samples[offset + j];
+        sc.fft_in[j] = t.hann[j] * samples[offset + j];
     }
-    fft(&fft_in, &mut fft_out, t);
-    let mut power = vec![0.0f32; n_fft];
+    for j in available..N_FFT {
+        sc.fft_in[j] = 0.0;
+    }
+    fft(&mut sc.fft_in, N_FFT, &mut sc.fft_out, t);
+    let power = &mut sc.power;
+    let fft_out = &sc.fft_out;
     for j in 0..n_fft {
         power[j] = fft_out[2 * j] * fft_out[2 * j] + fft_out[2 * j + 1] * fft_out[2 * j + 1];
     }
@@ -172,8 +191,9 @@ pub fn log_mel(samples: &[f32], filters: &[f32], n_mel: usize, n_fft: usize, t: 
         let padded = &padded;
         par.run(jobs, &|j| {
             let Some(out) = slots.take(j) else { return };
+            let mut sc = Scratch { fft_in: vec![0.0f32; 2 * N_FFT], fft_out: vec![0.0f32; 8 * N_FFT], power: vec![0.0f32; n_fft] };
             for (i, col) in out.chunks_mut(n_mel).enumerate() {
-                frame(padded, with_audio, filters, n_mel, n_fft, t, j * per + i, col);
+                frame(padded, with_audio, filters, n_mel, n_fft, t, j * per + i, col, &mut sc);
             }
         });
     }

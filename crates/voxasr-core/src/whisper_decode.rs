@@ -18,6 +18,7 @@
 //! The model is reached through [`Runner`]; this module holds no tensors.
 
 use crate::ops::EngineError;
+use crate::par::{Parallel, Slots};
 use crate::whisper::{lang_id, lang_str, tokenize, Vocab, LANGUAGES};
 use crate::whisper_mel::Mel;
 
@@ -406,18 +407,34 @@ const NON_SPEECH: [&str; 55] = [
     "",
 ];
 
-fn compute_logprobs(logits: &[f32], logprobs: &mut [f32]) {
+/// `whisper_compute_logprobs`. The exponentials are computed on `par`'s
+/// threads into `logprobs` and then summed in order, so the sum is
+/// whisper.cpp's to the bit (a skipped -inf adds 0, which changes nothing).
+fn compute_logprobs(logits: &[f32], logprobs: &mut [f32], par: &dyn Parallel) {
     let mut logit_max = f32::NEG_INFINITY;
     for &l in logits {
         if l > logit_max {
             logit_max = l;
         }
     }
+    let n = logits.len();
+    let per = 8192usize;
+    let jobs = n.div_ceil(per);
+    {
+        let sizes: Vec<usize> = (0..jobs).map(|j| per.min(n - j * per)).collect();
+        let slots = Slots::new(&mut logprobs[..n], &sizes);
+        par.run(jobs, &|j| {
+            let Some(out) = slots.take(j) else { return };
+            let base = j * per;
+            for (i, o) in out.iter_mut().enumerate() {
+                let l = logits[base + i];
+                *o = if l > f32::NEG_INFINITY { (l - logit_max).exp() } else { 0.0 };
+            }
+        });
+    }
     let mut lse = 0.0f32;
-    for &l in logits {
-        if l > f32::NEG_INFINITY {
-            lse += (l - logit_max).exp();
-        }
+    for &e in &logprobs[..n] {
+        lse += e;
     }
     let lse = lse.ln() + logit_max;
     for i in 0..logits.len() {
@@ -447,7 +464,7 @@ fn max_of(v: &[f32]) -> f32 {
 /// temperature 0 needs only the timestamps' and those of the tokens that
 /// can be the most probable, which `sample_token` computes itself (the
 /// same values, so the same choice).
-fn process_logits(vocab: &Vocab, dims: &Dims, dec: &mut Decoder, raw: &[f32], p: &Params, temperature: f32, full: bool) {
+fn process_logits(vocab: &Vocab, dims: &Dims, dec: &mut Decoder, raw: &[f32], p: &Params, temperature: f32, full: bool, par: &dyn Parallel) {
     let n = dims.n_vocab;
     let is_initial = dec.seq.tokens.is_empty();
     let logits = &mut dec.logits;
@@ -531,7 +548,7 @@ fn process_logits(vocab: &Vocab, dims: &Dims, dec: &mut Decoder, raw: &[f32], p:
             *l = ninf;
         }
     }
-    compute_logprobs(logits, &mut dec.logprobs);
+    compute_logprobs(logits, &mut dec.logprobs, par);
     {
         let lp = &mut dec.logprobs;
         let mut ts_logprob = ninf;
@@ -760,7 +777,8 @@ struct Candidate {
 }
 
 /// `whisper_full_with_state` over a computed spectrogram.
-pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, params: &Params, mel: &Mel) -> Result<Output, FullError> {
+/// `par` runs the vocabulary-wide exponentials of each step.
+pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, params: &Params, mel: &Mel, par: &dyn Parallel) -> Result<Output, FullError> {
     let mut p = params.clone();
     let mut out = Output { segments: Vec::new(), lang_id: st.lang_id, steps: Vec::new(), attempts: Vec::new() };
     let auto = match &p.language {
@@ -819,7 +837,7 @@ pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, para
             probs_full: true,
         });
     }
-    let r_out = run(r, vocab, dims, st, &mut p, mel, seek_start, seek_end, &temperatures, &mut decoders, &mut out);
+    let r_out = run(r, vocab, dims, st, &mut p, mel, seek_start, seek_end, &temperatures, &mut decoders, &mut out, par);
     st.rng0 = decoders[0].rng.clone();
     r_out?;
     Ok(out)
@@ -838,6 +856,7 @@ fn run(
     temperatures: &[f32],
     decoders: &mut [Decoder],
     out: &mut Output,
+    par: &dyn Parallel,
 ) -> Result<(), FullError> {
     let n = dims.n_vocab;
     if p.no_context {
@@ -951,11 +970,11 @@ fn run(
                 // From row 0 of whisper.cpp's logits buffer (see `State`).
                 let row0: Vec<f32> = if st.logits_row0.len() == n { st.logits_row0.clone() } else { vec![0.0f32; n] };
                 let mut lp = vec![0.0f32; n];
-                compute_logprobs(&row0, &mut lp);
+                compute_logprobs(&row0, &mut lp, par);
                 no_speech_prob = if row0[vocab.nosp] == f32::NEG_INFINITY { 0.0 } else { lp[vocab.nosp].exp() };
             }
             let full = !(p.strategy == Strategy::Greedy && t_cur < 1e-6);
-            process_logits(vocab, dims, &mut decoders[0], &raw, p, t_cur, full);
+            process_logits(vocab, dims, &mut decoders[0], &raw, p, t_cur, full, par);
             for j in 1..n_cur {
                 let (head, tail) = decoders.split_at_mut(j);
                 let d0 = &head[0];
@@ -1090,7 +1109,7 @@ fn run(
                         st.logits_row0.extend_from_slice(&raw[..n]);
                         first = false;
                     }
-                    process_logits(vocab, dims, d, &raw, p, t_cur, full);
+                    process_logits(vocab, dims, d, &raw, p, t_cur, full, par);
                 }
                 i += 1;
             }

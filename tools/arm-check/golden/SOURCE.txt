@@ -1,4 +1,4 @@
-engine 49d2dd9, generated 2026-12-20T18:15:39-05:00
+engine 9ab8038, generated 2026-12-20T18:25:26-05:00
 cpu: x86-64 avx512 kernels, 8 threads,  AMD Ryzen 9 9900X3D 12-Core Processor
 vulkan: vulkan:0  AMD Radeon RX 7800 XT (RADV NAVI32)  
 models: sha256 as in models.txt

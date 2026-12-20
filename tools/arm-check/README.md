@@ -1,8 +1,12 @@
 # arm-check: voxasr on a Snapdragon laptop
 
 A self-contained check of the native engine on real Snapdragon hardware:
-the AArch64 CPU kernel sets, Vulkan on Mesa's turnip, transcript parity
-against golden transcripts from the x86-64 desktop, and a speed table. It
+the AArch64 CPU kernel sets, Vulkan on Mesa's turnip (and each fallback
+forced), transcript parity against golden transcripts from the x86-64
+desktop, voxtype itself on the native runtime, and a speed table. It ships
+two prebuilt aarch64 binaries: `bin/voxasr` (the engine CLI, generic
+ARMv8-A) and `bin/voxtype` (built like the release aarch64-cpu image:
+neoverse-n1 baseline, plus `native-engine`). It
 was written before anyone here had the hardware: everything it checks was
 first verified under qemu-aarch64 and with Vulkan features forced off on an
 RX 7800 XT (see PROGRESS.md, "aarch64").
@@ -67,13 +71,21 @@ with exactly those hashes.
    paths) and with the int8 GEMMs forced on (`VOXVK_INT_DOT=1`; turnip
    emulates signed packed dot products, so they are off by default there).
 3. `parity/`: every model on six clips (`clips/`: 1 s to 30 s) on each CPU
-   set, on Vulkan, and on Vulkan with int8 forced, compared with
-   `golden/` (also in `golden/golden.json`): x86-64 CPU (`cpu`), the RX
-   7800 XT with f32 GEMMs (`vulkan-f32`) and with int8 GEMMs
-   (`vulkan-int8`); `golden/SOURCE.txt` says what made them. `parity.tsv`
+   set, on Vulkan, and on Vulkan with each fallback forced: int8 GEMMs on
+   (`VOXVK_INT_DOT=1`), off (`VOXVK_DENY=int_dot`), every optional kernel
+   denied (`VOXVK_DENY_KERNELS=...`), and 28 KB of shared memory
+   (`VOXVK_MAX_SHARED=28000`). Compared with `golden/` (also in
+   `golden/golden.json`), all from the x86-64 desktop: CPU (`cpu`), the RX
+   7800 XT with f32 GEMMs (`vulkan-f32`), int8 GEMMs (`vulkan-int8`), every
+   optional kernel denied (`vulkan-denyopt`) and 28 KB of shared memory
+   (`vulkan-shared28k`); `golden/SOURCE.txt` says what made them. `parity.tsv`
    lists which goldens each transcript equals; `differences.txt` shows
    any that differ next to the goldens; `compare.<model>.txt` is
    `voxasr --compare` (CPU against GPU encoder outputs in one process).
+   `voxtype/`: `voxtype transcribe` (native runtime) per model on three
+   clips, on the CPU and on Vulkan, against the same goldens. It runs
+   with HOME and the XDG directories inside the results, so the user's
+   voxtype config and state are neither read nor written.
 4. `speed/speed.tsv`: per model on a 5 s and a 30 s clip: steady state
    (one process, a warmup, then the median of 5 runs) on the CPU at 4, 8
    and all threads, each CPU kernel set at 8 threads, Vulkan, and Vulkan
@@ -90,8 +102,10 @@ with exactly those hashes.
   qemu all three did, on all four models and every clip.
 - Vulkan: turnip has not been run. A transcript equal to any golden is
   "same"; the default on Adreno uses f32 GEMMs, so `vulkan-f32` or `cpu`
-  are the likely matches. Known near-tie: Parakeet Q8_0 `hello16k`
-  ("Rattle" on the RX 7800 XT, "rattle" on the CPU).
+  are the likely matches. Known near-ties: Parakeet Q8_0 `hello16k`
+  ("Rattle" on the RX 7800 XT, "rattle" on the CPU), and Q8_0 `long30`
+  with every optional kernel denied ("does it work." instead of "Does it
+  work?", which is why that run has its own golden).
 - If the Vulkan device is not used, `sys/identity.txt` and
   `sys/vk-caps.json` say why (`missing`), and the Vulkan rows are skipped.
 
@@ -131,7 +145,9 @@ tools/arm-check/build-kit.sh            # aarch64 binary + clips, pack the tarba
 GOLDEN=1 tools/arm-check/build-kit.sh   # also regenerate golden/ (needs the RX 7800 XT)
 ```
 
-It cross-builds `bin/voxasr` for generic ARMv8-A with the user-space
-toolchain in `~/.local/share/voxasr-arm` (see PROGRESS.md) and writes
-`target/arm-check-kit-<commit>.tar.gz`. `bin/`, `clips/` and `VERSION`
+It cross-builds `bin/voxasr` for generic ARMv8-A and `bin/voxtype` from
+`~/Work/voxtype/.worktrees/native-arm` (override with `VOXTYPE_DIR`, skip
+with `SKIP_VOXTYPE=1`) with the user-space toolchain in
+`~/.local/share/voxasr-arm` (see PROGRESS.md) and writes
+`target/arm-check-kit-<commit>.tar.gz` (about 15 MB). `bin/`, `clips/` and `VERSION`
 are build outputs and not committed; `golden/` is.

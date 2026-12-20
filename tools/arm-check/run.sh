@@ -131,6 +131,7 @@ fi
 
 # ------------------------------------------------------------------ parity
 G=$KIT/golden
+GOLDENS="cpu vulkan-f32 vulkan-int8 vulkan-denyopt vulkan-shared28k"
 # One process per model and backend, every clip; "path<TAB>text" per clip.
 # Arguments: tag, model, extra environment ("" or VAR=value), then CLI flags.
 parity_run() {
@@ -140,7 +141,7 @@ parity_run() {
 }
 match() {  # which goldens a transcript equals
   local m=$1 c=$2 f=$3 hit=""
-  for g in cpu vulkan-f32 vulkan-int8; do
+  for g in $GOLDENS; do
     [ -r "$G/$g/$m.$c.txt" ] && cmp -s "$f" "$G/$g/$m.$c.txt" && hit="$hit${hit:+,}$g"
   done
   echo "${hit:-NONE}"
@@ -152,12 +153,18 @@ if [ "${SKIP_PARITY:-0}" != 1 ] && [ -n "$HAVE" ]; then
   for s in $ARM_SETS; do BACKENDS="$BACKENDS cpu-$s"; done
   [ $VK = 1 ] && BACKENDS="$BACKENDS vulkan"
   [ $VK = 1 ] && [ $INTDOT_EXT = 1 ] && BACKENDS="$BACKENDS vulkan-int8forced"
+  # Each VOXVK fallback forced: no int8 GEMMs, every optional kernel
+  # denied, and 28 KB of shared memory (drops gemm_big8, plain flash).
+  [ $VK = 1 ] && BACKENDS="$BACKENDS vulkan-noint vulkan-denyopt vulkan-shared28k"
   for b in $BACKENDS; do
     for m in $HAVE; do
       case $b in
         cpu-*) rc=$(parity_run $b $m "" --device cpu --kernels ${b#cpu-}); expect=cpu;;
         vulkan) rc=$(parity_run $b $m "" --device vulkan); expect=vulkan;;
         vulkan-int8forced) rc=$(parity_run $b $m VOXVK_INT_DOT=1 --device vulkan); expect=vulkan-int8;;
+        vulkan-noint) rc=$(parity_run $b $m VOXVK_DENY=int_dot --device vulkan); expect=vulkan;;
+        vulkan-denyopt) rc=$(parity_run $b $m VOXVK_DENY_KERNELS=$OPTIONAL_KERNELS --device vulkan); expect=vulkan;;
+        vulkan-shared28k) rc=$(parity_run $b $m VOXVK_MAX_SHARED=28000 --device vulkan); expect=vulkan;;
       esac
       for c in $CLIPS; do
         f=$RES/parity/$b.$m.$c.txt
@@ -171,7 +178,7 @@ if [ "${SKIP_PARITY:-0}" != 1 ] && [ -n "$HAVE" ]; then
         [ -s "$f" ] || r="EMPTY(exit $rc)"
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' $b $m $c $expect "$hit" "$r" | tee -a "$RES/parity/parity.tsv"
         if [ "$r" = DIFFERS ]; then
-          { echo "== $b $m $c"; echo "got:    $(cat "$f")"; for g in cpu vulkan-f32 vulkan-int8; do [ -r "$G/$g/$m.$c.txt" ] && echo "$g: $(cat "$G/$g/$m.$c.txt")"; done; } >> "$RES/parity/differences.txt"
+          { echo "== $b $m $c"; echo "got:    $(cat "$f")"; for g in $GOLDENS; do [ -r "$G/$g/$m.$c.txt" ] && echo "$g: $(cat "$G/$g/$m.$c.txt")"; done; } >> "$RES/parity/differences.txt"
         fi
       done
     done
@@ -182,6 +189,38 @@ if [ "${SKIP_PARITY:-0}" != 1 ] && [ -n "$HAVE" ]; then
       "$BIN" --compare "$MODELS_DIR/$m.gguf" "$(clip hello16k)" > "$RES/parity/compare.$m.txt" 2>&1
     done
   fi
+fi
+
+# ----------------------------------------------------------------- voxtype
+# The shipping path: `voxtype transcribe` with the native runtime, on the CPU
+# and on Vulkan. HOME and XDG dirs point into the results so nothing of the
+# user's voxtype (config, state, GPU quarantine notes) is read or written.
+if [ "${SKIP_PARITY:-0}" != 1 ] && [ -n "$HAVE" ] && [ -x "$KIT/bin/voxtype" ]; then
+  say "3b/5 voxtype transcribe (native runtime)"
+  V=$RES/voxtype
+  mkdir -p "$V"/home/{cfg,state,data,cache,run}
+  chmod 700 "$V/home/run"
+  "$KIT/bin/voxtype" --version > "$V/version.txt" 2>&1
+  printf 'device\tmodel\tclip\tmatches\tresult\n' > "$V/voxtype.tsv"
+  DEVS=cpu; [ $VK = 1 ] && DEVS="cpu vulkan"
+  for d in $DEVS; do
+    for m in $HAVE; do
+      case $m in cohere-*) fam=cohere;; *) fam=parakeet;; esac
+      cfg=$V/$d.$m.toml
+      printf 'engine = "%s"\n\n[%s]\nmodel = "%s"\nruntime = "native"\n\n[inference]\ndevice = "%s"\n' $fam $fam "$MODELS_DIR/$m.gguf" $d > "$cfg"
+      for c in speech_long hello16k long30; do
+        f=$V/$d.$m.$c.txt
+        env HOME="$V/home" XDG_CONFIG_HOME="$V/home/cfg" XDG_STATE_HOME="$V/home/state" XDG_DATA_HOME="$V/home/data" \
+          XDG_CACHE_HOME="$V/home/cache" XDG_RUNTIME_DIR="$V/home/run" \
+          "$KIT/bin/voxtype" -c "$cfg" -v transcribe "$(clip $c)" > "$V/$d.$m.$c.out" 2> "$V/$d.$m.$c.err"
+        tail -1 "$V/$d.$m.$c.out" > "$f"
+        hit=$(match $m $c "$f")
+        if [ $d = cpu ]; then [[ ",$hit," == *",cpu,"* ]] && r=same || r=DIFFERS; else [ "$hit" != NONE ] && r=same || r=DIFFERS; fi
+        [ -s "$f" ] || r=EMPTY
+        printf '%s\t%s\t%s\t%s\t%s\n' $d $m $c "$hit" "$r" | tee -a "$V/voxtype.tsv"
+      done
+    done
+  done
 fi
 
 # ------------------------------------------------------------------- speed
@@ -260,6 +299,10 @@ cat /proc/loadavg > "$RES/sys/loadavg-end.txt"
     echo; echo "parity (same/DIFFERS/EMPTY per backend):"
     awk -F'\t' 'NR>1{n[$1" "$6]++} END{for (k in n) print "  " k ": " n[k]}' "$RES/parity/parity.tsv" | sort
     [ -s "$RES/parity/differences.txt" ] && echo "  differences: parity/differences.txt"
+  fi
+  if [ -r "$RES/voxtype/voxtype.tsv" ]; then
+    echo; echo "voxtype transcribe (native runtime):"
+    awk -F'\t' 'NR>1{n[$1" "$5]++} END{for (k in n) print "  " k ": " n[k]}' "$RES/voxtype/voxtype.tsv" | sort
   fi
   if [ -r "$RES/speed/speed.tsv" ]; then
     echo; echo "speed (ms per transcription, x realtime; steady unless marked):"

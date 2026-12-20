@@ -272,6 +272,8 @@ impl Runtime {
                 if trace {
                     eprintln!("load: header + device {:.1} ms", ms(tl));
                 }
+                // Before any weight: see `arena_reserve`.
+                let reserve = ctx.buffer(arena_reserve(), false).ok();
                 let mut loader = VkLoader::new(&ctx)?;
                 // Only F16 tensors are used in place (Q8_0 is repacked).
                 let f16: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_F16).map(|t| (t.start, t.nbytes)).collect();
@@ -287,7 +289,7 @@ impl Runtime {
                     eprintln!("load: model weights {:.1} ms", ms(tl));
                 }
                 let weights = loader.finish()?;
-                (Backend::Vk { ctx, weights, dec }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()))
+                (Backend::Vk { ctx, weights, dec, reserve: Mutex::new(reserve) }, def, format!("vulkan:{} ({})", desc.index, desc.name), info(&g, src.len()))
             }
         };
         let mut def = def;
@@ -355,7 +357,24 @@ fn host_decode_env() -> bool {
 #[allow(clippy::large_enum_variant)]
 enum Backend {
     Cpu(Arc<CpuWeights>),
-    Vk { ctx: Arc<DeviceCtx>, weights: Arc<VkWeights>, dec: VkTdtWeights },
+    Vk {
+        ctx: Arc<DeviceCtx>,
+        weights: Arc<VkWeights>,
+        dec: VkTdtWeights,
+        /// VRAM held for the first session's activations (see `arena_reserve`).
+        reserve: Mutex<Option<voxasr_vk::ctx::Buffer>>,
+    },
+}
+
+/// Bytes of VRAM a Vulkan load sets aside before the weights for the first
+/// session's activations (VOXASR_VK_ARENA_MB, default 192). On a nearly
+/// full card whatever is allocated last falls back to system memory (GTT)
+/// and is never moved back; activations are written and read many times a
+/// pass (split-K partials above all) while weights are read once, so the
+/// weights should be the ones that spill. The reserve is freed just before
+/// the session's arena is allocated, which then takes its place.
+fn arena_reserve() -> u64 {
+    std::env::var("VOXASR_VK_ARENA_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(192) << 20
 }
 
 pub struct Model {
@@ -410,7 +429,7 @@ impl Model {
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
-            Backend::Vk { ctx, weights, dec } => {
+            Backend::Vk { ctx, weights, dec, .. } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
                 let st = VkTdtState::new(dec, &mut v)?;
                 SessionOps::Vk(v, st)
@@ -497,6 +516,13 @@ impl Session {
         let n_mels = m.mel.n_mels;
         if let SessionOps::Vk(v, _) = &mut self.ops {
             v.ensure_staging((cap * n_mels * 4) as u64)?;
+        }
+        if let Backend::Vk { reserve, .. } = &model.backend {
+            // Hand the VRAM set aside at load to this arena.
+            drop(match reserve.lock() {
+                Ok(mut g) => g.take(),
+                Err(p) => p.into_inner().take(),
+            });
         }
         let ops = self.ops.ops();
         let plan = m.encoder.plan(ops, cap)?;

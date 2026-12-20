@@ -17,6 +17,7 @@
 //!   --repeat N                          run each file N times, report the fastest
 //!   --runs N                            one warmup, then N timed runs; print the median
 //!   --timings                           print timings to stderr
+//!   --mem                               print this process's GPU memory resident in VRAM and in GTT (DRM fdinfo) after load and after each file
 //!   --fallback                          if the GPU is lost, reload on the CPU and retry
 //!
 //! Fault injection: VOXASR_FAULT=device_lost@N or fence_timeout@N fails the
@@ -29,7 +30,7 @@ use voxasr::selftest;
 use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript};
 
 fn usage() -> ! {
-    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--fallback] <model.gguf> <audio.wav>...");
+    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--fallback] <model.gguf> <audio.wav>...");
     eprintln!("       voxasr --list-devices | --inspect <model> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
     std::process::exit(2);
 }
@@ -221,6 +222,40 @@ fn process_stats() -> (u64, usize, Option<u64>) {
     (rss, fds, vram)
 }
 
+/// This process's GPU memory by placement, from DRM fdinfo: (resident in
+/// VRAM, resident in GTT, i.e. system memory), in bytes, summed over its
+/// DRM file descriptors. `None` when no descriptor reports them.
+fn drm_resident() -> Option<(u64, u64)> {
+    let mut out: Option<(u64, u64)> = None;
+    for e in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
+        let Ok(s) = std::fs::read_to_string(e.path()) else { continue };
+        for l in s.lines() {
+            let mut it = l.split_whitespace();
+            let (Some(key), Some(v), unit) = (it.next(), it.next().and_then(|v| v.parse::<u64>().ok()), it.next()) else { continue };
+            let bytes = match unit {
+                Some("KiB") => v << 10,
+                Some("MiB") => v << 20,
+                _ => v,
+            };
+            let o = out.get_or_insert((0, 0));
+            match key {
+                "drm-resident-vram:" => o.0 += bytes,
+                "drm-resident-gtt:" => o.1 += bytes,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// `--mem`: where this process's GPU memory sits.
+fn report_mem(when: &str) {
+    match drm_resident() {
+        Some((v, g)) => eprintln!("mem {}: resident vram {} MiB, gtt {} MiB", when, v >> 20, g >> 20),
+        None => eprintln!("mem {}: no DRM memory reported", when),
+    }
+}
+
 /// GPU device nodes this process holds open (`/dev/dri/*`, `/dev/nvidia*`,
 /// `/dev/kfd`), as a list for the log, or "none".
 fn device_nodes() -> String {
@@ -301,6 +336,7 @@ fn main() {
     let mut reload: usize = 0;
     let mut timings = false;
     let mut fallback = false;
+    let mut mem = false;
     let mut files: Vec<String> = Vec::new();
     let mut mode = "";
     let mut i = 1;
@@ -331,6 +367,7 @@ fn main() {
             "--repeat" => repeat = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--timings" => timings = true,
             "--fallback" => fallback = true,
+            "--mem" => mem = true,
             _ if a.starts_with("--") => usage(),
             _ => files.push(args[i].clone()),
         }
@@ -400,6 +437,9 @@ fn main() {
         eprintln!("load: returned {:.1} ms, session {:.1} ms", t_loaded, ms(t0));
     }
     eprintln!("voxasr: device {}, {} CPU threads, model loaded in {:.0} ms", model.device, rt.threads(), ms(t0));
+    if mem {
+        report_mem("after load");
+    }
     for f in &files[1..] {
         let pcm = read_wav(f);
         let name = f.rsplit('/').next().unwrap_or(f.as_str());
@@ -410,6 +450,9 @@ fn main() {
                 if r > 0 {
                     all.push(t);
                 }
+            }
+            if mem {
+                report_mem(&format!("after {}", name));
             }
             all.sort_by(|a, b| a.timings.total_ms.total_cmp(&b.timings.total_ms));
             let med = &all[all.len() / 2];
@@ -426,6 +469,9 @@ fn main() {
             if best.as_ref().map(|b| t.timings.total_ms < b.timings.total_ms).unwrap_or(true) {
                 best = Some(t);
             }
+        }
+        if mem {
+            report_mem(&format!("after {}", name));
         }
         if let Some(t) = best {
             if timings {

@@ -267,7 +267,9 @@ impl Runtime {
                     eprintln!("load: header + device {:.1} ms", ms(tl));
                 }
                 let mut loader = VkLoader::new(&ctx)?;
-                loader.load_bulk(path, g.data_start, g.file_len - g.data_start).map_err(Error::Device)?;
+                // Only F16 tensors are used in place (Q8_0 is repacked).
+                let f16: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_F16).map(|t| (t.start, t.nbytes)).collect();
+                loader.load_bulk(path, &f16).map_err(Error::Device)?;
                 if trace {
                     eprintln!("load: bulk weights {:.1} ms", ms(tl));
                 }

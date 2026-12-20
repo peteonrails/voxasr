@@ -9,6 +9,7 @@ MD=$HOME/.local/share/voxtype/models; LOCK=/home/pete/Work/rattle-src/bench.lock
 for m in $MODELS; do for f in "$@"; do
   for rt in legacy native; do
     t0=$(date +%s%N)
+    while grep -q -- '-> FLOCK  ADVISORY  WRITE .*:44742734 ' /proc/locks; do sleep 5; done
     out=$(env XDG_CONFIG_HOME=$S/cfg XDG_RUNTIME_DIR=$S/run XDG_DATA_HOME=$S/data XDG_STATE_HOME=$S/state XDG_CACHE_HOME=$S/cache VOXTYPE_RUNTIME=$rt flock -s -o $LOCK "$B" --engine whisper --model $MD/ggml-$m.bin transcribe "$f" 2>/dev/null | tail -n 1)
     t1=$(date +%s%N)
     eval "t_$rt=$(( (t1 - t0) / 1000000 ))"; eval "o_$rt=\$out"

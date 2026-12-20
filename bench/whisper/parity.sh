@@ -16,13 +16,13 @@ for m in $MODELS; do
   for b in $BACKENDS; do
     tag="$b.$m"
     if [ "$b" = cpu ]; then
-      flock -s -o $LOCK nice "$REFCPU" -t 4 "$@" "$MD/ggml-$m.bin" $CLIPS > "$OUT/ref.$tag.txt" 2> "$OUT/ref.$tag.err"
+      yield_lock; flock -s -o $LOCK nice "$REFCPU" -t 4 "$@" "$MD/ggml-$m.bin" $CLIPS > "$OUT/ref.$tag.txt" 2> "$OUT/ref.$tag.err"
       sleep 2
-      flock -s -o $LOCK nice "$NAT" whisper --device cpu -t 4 "$@" "$MD/ggml-$m.bin" $CLIPS > "$OUT/nat.$tag.txt" 2> "$OUT/nat.$tag.err"
+      yield_lock; flock -s -o $LOCK nice "$NAT" whisper --device cpu -t 4 "$@" "$MD/ggml-$m.bin" $CLIPS > "$OUT/nat.$tag.txt" 2> "$OUT/nat.$tag.err"
     else
-      flock -s -o $LOCK nice "$REFVK" --gpu -t 4 "$@" "$MD/ggml-$m.bin" $CLIPS > "$OUT/ref.$tag.txt" 2> "$OUT/ref.$tag.err"
+      yield_lock; flock -s -o $LOCK nice "$REFVK" --gpu -t 4 "$@" "$MD/ggml-$m.bin" $CLIPS > "$OUT/ref.$tag.txt" 2> "$OUT/ref.$tag.err"
       sleep 2
-      flock -s -o $LOCK nice "$NAT" whisper --device vulkan -t 4 "$@" "$MD/ggml-$m.bin" $CLIPS > "$OUT/nat.$tag.txt" 2> "$OUT/nat.$tag.err"
+      yield_lock; flock -s -o $LOCK nice "$NAT" whisper --device vulkan -t 4 "$@" "$MD/ggml-$m.bin" $CLIPS > "$OUT/nat.$tag.txt" 2> "$OUT/nat.$tag.err"
     fi
     sleep 2
     python3 -I "$(dirname "$0")/cmp.py" "$OUT" "$tag"

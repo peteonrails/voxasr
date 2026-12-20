@@ -20,3 +20,6 @@ MLCLIPS="$(ls $AUD/ml/*.wav | tr '\n' ' ') $FIX/speech_long.wav $AUD/corpus/c1_I
 # quiet speech.
 DEGEN="$FIX/speech_quiet.wav $AUD/silence5.wav $FIX/silence_2s.wav $FIX/white_noise.wav $FIX/low_noise.wav $FIX/tone_440hz.wav $FIX/mixed_tones.wav $AUD/corpus/c1_IS1009a_300_14.wav"
 [ "${CLIPSET:-en}" = degen ] && CLIPS=$DEGEN
+# Before each new shared-lock job: let a queued exclusive waiter go first
+# (flock has no FIFO; overlapping shared holders starve it).
+yield_lock() { while grep -q -- '-> FLOCK  ADVISORY  WRITE .*:44742734 ' /proc/locks; do sleep 5; done; }

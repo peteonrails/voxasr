@@ -1,0 +1,62 @@
+Whisper parity at c73fbff (engine) vs whisper-rs 0.16.0 / whisper.cpp 1.8.3, voxtype's parameters.
+CPU: engine avx512, 4 threads; whisperref native (AVX-512) build. Vulkan: RX 7800 XT (RADV).
+Per setting: runs with identical segments (times and text) / runs. Fresh state per file.
+
+dir              model           cpu nat=ref  vk nat=ref  ref cpu=vk  nat cpu=vk nat vk=ref cpu
+c-en             base.en               21/22           -           -           -              -
+c-en             large-v3-turbo        22/22           -           -           -              -
+c-en             small                 22/22           -           -           -              -
+c-en             small.en              22/22           -           -           -              -
+c-en             tiny.en               22/22           -           -           -              -
+c-ml-auto        large-v3-turbo        23/23           -           -           -              -
+c-ml-auto        small                 22/23           -           -           -              -
+c-ml-translate   small                 23/23           -           -           -              -
+c-ml-detect      small                 22/23           -           -           -              -
+c-prompt         base.en               20/22       16/22       16/22       22/22          20/22
+c-prompt         small                 22/22       19/22       19/22       22/22          22/22
+c-prompt         small.en              22/22       22/22       22/22       22/22          22/22
+c-prompt         tiny.en               19/22       15/22       16/22       21/22          19/22
+c-timed          base.en               21/22       18/22       19/22       22/22          21/22
+c-timed          small                 22/22       19/22       19/22       22/22          22/22
+c-timed          small.en              22/22       21/22       21/22       22/22          22/22
+c-timed          tiny.en               21/22       17/22       17/22       22/22          21/22
+c-ctxopt         base.en               19/22       17/22       18/22       21/22          19/22
+c-ctxopt         small                 22/22       21/22       21/22       22/22          22/22
+c-ctxopt         small.en              22/22       22/22       22/22       22/22          22/22
+c-ctxopt         tiny.en               22/22       19/22       19/22       22/22          22/22
+c-beam           base.en               18/22       15/22       15/22       22/22          18/22
+c-beam           small                 21/22       18/22       18/22       21/22          22/22
+c-beam           small.en              21/22       19/22       19/22       22/22          21/22
+c-beam           tiny.en               21/22       11/22       11/22       21/22          22/22
+c-beam-runs      base.en               23/24       23/24       22/24       24/24          23/24
+c-beam-runs      small                 24/24       20/24       20/24       24/24          24/24
+c-beam-runs      small.en              24/24       22/24       22/24       24/24          24/24
+c-beam-runs      tiny.en               24/24       22/24       22/24       24/24          24/24
+c-temp-runs      base.en               23/24       19/24       19/24       23/24          23/24
+c-temp-runs      small                 19/24       17/24       17/24       22/24          19/24
+c-temp-runs      small.en              23/24       17/24       17/24       23/24          24/24
+c-temp-runs      tiny.en               21/24       17/24       17/24       22/24          21/24
+v-en             base.en                   -       19/22           -           -              -
+v-en             large-v3                  -       20/22           -           -              -
+v-en             large-v3-turbo            -       15/22           -           -              -
+v-en             small                     -       19/22           -           -              -
+v-en             small.en                  -       21/22           -           -              -
+v-en             tiny.en                   -       18/22           -           -              -
+v-ml-auto        large-v3                  -       23/23           -           -              -
+v-ml-auto        large-v3-turbo            -       21/23           -           -              -
+v-ml-auto        small                     -       20/23           -           -              -
+v-ml-translate   large-v3                  -       17/23           -           -              -
+v-ml-translate   small                     -       21/23           -           -              -
+v-ml-detect      large-v3-turbo            -       21/23           -           -              -
+v-ml-detect      small                     -       20/23           -           -              -
+
+Vulkan vs CPU across dirs (default params, c-en/v-en; multilingual c-ml-*/v-ml-*):
+  tiny.en: vk nat=ref 18/22  ref cpu=vk 18/22  nat cpu=vk 22/22  nat vk=ref cpu 22/22 
+  base.en: vk nat=ref 19/22  ref cpu=vk 20/22  nat cpu=vk 22/22  nat vk=ref cpu 21/22 
+  small.en: vk nat=ref 21/22  ref cpu=vk 21/22  nat cpu=vk 22/22  nat vk=ref cpu 22/22 
+  small: vk nat=ref 19/22  ref cpu=vk 19/22  nat cpu=vk 22/22  nat vk=ref cpu 22/22 
+  large-v3-turbo: vk nat=ref 15/22  ref cpu=vk 15/22  nat cpu=vk 22/22  nat vk=ref cpu 22/22 
+  v-ml-auto small: vk nat=ref 20/23  ref cpu=vk 21/23  nat cpu=vk 23/23  nat vk=ref cpu 22/23 
+  v-ml-auto large-v3-turbo: vk nat=ref 21/23  ref cpu=vk 21/23  nat cpu=vk 23/23  nat vk=ref cpu 23/23 
+  v-ml-translate small: vk nat=ref 21/23  ref cpu=vk 21/23  nat cpu=vk 23/23  nat vk=ref cpu 23/23 
+  v-ml-detect small: vk nat=ref 20/23  ref cpu=vk 21/23  nat cpu=vk 23/23  nat vk=ref cpu 22/23 

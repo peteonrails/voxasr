@@ -367,14 +367,15 @@ enum Backend {
 }
 
 /// Bytes of VRAM a Vulkan load sets aside before the weights for the first
-/// session's activations (VOXASR_VK_ARENA_MB, default 192). On a nearly
-/// full card whatever is allocated last falls back to system memory (GTT)
-/// and is never moved back; activations are written and read many times a
-/// pass (split-K partials above all) while weights are read once, so the
-/// weights should be the ones that spill. The reserve is freed just before
-/// the session's arena is allocated, which then takes its place.
+/// session's activations (VOXASR_VK_ARENA_MB, default 128, about a 35 s
+/// clip's arena). On a nearly full card whatever is allocated last falls
+/// back to system memory (GTT) and is never moved back; activations are
+/// written and read many times a pass (split-K partials above all) while
+/// weights are read once, so the weights should be the ones that spill. The
+/// reserve is freed just before the session's arena is allocated, which
+/// then takes its place.
 fn arena_reserve() -> u64 {
-    std::env::var("VOXASR_VK_ARENA_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(192) << 20
+    std::env::var("VOXASR_VK_ARENA_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128) << 20
 }
 
 pub struct Model {

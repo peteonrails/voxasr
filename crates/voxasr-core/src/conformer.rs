@@ -90,6 +90,9 @@ pub struct Plan {
     pub cv: Buf,
 }
 
+/// Output frames per subsampling window (15.36 s of audio at 80 ms).
+pub const SUB_CHUNK: usize = 192;
+
 pub fn encoder_len(n_mel: usize) -> usize {
     s2_len(s2_len(s2_len(n_mel)))
 }
@@ -128,23 +131,25 @@ impl Encoder {
             wide = 3 * d;
         }
         let a = ops.arena_create();
-        // The subsampling runs s1 -> s2a -> s2b -> s3a -> s3b, each stage
-        // reading only the one before it, so two buffers carry all five:
-        // s2b and s3b reuse s1 (dead after the first depthwise conv), s3a
-        // reuses s2a. s1 alone is ~60% of the arena.
+        // The subsampling up to its last depthwise conv runs in windows of
+        // SUB_CHUNK output frames (plus one frame of context), so s1 and s2
+        // stop growing with the clip: at full length s1 alone was ~60% of
+        // the arena. s2b reuses s1 (dead after the first depthwise conv).
+        // s3a and s3b are full length (small); s3b reuses s1 when it fits.
         let alias = |b: Buf, len: usize| Buf { id: b.id, len, off: b.off };
+        let w3 = t.min(SUB_CHUNK + 1);
         let plan = (|| -> Result<Plan, EngineError> {
-            let s1 = ops.buffer(a, t1 * f1 * c)?;
-            let s2a = ops.buffer(a, t2 * f2 * c)?;
+            let s1 = ops.buffer(a, t1.min(4 * w3) * f1 * c)?;
+            let s3b = if s1.len >= t * f3 * c { alias(s1, t * f3 * c) } else { ops.buffer(a, t * f3 * c)? };
             Ok(Plan {
                 arena: a,
                 cap_mel,
                 mel: ops.buffer(a, cap_mel * self.n_mels)?,
                 s1,
-                s2a,
-                s2b: alias(s1, t2 * f2 * c),
-                s3a: alias(s2a, t * f3 * c),
-                s3b: alias(s1, t * f3 * c),
+                s2a: ops.buffer(a, t2.min(2 * w3) * f2 * c)?,
+                s2b: alias(s1, t2.min(2 * w3) * f2 * c),
+                s3a: ops.buffer(a, t * f3 * c)?,
+                s3b,
                 x: ops.buffer(a, t * d)?,
                 x2: ops.buffer(a, t * d)?,
                 h: ops.buffer(a, t * d)?,
@@ -172,15 +177,38 @@ impl Encoder {
         let f0 = self.n_mels;
         let f1 = s2_len(f0);
         let f2 = s2_len(f1);
-        let t1 = s2_len(n_mel);
-        let t2 = s2_len(t1);
-        let t = s2_len(t2);
+        let t = encoder_len(n_mel);
         let d = self.d_model;
-        ops.conv2d_s2_relu(plan.mel, plan.s1, n_mel, f0, &s.conv0_w, &s.conv0_b);
-        ops.dwconv2d_s2(plan.s1, plan.s2a, t1, f1, c, &s.dw1_w, &s.dw1_b);
-        ops.matmul(plan.s2a, &s.pw1_w, Some(&s.pw1_b), plan.s2b, t2 * f2, Act::Relu, 0.0);
-        ops.dwconv2d_s2(plan.s2b, plan.s3a, t2, f2, c, &s.dw2_w, &s.dw2_b);
-        ops.matmul(plan.s3a, &s.pw2_w, Some(&s.pw2_b), plan.s3b, t * s2_len(f2), Act::Relu, 0.0);
+        let f3 = s2_len(f2);
+        // Output frames [q0, q1) of the subsampling need mel frames
+        // [8 q0 - 7, 8 q1 - 1]. A window starts one output frame early, at
+        // mel 8 (q0 - 1), so the zero padding its convolutions add at the
+        // start only reaches frame q0 - 1, which the window before it then
+        // overwrites: windows run last to first. Every kept value comes
+        // from the same inputs as on the whole clip, and the last pointwise
+        // conv runs once over the whole length, as before.
+        // Every window is full size (the last one overlaps the one before
+        // it), so each pass has the same shape and a backend picks the same
+        // kernels for it whatever the clip length; a short tail window had
+        // the GPU split the pointwise conv's K and round differently.
+        let mut windows: Vec<(usize, usize)> = Vec::new();
+        let mut q = 0;
+        while q + SUB_CHUNK < t {
+            windows.push((q, q + SUB_CHUNK));
+            q += SUB_CHUNK;
+        }
+        windows.push((t.saturating_sub(SUB_CHUNK), t));
+        for &(q0, q1) in windows.iter().rev() {
+            let (start, skip) = if q0 == 0 { (0, 0) } else { (8 * (q0 - 1), 1) };
+            let end = if q1 == t { n_mel } else { 8 * q1 };
+            let l1 = s2_len(end - start);
+            let l2 = s2_len(l1);
+            ops.conv2d_s2_relu(plan.mel.view(start * f0), plan.s1, end - start, f0, &s.conv0_w, &s.conv0_b);
+            ops.dwconv2d_s2(plan.s1, plan.s2a, l1, f1, c, &s.dw1_w, &s.dw1_b);
+            ops.matmul(plan.s2a, &s.pw1_w, Some(&s.pw1_b), plan.s2b, l2 * f2, Act::Relu, 0.0);
+            ops.dwconv2d_s2(plan.s2b, plan.s3a.view((q0 - skip) * f3 * c), l2, f2, c, &s.dw2_w, &s.dw2_b);
+        }
+        ops.matmul(plan.s3a, &s.pw2_w, Some(&s.pw2_b), plan.s3b, t * f3, Act::Relu, 0.0);
         ops.matmul(plan.s3b, &s.out_w, Some(&s.out_b), plan.x, t, Act::None, 0.0);
 
         let dk = d / self.heads;

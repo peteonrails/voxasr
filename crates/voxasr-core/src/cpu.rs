@@ -437,7 +437,7 @@ impl CpuOps {
             let xs = &self.bufs[x.id as usize][x.off..x.off + m * k];
             if m == 1 {
                 if let Wsrc::F32(data) = w {
-                    matvec(ks, par.as_ref(), xs, data, n, k, np, bias, act, accumulate, &mut o[..n]);
+                    matvec(ks, par.as_ref(), xs, data, n, k, np, bias, act, accumulate, &mut o[out.off..out.off + n]);
                     self.give(out, o);
                     return;
                 }
@@ -499,7 +499,7 @@ impl CpuOps {
             let xd: &[f32] = &self.xd;
             let units = np / unit;
             let ranges = self.split(units);
-            let pieces = Slots::new(&mut o[..m * n], &vec![rows_per * n; ntiles]);
+            let pieces = Slots::new(&mut o[out.off..out.off + m * n], &vec![rows_per * n; ntiles]);
             let kc = self.tuning.kc.max(16) / 16 * 16;
             let tile = rows_per * PANEL * unit;
             par.run(ranges.len(), &|j| {
@@ -733,7 +733,7 @@ impl Ops for CpuOps {
                 {
                     let xs = &self.bufs[x.id as usize][x.off..x.off + m * k];
                     let parts = self.parts(m, m * n * k / 64);
-                    rows_mut(par.as_ref(), &mut o[..m * n], n, m, parts, &|first, chunk| {
+                    rows_mut(par.as_ref(), &mut o[out.off..out.off + m * n], n, m, parts, &|first, chunk| {
                         let rows = chunk.len() / n;
                         let mut tmp = vec![0.0f32; n];
                         for r in 0..rows {
@@ -934,7 +934,7 @@ impl Ops for CpuOps {
         {
             let xs = &self.bufs[x.id as usize][x.off..];
             let wtr = &wt;
-            rows_mut(par.as_ref(), &mut o[..t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
                 let rows = chunk.len() / (f_out * c);
                 for r in 0..rows {
                     let to = first + r;

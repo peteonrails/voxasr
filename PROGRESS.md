@@ -432,3 +432,150 @@ Steady medians, interleaved:
   hardware Pete provides.
 - Quiet-machine CPU benchmark to settle the 8-thread small-T rows (ties in
   round 1) and the decoder's frame window (A/B inconclusive under load).
+
+## 2026-12-19/20: official A/B tables, decoder weights, GPU placement, words
+
+### Official tables (`bench/official.sh`)
+
+Strict A/B: reference and voxasr back to back under one exclusive lock,
+3 rounds per row with the order alternating, steady = one process, warmup,
+median of 7; e2e = 5 fresh-process pairs, median. The reference's zmm
+count (17,336) is checked before every row. The machine was shared and the
+load was not waited out (noted per row); a quiet-machine pass will confirm.
+Ratios are voxasr / reference (below 1 = voxasr faster), each round in
+parentheses.
+
+CPU, ref-native, at fef6712 (`bench/results/official-cpu.txt`). The F16
+rows ran under heavy contention (other agents' builds and evals), the
+Q8_0 rows at load ~8-12:
+
+| Model | Clip | Thr | ref steady ms | vox steady ms | vox/ref (rounds) | ref e2e ms | vox e2e ms | vox/ref (rounds) | text | load 1/5/15 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| F16 | speech_hello | 1 | 214.5 | 152.5 | **0.71** (0.75 0.71 0.71) | 599 | 464 | **0.77** (0.76 0.78 0.74) | yes | 21.95 141.08 157.04 |
+| F16 | speech_hello | 8 | 69.0 | 68.9 | **1.00** (0.96 1.03 1.01) | 420 | 344 | **0.82** (0.76 0.82 1.00) | yes | 18.12 18.81 52.78 |
+| F16 | speech_long | 1 | 650.2 | 509.4 | **0.78** (0.82 0.77 0.78) | 1033 | 878 | **0.85** (0.85 0.83 0.82) | yes | 13.00 15.28 39.69 |
+| F16 | speech_long | 8 | 162.3 | 157.7 | **0.97** (1.10 0.90 0.97) | 543 | 465 | **0.86** (0.83 0.90 0.85) | yes | 18.57 16.48 32.34 |
+| F16 | hello16k | 1 | 741.5 | 614.0 | **0.83** (0.90 0.83 0.82) | 1324 | 1126 | **0.85** (0.86 0.83 0.95) | yes | 16.87 14.94 22.45 |
+| F16 | hello16k | 8 | 167.7 | 193.9 | **1.16** (1.17 1.25 1.04) | 594 | 492 | **0.83** (0.84 0.83 0.77) | yes | 70.33 217.44 179.16 |
+| F16 | long30 | 1 | 4442.9 | 3209.6 | **0.72** (0.67 0.72 0.72) | 4970 | 3626 | **0.73** (0.78 0.72 0.76) | yes | 26.72 164.79 164.01 |
+| F16 | long30 | 8 | 1116.7 | 486.9 | **0.44** (0.73 0.44 0.88) | 1295 | 1400 | **1.08** (1.15 1.07 0.95) | yes | 27.44 23.92 23.40 |
+| F16 | long35 | 1 | 4435.7 | 3204.3 | **0.72** (0.78 0.80 0.57) | 5283 | 3628 | **0.69** (0.73 0.68 0.66) | yes | 27.81 26.45 25.82 |
+| F16 | long35 | 8 | 995.3 | 464.6 | **0.47** (0.52 0.81 0.42) | 1487 | 1174 | **0.79** (0.76 0.80 0.88) | yes | 8.95 14.52 19.46 |
+| Q8_0 | speech_hello | 1 | 193.4 | 75.6 | **0.39** (0.41 0.57 0.39) | 372 | 233 | **0.63** (0.58 0.64 0.59) | yes | 11.58 14.09 16.10 |
+| Q8_0 | speech_hello | 8 | 44.4 | 51.8 | **1.17** (1.09 1.41 0.88) | 234 | 183 | **0.78** (0.85 0.76 0.78) | yes | 10.63 13.71 15.93 |
+| Q8_0 | speech_long | 1 | 693.5 | 343.3 | **0.50** (0.41 0.59 0.50) | 795 | 503 | **0.63** (0.74 0.57 0.53) | yes | 12.27 13.95 15.97 |
+| Q8_0 | speech_long | 8 | 102.1 | 65.7 | **0.64** (0.64 0.60 0.62) | 453 | 292 | **0.64** (0.64 0.71 0.62) | yes | 10.87 13.36 15.68 |
+| Q8_0 | hello16k | 1 | 614.4 | 378.0 | **0.62** (0.65 0.47 0.59) | 837 | 563 | **0.67** (0.67 0.53 0.62) | NO | 12.14 13.55 15.71 |
+| Q8_0 | hello16k | 8 | 105.1 | 63.2 | **0.60** (0.59 0.60 0.68) | 314 | 208 | **0.66** (0.67 0.68 0.53) | NO | 12.29 13.37 15.53 |
+| Q8_0 | long30 | 1 | 4332.9 | 2378.8 | **0.55** (0.52 0.55 0.55) | 4622 | 2769 | **0.60** (0.54 0.65 0.63) | yes | 12.35 13.32 15.48 |
+| Q8_0 | long30 | 8 | 1110.0 | 346.7 | **0.31** (0.31 0.80 0.30) | 905 | 533 | **0.59** (0.60 0.59 0.58) | yes | 8.41 11.31 14.13 |
+| Q8_0 | long35 | 1 | 4769.9 | 2401.1 | **0.50** (0.57 0.46 0.52) | 5149 | 2753 | **0.53** (0.70 0.52 0.48) | yes | 10.88 11.53 14.04 |
+| Q8_0 | long35 | 8 | 732.7 | 584.3 | **0.80** (0.80 0.52 0.55) | 947 | 876 | **0.93** (0.63 0.93 0.61) | yes | 8.63 10.21 12.84 |
+
+- voxasr is faster in 17 of 20 steady rows and 19 of 20 end-to-end rows.
+  The 8-thread short-clip rows are the weak spot under contention (F16
+  hello16k 1.16, Q8_0 speech_hello 1.17, each with one round near 1.0).
+- "text NO" is Q8_0 hello16k, "rattle" vs the reference's "Rattle" (see
+  below).
+- long30 at 8 threads is not behind (0.44 steady at F16, 0.31 at Q8_0).
+  The scaling gap that remained was the decoder (next section).
+
+Vulkan, reftool, at 3a52289, before the placement fix (`bench/results/
+official-vulkan-3a52289.txt`; the post-fix table is for the quiet pass):
+
+| Model | Clip | Thr | ref steady ms | vox steady ms | vox/ref (rounds) | ref e2e ms | vox e2e ms | vox/ref (rounds) | text | load 1/5/15 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| F16 | speech_hello | 8 | 64.4 | 82.8 | **1.29** (1.60 0.41 0.58) | 818 | 581 | **0.71** (0.64 0.73 0.74) | yes | 6.13 9.75 16.78, gpu 0 100 |
+| F16 | speech_long | 8 | 53.5 | 42.6 | **0.80** (0.82 0.78 0.78) | 832 | 604 | **0.73** (0.76 0.68 0.77) | yes | 151.54 243.58 191.41, gpu 0 42 |
+| F16 | hello16k | 8 | 62.8 | 45.6 | **0.73** (0.70 0.76 0.79) | 877 | 615 | **0.70** (0.69 0.74 0.70) | yes | 99.46 222.15 185.93, gpu 0 28 |
+| F16 | long30 | 8 | 467.4 | 397.5 | **0.85** (0.80 0.84 0.87) | 1306 | 956 | **0.73** (0.72 0.76 0.73) | yes | 69.76 203.23 180.79, gpu 0 30 |
+| F16 | long35 | 8 | 492.1 | 442.1 | **0.90** (0.90 0.90 0.90) | 1290 | 1022 | **0.79** (0.75 0.82 0.77) | yes | 40.28 170.49 170.94, gpu 0 43 |
+| Q8_0 | speech_hello | 8 | 32.6 | 34.1 | **1.04** (1.04 0.95 1.06) | 497 | 749 | **1.51** (1.46 1.51 1.51) | yes | 28.75 143.45 161.61, gpu 0 25 |
+| Q8_0 | speech_long | 8 | 51.5 | 59.6 | **1.16** (1.16 1.16 1.16) | 511 | 777 | **1.52** (1.60 1.45 1.50) | yes | 24.83 133.31 157.77, gpu 0 40 |
+| Q8_0 | hello16k | 8 | 54.8 | 63.4 | **1.16** (1.15 1.05 1.33) | 503 | 770 | **1.53** (1.53 1.51 1.53) | yes | 24.01 122.74 153.47, gpu 0 32 |
+| Q8_0 | long30 | 8 | 184.2 | 272.4 | **1.48** (1.48 1.44 1.48) | 637 | 1030 | **1.62** (1.56 1.60 1.72) | yes | 21.26 114.19 149.83, gpu 0 88 |
+| Q8_0 | long35 | 8 | 203.9 | 284.2 | **1.39** (1.37 1.50 1.35) | 713 | 1101 | **1.54** (1.53 1.54 1.63) | yes | 23.01 102.92 144.53, gpu 0 38 |
+
+### Decoder weights in their own type (d80d943, 8e704cf)
+
+The CPU decoder widened F16 and Q8_0 head weights to f32 and streamed
+49 MB per step. They now stay binary16 (`matvec4_f16`, `tile_f16` for the
+joint's window) or Q8_0 (`matvec4_q8w`, `tile_q8w`, per-block scales in a
+panel layout, `q * d` computed in the kernel, exact in f32). Every output is
+still one FMA chain from zero, bit for bit the f32 path (unit tests on every
+kernel set). Decode on long30: F16 294 / 106 ms at 1 / 8 threads becomes
+~70-100 / ~35 ms (reference 146 / 64); Q8_0 at 8 threads 92 ms becomes
+28-49 ms (reference 102).
+
+### Vulkan placement and load (9381841, 0cb184c, 3fe914f)
+
+- The F16 bulk was one 1.2 GB buffer. With the desktop holding ~15 of 16 GB
+  of VRAM, the kernel placed it in GTT on every run (1.23 GB resident GTT,
+  365 MB VRAM by DRM fdinfo) and never migrated it: buffers move whole and a
+  submission migrates only so many bytes. It now goes up in pieces of about
+  64 MB: 0.9-1.35 GB in VRAM under the same pressure, the range the reftool
+  lands in too (its own runs varied from 0.01 to 1.06 GB in GTT).
+  `VK_EXT_memory_priority` (0.5, 0.75 or 1.0) made no consistent
+  difference and was not kept.
+- Q8_0 files uploaded the whole file as a bulk nothing read; then pieces
+  spanned the Q8_0 tensors between F16 ones. Parakeet Q8_0 after load:
+  1153 MiB on the GPU, now 793 MiB (585 MB Q8_0 + 151 MB F16 in the file).
+- Uploads are staged and submitted together, Q8_0 repacked straight into
+  staging. Load, interleaved: Q8_0 594-616 ms becomes 498-539 (reftool
+  539-611); F16 410-452 becomes 354-385 (reftool 582-636).
+- `--mem` prints resident VRAM and GTT after load and after each file.
+
+GPU footprint, Q8_0 (MiB, VRAM + GTT, from `--mem`): weights and session
+base ~793 after load; activation arena +48 for hello16k (4.9 s), +294 for
+long35 (35 s). F16: ~1270 after load, arena +288 for long35. voxtype's
+`prepare()` sizing a session for 30 s therefore costs ~250 MB of arena.
+The arena is the next footprint target: ~8 MB per second of audio is more
+than the activations need.
+
+### F16 at mid T on Vulkan: diagnosis (not fixed yet)
+
+Per-kernel GPU profile, hello16k, 10 runs: F16 `gemm_reduce` 173 us a call
+against 8 us in the Q8_0 run (same kernel, same shapes, 2420 calls), and
+`gemm_f16` 221 us against `gemm_q8`'s 122 us. In the F16 run GTT grew by
+42 MB during the first transcription and VRAM did not: the session arena,
+which holds split-K's partial sums, landed in GTT because the F16 weights
+leave no VRAM under the desktop's pressure. Every split-K product writes
+and the reduce reads its partials over PCIe. 1 s clips use less split-K.
+Next: allocate the session's arena before (or with priority over) the
+weights, or keep split-K scratch in a small dedicated buffer allocated at
+session creation, then re-measure F16 against the reftool and the worker.
+
+### Word timestamps (99292a1)
+
+`Transcript.words` (`voxasr::Word { text, t0_ms, t1_ms }`) after NeMo's TDT
+timestamps: greedy records each token's frame and duration, 80 ms a frame,
+special tokens dropped, a word starts at the first token and at every
+U+2581 piece. Against transcribe-cpp 0.5.2's `words` (reftool
+`REFTOOL_WORDS=1`) on 7 fixtures x F16/Q8_0 x CPU/Vulkan: the same words,
+no timing difference over one frame (a few of exactly one frame, on
+near-tie durations).
+
+### Faults and release (rerun at fef6712)
+
+`bench/faults.sh`: device_lost@1/@3 and fence_timeout@1/@4 exit 1 cleanly
+without `--fallback` and reload on the CPU with identical transcripts with
+it. `--reload 5` on F16 and Q8_0, CPU and Vulkan: VRAM back to none, the
+render node closed after every drop (`device nodes none`), RSS back to
+~8 MB (CPU) and ~23 MB (Vulkan; driver libraries), creeping ~0.1 MB per
+round.
+
+### Q8_0 hello16k "rattle"
+
+My own parity run passed at 892edcd and has failed since f5efa1a
+(vectorized side ops): AVX2/AVX-512 give "rattle", portable and the
+reference "Rattle". The deciding margin is 0.003 logits; swapping any one
+of the AVX `axpy`, `mul_acc` or `exp_sum` for the portable version flips
+it back (FMA fusion and summation order in side ops). Not chased: same
+word up to case, within the quantized-weights WER gate.
+
+### Benchmark lock
+
+flock has no FIFO order: overlapping `flock -s` holders starved this
+table's `flock -x` for 42+ minutes at a time. Long tables belong in a quiet
+pass.
+

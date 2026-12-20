@@ -33,7 +33,7 @@ void main() {
         FBuf O = FBuf(p.out_);
         O.v[2u * b] = float(bi[0]);
         uint bd = 0u;
-        float dv = L.v[base + p.ntok];
+        float dv = p.ndur > 0u ? L.v[base + p.ntok] : 0.0;
         for (uint j = 1u; j < p.ndur; j++) {
             float v = L.v[base + p.ntok + j];
             if (v > dv) { dv = v; bd = j; }

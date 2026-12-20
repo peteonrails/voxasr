@@ -165,6 +165,43 @@ pub trait Ops {
     /// [t_in][f_in][c]; out is [t_out][f_out][c].
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight);
 
+    // The ops below serve the conformer variants (GigaAM, cache-aware
+    // streaming FastConformers); see `conformer.rs` and `gigaam.rs`.
+
+    /// As `conv2d_s2_relu` with causal padding (NeMo's CausalConv2D): two
+    /// zero rows and columns before the input and one after, so output o
+    /// reads inputs 2o-2 ..= 2o on both axes. out is
+    /// [causal_s2_len(t_in)][causal_s2_len(f_in)][c].
+    fn conv2d_s2_relu_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight);
+    /// As `dwconv2d_s2` with causal padding (see `conv2d_s2_relu_causal`).
+    fn dwconv2d_s2_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight);
+    /// Depthwise conv over time with `left` frames of left context and
+    /// `w.cols - 1 - left` of right context (zero padded), plus the bias if
+    /// any. x and out are [t][c].
+    #[allow(clippy::too_many_arguments)]
+    fn dwconv1d(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, bias: Option<&Weight>, left: usize);
+    /// `rel_attention` under NeMo's `chunked_limited` mask: frames are cut
+    /// into chunks of `chunk`, and a query in chunk c attends to the keys of
+    /// chunks c - left_chunks ..= c.
+    #[allow(clippy::too_many_arguments)]
+    fn rel_attention_chunked(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, chunk: usize, left_chunks: usize);
+    /// im2col for a 1-D conv over time: out[o][q * c + ch] =
+    /// x[o * stride + q - pad][ch] (zero outside 0..t_in), for q < k and the
+    /// `conv_len(t_in, k, stride, pad)` output frames. x is [t_in][c].
+    /// With `round_f16` each value is rounded to binary16 (to nearest,
+    /// ties to even), as ggml's im2col does for its conv ops.
+    #[allow(clippy::too_many_arguments)]
+    fn unfold1d(&mut self, x: Buf, out: Buf, t_in: usize, c: usize, k: usize, stride: usize, pad: usize, round_f16: bool);
+    /// Rotary position embedding per head of `dk` values (rotate-half
+    /// pairs e and e + dk/2): out = x * cos + rotate_half(x) * sin. `table`
+    /// is [rows][dk]: dk/2 cosines, then dk/2 sines, for each row's
+    /// position. x and out are [rows][heads * dk].
+    fn rope(&mut self, x: Buf, out: Buf, rows: usize, heads: usize, dk: usize, table: Buf);
+    /// Copy x [rows][cols] (row stride `x_stride`) into columns
+    /// `out_col .. out_col + cols` of out (row stride `out_stride`).
+    #[allow(clippy::too_many_arguments)]
+    fn copy_cols(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, out_stride: usize, out_col: usize);
+
     /// Run what is queued and wait for it (a no-op on the CPU), returning
     /// the first failure since the last flush.
     fn flush(&mut self) -> Result<(), EngineError>;
@@ -178,4 +215,18 @@ pub trait Ops {
 /// Output length of a 3-wide, stride-2, padding-1 conv.
 pub fn s2_len(n: usize) -> usize {
     (n + 1) / 2
+}
+
+/// Output length of a 3-wide, stride-2 conv with causal padding (2 before, 1 after).
+pub fn causal_s2_len(n: usize) -> usize {
+    n / 2 + 1
+}
+
+/// Output length of a `k`-wide conv with stride `stride` and `pad` zeros on each side.
+pub fn conv_len(n: usize, k: usize, stride: usize, pad: usize) -> usize {
+    if n + 2 * pad < k {
+        0
+    } else {
+        (n + 2 * pad - k) / stride + 1
+    }
 }

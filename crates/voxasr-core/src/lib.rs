@@ -34,6 +34,7 @@ pub mod cpu;
 pub mod ecapa;
 pub mod extents;
 pub mod gguf;
+pub mod gigaam;
 pub mod kernels;
 pub mod load;
 pub mod mel;

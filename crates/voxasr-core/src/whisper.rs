@@ -1003,8 +1003,7 @@ impl Whisper {
         if let Some(r) = also {
             // A separate one-row product, so the last row's logits come from
             // the same kernels whether or not another row is asked for. `q`
-            // is free once the layers are done (outputs start at offset 0:
-            // not every backend honours an output view's offset).
+            // is free once the layers are done.
             ops.layer_norm(p.x.view(r * d), p.q, 1, d, &self.ln_dec.gamma, &self.ln_dec.beta, EPS);
             ops.matmul(p.q, &self.head, None, p.row_logits, 1, Act::None, 0.0);
         }

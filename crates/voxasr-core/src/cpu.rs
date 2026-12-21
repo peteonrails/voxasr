@@ -957,14 +957,14 @@ impl CpuOps {
             let parts = self.parts(t, t * t * d);
             let q = &self.bufs[qkv.id as usize][qkv.off..];
             let p = &self.bufs[pos.id as usize][pos.off..];
-            rows_mut(par.as_ref(), &mut o[..t * d], d, t, parts, &|first, chunk| {
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t * d], d, t, parts, &|first, chunk| {
                 let rows = chunk.len() / d;
                 rel_attention_rows_keys(ks, q, p, uu, vv, t, heads, dk, keys, first, rows, chunk);
             });
         } else {
             let q = &self.bufs[qkv.id as usize][qkv.off..];
             let p = &self.bufs[pos.id as usize][pos.off..];
-            rel_attention_blocks_keys(ks, par.as_ref(), &mut self.attn, q, p, uu, vv, t, heads, dk, keys, &mut o[..t * d]);
+            rel_attention_blocks_keys(ks, par.as_ref(), &mut self.attn, q, p, uu, vv, t, heads, dk, keys, &mut o[out.off..out.off + t * d]);
         }
         self.give(out, o);
         self.note("rel_attention", t0);
@@ -1059,7 +1059,7 @@ impl Ops for CpuOps {
 
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32) {
         let t0 = self.clock();
-        assert!(x.id != out.id);
+        assert!(x.id != out.id && crate::extents::fits(x.len, rows, cols) && crate::extents::fits(out.len, rows, cols), "layer_norm: shapes");
         let weights = self.weights.clone();
         let (g, b) = (weights.rows(gamma), weights.rows(beta));
         let ks = self.ks;
@@ -1068,7 +1068,7 @@ impl Ops for CpuOps {
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize][x.off..];
-            rows_mut(par.as_ref(), &mut o[..rows * cols], cols, rows, parts, &|first, chunk| {
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
                 for (i, row) in chunk.chunks_mut(cols).enumerate() {
                     (ks.layer_norm)(&xs[(first + i) * cols..(first + i + 1) * cols], g, b, eps, row);
                 }
@@ -1080,14 +1080,14 @@ impl Ops for CpuOps {
 
     fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
         let t0 = self.clock();
-        assert!(x.id != out.id);
+        assert!(x.id != out.id && crate::extents::fits(x.len, rows, 2 * cols) && crate::extents::fits(out.len, rows, cols), "glu: shapes");
         let par = self.par.clone();
         let ks = self.ks;
         let parts = self.parts(rows, rows * cols);
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize][x.off..];
-            rows_mut(par.as_ref(), &mut o[..rows * cols], cols, rows, parts, &|first, chunk| {
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
                 for (r, row) in chunk.chunks_mut(cols).enumerate() {
                     let src = &xs[(first + r) * 2 * cols..(first + r + 1) * 2 * cols];
                     (ks.glu)(&src[..cols], &src[cols..], row);
@@ -1119,7 +1119,7 @@ impl Ops for CpuOps {
         {
             let xs = &self.bufs[x.id as usize][x.off..];
             let wtr = &wt;
-            rows_mut(par.as_ref(), &mut o[..t * c], c, t, parts, &|first, chunk| {
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t * c], c, t, parts, &|first, chunk| {
                 for (r, row) in chunk.chunks_mut(c).enumerate() {
                     let ti = first + r;
                     row.fill(0.0);
@@ -1151,7 +1151,7 @@ impl Ops for CpuOps {
         let mut o = self.take(out);
         {
             let q = &self.bufs[qkv.id as usize][qkv.off..];
-            attention_blocks(ks, par.as_ref(), &mut self.attn, q, t, heads, dk, future, &mut o[..t * d]);
+            attention_blocks(ks, par.as_ref(), &mut self.attn, q, t, heads, dk, future, &mut o[out.off..out.off + t * d]);
         }
         self.give(out, o);
         self.note("attention", t0);
@@ -1204,7 +1204,7 @@ impl Ops for CpuOps {
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize][x.off..x.off + n];
-            rows_mut(par.as_ref(), &mut o[..n], 1, n, parts, &|first, chunk| {
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + n], 1, n, parts, &|first, chunk| {
                 (ks.epilogue)(&xs[first..first + chunk.len()], None, act, 0.0, chunk);
             });
         }
@@ -1982,6 +1982,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every op writes its output where the output view starts and leaves
+    /// the rest of the buffer alone (layer_norm once wrote from the
+    /// buffer's start whatever the view's offset).
+    #[test]
+    fn outputs_land_at_the_view_offset() {
+        use crate::ops::{Act, Ops, WeightSink};
+        let par: std::sync::Arc<dyn Parallel> = std::sync::Arc::new(Scoped(3));
+        let (rows, cols) = (5usize, 48usize);
+        let mut rng = Rng::new(11);
+        let mut loader = CpuLoader::new(par.clone());
+        let gamma = loader.weight_f32(&rng.fill(cols, 1.0), 1, cols).unwrap();
+        let beta = loader.weight_f32(&rng.fill(cols, 0.1), 1, cols).unwrap();
+        let scale = loader.weight_f32(&rng.fill(cols, 1.0), 1, cols).unwrap();
+        let shift = loader.weight_f32(&rng.fill(cols, 0.1), 1, cols).unwrap();
+        let dw = loader.weight_f32(&rng.fill(cols * 3, 0.5), cols, 3).unwrap();
+        let (heads, dk) = (2usize, 8usize);
+        let d = heads * dk;
+        let u = loader.weight_f32(&rng.fill(d, 0.1), 1, d).unwrap();
+        let v = loader.weight_f32(&rng.fill(d, 0.1), 1, d).unwrap();
+        let mut ops = CpuOps::new(loader.finish(), &PORTABLE, par);
+        let x = rng.fill(rows * 3 * cols, 1.0);
+        let pos = rng.fill((2 * rows - 1) * d, 1.0);
+        let a = ops.arena_create();
+        let xi = ops.buffer(a, x.len()).unwrap();
+        let pi = ops.buffer(a, pos.len()).unwrap();
+        ops.write(xi, &x).unwrap();
+        ops.write(pi, &pos).unwrap();
+        let pad = 7usize;
+        type Op<'a> = Box<dyn Fn(&mut CpuOps, Buf) + 'a>;
+        let cases: Vec<(&str, usize, Op)> = vec![
+            ("layer_norm", rows * cols, Box::new(|o: &mut CpuOps, r: Buf| o.layer_norm(xi, r, rows, cols, &gamma, &beta, 1e-5))),
+            ("glu", rows * cols, Box::new(|o: &mut CpuOps, r: Buf| o.glu(xi, r, rows, cols))),
+            ("dwconv1d_bn_silu", rows * cols, Box::new(|o: &mut CpuOps, r: Buf| o.dwconv1d_bn_silu(xi, r, rows, cols, &dw, &scale, &shift))),
+            ("attention", rows * d, Box::new(|o: &mut CpuOps, r: Buf| o.attention(xi, r, rows, heads, dk, None))),
+            ("rel_attention", rows * d, Box::new(|o: &mut CpuOps, r: Buf| o.rel_attention(xi, pi, &u, &v, r, rows, heads, dk, 0))),
+            ("activate", rows * cols, Box::new(|o: &mut CpuOps, r: Buf| o.activate(xi, r, rows * cols, Act::Silu))),
+        ];
+        for (name, n, op) in cases {
+            let at0 = ops.buffer(a, n).unwrap();
+            let big = ops.buffer(a, n + 2 * pad).unwrap();
+            let fill = vec![-3.5f32; n + 2 * pad];
+            ops.write(big, &fill).unwrap();
+            op(&mut ops, at0);
+            op(&mut ops, big.view(pad));
+            let mut want = vec![0.0f32; n];
+            let mut got = vec![0.0f32; n + 2 * pad];
+            ops.read(at0, &mut want).unwrap();
+            ops.read(big, &mut got).unwrap();
+            assert!(got[..pad].iter().chain(&got[pad + n..]).all(|&v| v == -3.5), "{}: wrote outside the view", name);
+            assert_eq!(&got[pad..pad + n], &want[..], "{}: output not at the view's offset", name);
+        }
+        ops.arena_free(a);
     }
 
     #[test]

@@ -414,6 +414,10 @@ impl DeviceCtx {
         // or after a driver update) one at a time takes over a second.
         let wanted = |k: usize| !((!int_dot && INT_DOT_KERNELS.contains(&(k as u32))) || (!coopmat && COOPMAT_KERNELS.contains(&(k as u32))));
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+        // Largest modules first (a fair proxy for compile time), so the few
+        // slow ones start together instead of finishing last.
+        let mut order: Vec<usize> = (0..SPIRV.len()).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(SPIRV[k].len()));
         let next = AtomicU64::new(0);
         let built: Vec<Vec<(usize, Result<vk::Pipeline, String>)>> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..workers)
@@ -421,10 +425,8 @@ impl DeviceCtx {
                     s.spawn(|| {
                         let mut mine = Vec::new();
                         loop {
-                            let k = next.fetch_add(1, Ordering::Relaxed) as usize;
-                            if k >= SPIRV.len() {
-                                break;
-                            }
+                            let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                            let Some(&k) = order.get(i) else { break };
                             mine.push((k, if wanted(k) { make_pipeline(&device, layout, SPIRV[k]) } else { Ok(vk::Pipeline::null()) }));
                         }
                         mine

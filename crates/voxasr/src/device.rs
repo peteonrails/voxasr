@@ -137,34 +137,43 @@ fn driver_priority(vendor: u32, driver: u32) -> Option<u32> {
 }
 
 /// The physical-device indices ggml-vulkan uses, in its order. `visible` is
-/// GGML_VK_VISIBLE_DEVICES; an index it names that does not exist is an
-/// error, as in ggml (which throws).
-pub fn ggml_vulkan_order(devs: &[GgmlFacts], visible: Option<&str>) -> Result<Vec<u32>, String> {
+/// GGML_VK_VISIBLE_DEVICES. An index it names that does not exist makes
+/// ggml throw while registering its Vulkan backend, which it then leaves
+/// out altogether: no devices (whisper.cpp runs on the CPU).
+pub fn ggml_vulkan_order(devs: &[GgmlFacts], visible: Option<&str>) -> Vec<u32> {
     let mut order: Vec<u32> = Vec::new();
     if let Some(v) = visible {
-        // `std::stringstream >> size_t` over the list with commas as spaces:
-        // reading stops at the first token that is not a number.
-        for tok in v.replace(',', " ").split_whitespace() {
-            let digits = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if tok.starts_with('-') {
-                return Err(format!("GGML_VK_VISIBLE_DEVICES: invalid device index {tok}"));
+        // `std::stringstream >> size_t` over the list with commas made spaces:
+        // skip whitespace, an optional sign, digits; reading stops at the
+        // first thing that is not a number. A negative number wraps to a
+        // huge index, which is invalid.
+        let v = v.replace(',', " ");
+        let b = v.as_bytes();
+        let mut i = 0;
+        loop {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
             }
-            if digits == 0 {
+            let neg = i < b.len() && b[i] == b'-';
+            if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+                i += 1;
+            }
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == start {
                 break;
             }
-            let Ok(i) = tok[..digits].parse::<u64>() else { return Err(format!("GGML_VK_VISIBLE_DEVICES: invalid device index {tok}")) };
-            if i >= devs.len() as u64 {
-                return Err(format!("GGML_VK_VISIBLE_DEVICES: invalid device index {i}"));
-            }
-            order.push(i as u32);
-            if digits < tok.len() {
-                break;
+            match v[start..i].parse::<u64>() {
+                Ok(k) if !neg && k < devs.len() as u64 => order.push(k as u32),
+                _ => return Vec::new(),
             }
         }
-        return Ok(order);
+        return order;
     }
     if devs.is_empty() {
-        return Ok(order);
+        return order;
     }
     let same_gpu = |a: &GgmlFacts, b: &GgmlFacts| a.uuid == b.uuid || matches!((a.luid, b.luid), (Some(x), Some(y)) if x == y);
     for (i, d) in devs.iter().enumerate() {
@@ -189,15 +198,15 @@ pub fn ggml_vulkan_order(devs: &[GgmlFacts], visible: Option<&str>) -> Result<Ve
             order.push(i as u32);
         }
     }
-    Ok(order)
+    order
 }
 
 /// The device whisper.cpp's `gpu_device = n` runs on: `Ok(Some(index))`
 /// for a Vulkan physical device, `Ok(None)` when ggml lists no GPU at `n`
 /// (whisper.cpp then runs on the CPU), `Err` when this engine cannot give
-/// the same answer (ggml would fail, or the device is one it cannot open).
+/// the same answer (the device is one it cannot open).
 pub fn whisper_cpp_gpu(devs: &[GgmlFacts], visible: Option<&str>, n: i32) -> Result<Option<u32>, String> {
-    let order = ggml_vulkan_order(devs, visible)?;
+    let order = ggml_vulkan_order(devs, visible);
     let Some(&index) = usize::try_from(n).ok().and_then(|n| order.get(n)) else { return Ok(None) };
     let d = &devs[index as usize];
     match &d.unusable {
@@ -217,7 +226,7 @@ mod tests {
     #[test]
     fn ggml_keeps_gpus_in_loader_order_and_drops_software() {
         let devs = [dev(0, 4, 9, 0), dev(1, 2, 1, DRIVER_MESA_RADV), dev(2, 1, 2, DRIVER_MESA_RADV)];
-        assert_eq!(ggml_vulkan_order(&devs, None).unwrap(), vec![1, 2]);
+        assert_eq!(ggml_vulkan_order(&devs, None), vec![1, 2]);
         assert_eq!(whisper_cpp_gpu(&devs, None, 1).unwrap(), Some(2));
         assert_eq!(whisper_cpp_gpu(&devs, None, 2).unwrap(), None);
         assert_eq!(whisper_cpp_gpu(&devs, None, -1).unwrap(), None);
@@ -227,10 +236,10 @@ mod tests {
     fn ggml_keeps_the_preferred_driver_of_a_gpu_and_moves_it_last() {
         // One GPU under AMDVLK (2) then RADV (3): RADV wins and goes to the end.
         let devs = [dev(0, 2, 1, DRIVER_AMD_OPEN_SOURCE), dev(1, 1, 2, DRIVER_MESA_RADV), dev(2, 2, 1, DRIVER_MESA_RADV)];
-        assert_eq!(ggml_vulkan_order(&devs, None).unwrap(), vec![1, 2]);
+        assert_eq!(ggml_vulkan_order(&devs, None), vec![1, 2]);
         // The other way round keeps the first.
         let devs = [dev(0, 2, 1, DRIVER_MESA_RADV), dev(1, 2, 1, DRIVER_AMD_OPEN_SOURCE)];
-        assert_eq!(ggml_vulkan_order(&devs, None).unwrap(), vec![0]);
+        assert_eq!(ggml_vulkan_order(&devs, None), vec![0]);
     }
 
     #[test]
@@ -240,18 +249,22 @@ mod tests {
         // No GPU passes: ggml takes the first device that is not a CPU,
         // whatever its type or 16-bit support.
         let devs = [dev(0, 4, 9, 0), old, dev(2, 3, 3, 0)];
-        assert_eq!(ggml_vulkan_order(&devs, None).unwrap(), vec![1]);
-        assert_eq!(ggml_vulkan_order(&[dev(0, 4, 9, 0)], None).unwrap(), Vec::<u32>::new());
+        assert_eq!(ggml_vulkan_order(&devs, None), vec![1]);
+        assert_eq!(ggml_vulkan_order(&[dev(0, 4, 9, 0)], None), Vec::<u32>::new());
     }
 
     #[test]
     fn ggml_visible_devices_list_raw_indices_in_the_given_order() {
         let devs = [dev(0, 4, 9, 0), dev(1, 2, 1, DRIVER_MESA_RADV), dev(2, 1, 2, DRIVER_MESA_RADV)];
-        assert_eq!(ggml_vulkan_order(&devs, Some("2,0")).unwrap(), vec![2, 0]);
-        assert_eq!(ggml_vulkan_order(&devs, Some("1 x 2")).unwrap(), vec![1]);
-        assert_eq!(ggml_vulkan_order(&devs, Some("")).unwrap(), Vec::<u32>::new());
-        assert!(ggml_vulkan_order(&devs, Some("3")).is_err());
-        assert!(ggml_vulkan_order(&devs, Some("-1")).is_err());
+        assert_eq!(ggml_vulkan_order(&devs, Some("2,0")), vec![2, 0]);
+        assert_eq!(ggml_vulkan_order(&devs, Some("1 x 2")), vec![1]);
+        assert_eq!(ggml_vulkan_order(&devs, Some("2x0")), vec![2]);
+        assert_eq!(ggml_vulkan_order(&devs, Some("1-2")), Vec::<u32>::new());
+        assert_eq!(ggml_vulkan_order(&devs, Some("")), Vec::<u32>::new());
+        // A device that does not exist: ggml registers no Vulkan devices.
+        assert_eq!(ggml_vulkan_order(&devs, Some("1,3")), Vec::<u32>::new());
+        assert_eq!(ggml_vulkan_order(&devs, Some("-1")), Vec::<u32>::new());
+        assert_eq!(whisper_cpp_gpu(&devs, Some("5"), 0).unwrap(), None);
         let mut bad = devs.clone();
         bad[2].unusable = Some(String::from("device lacks bufferDeviceAddress"));
         assert!(whisper_cpp_gpu(&bad, Some("2"), 0).is_err());

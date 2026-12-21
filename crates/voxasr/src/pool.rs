@@ -243,6 +243,10 @@ impl Drop for Pool {
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
+        // Joining workers destroys their thread-local CPU scratch buffers
+        // (`voxasr_core::cpu::SCRATCH`) after any `Model::drop` trim has
+        // already run; trim again so glibc releases those pages too.
+        crate::source::release_free_memory();
     }
 }
 

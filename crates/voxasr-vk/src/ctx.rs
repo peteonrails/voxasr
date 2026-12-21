@@ -29,12 +29,12 @@ use voxasr_core::ops::EngineError;
 pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
 /// Kernels on cooperative matrices (f16 x f16 -> f32, 16x16x16, subgroup
 /// scope; built only when the device has them).
-pub const COOPMAT_KERNELS: [u32; 1] = [60];
+pub const COOPMAT_KERNELS: [u32; 3] = [60, 61, 62];
 
 // The profiler keeps per-kernel sums in arrays of 64.
 const _: () = assert!(KERNEL_NAMES.len() <= 64);
 
-pub const KERNEL_NAMES: [&str; 61] = [
+pub const KERNEL_NAMES: [&str; 63] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -96,9 +96,11 @@ pub const KERNEL_NAMES: [&str; 61] = [
     "attention_rows64",
     "gemv1_f16",
     "gemm_cm_f16",
+    "gemm_cm_q8",
+    "gemm_cm_q4k",
 ];
 
-const SPIRV: [&[u8]; 61] = [
+const SPIRV: [&[u8]; 63] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -160,6 +162,8 @@ const SPIRV: [&[u8]; 61] = [
     include_bytes!("../spv/attention_rows64.spv"),
     include_bytes!("../spv/gemv1_f16.spv"),
     include_bytes!("../spv/gemm_cm_f16.spv"),
+    include_bytes!("../spv/gemm_cm_q8.spv"),
+    include_bytes!("../spv/gemm_cm_q4k.spv"),
 ];
 
 /// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.

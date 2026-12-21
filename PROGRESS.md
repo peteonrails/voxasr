@@ -906,3 +906,36 @@ flock has no FIFO order: overlapping `flock -s` holders starved this
 table's `flock -x` for 42+ minutes at a time. Long tables belong in a quiet
 pass.
 
+## 2026-12-21: Long-clip Vulkan speed (`p2/vk-longclip`)
+
+Targets on RX 7800 XT (RADV NAVI32): Cohere Q4_K_M 30 s regression (1.05x
+vs transcribe.cpp 0.5.2), Cohere Q8_0 30 s parity (0.98x), and Parakeet
+v3 F16 long clips (0.81-0.90x).
+
+### Changes
+- **Cooperative-matrix GEMMs for F16, Q8_0, and Q4_K with split-K (`gemm_cm_f16`, `gemm_cm_q8`, `gemm_cm_q4k`, `gemm_reduce`):**
+  - Enabled `coopmat_f16` by default on devices that expose 16x16x16 f16 x f16 -> f32 cooperative matrices (`VOXVK_COOPMAT_F16=0` or `VOXVK_DENY=coopmat` disables; `gemm_cm_q8` and `gemm_cm_q4k` added to `COOPMAT_KERNELS` and `OPTIONAL`).
+  - Wired split-K into `matmul_cm()` (`VOXVK_CM_TARGET`, default 320, `VOXVK_CM_M`, default 128) and added GELU epilogue support (`flags & 16`) to `gemm_reduce.comp`.
+  - `gemm_cm_q4k` caches Q4_K super-block headers (`dm` + 12 bytes of scales) across all 8 sub-blocks of each 256-value block and broadcasts decoded `(d1, m1)` across 4-lane row groups.
+  - `gemm_big4_q4ki` (used on non-coopmat GPUs and `17 <= M < 128`) computes `sum(a_q)` once per row in `load_tile` via `subgroupClusteredAdd(..., 2u)` instead of recomputing it 16x per K step, and decodes Q4_K scales from 3 words.
+- **Relative flash attention (`attention_flash.glsl`):** online softmax moved to 16-lane clustered reductions once per (query, key) instead of once per feature, keeping LDS under 10 KB for high occupancy (`attention_flash160` 84.8 -> 76.2 ms over 4 runs).
+- **Decoder MHA (`mha.comp`):** vectorized `K` and `V` loads with `vec4` (`F4Buf`) and split `V` accumulation 4-way across 32-lane groups when `dk <= 128` and 16-byte aligned (fallback preserved for unaligned/odd `dk`). Cut `mha` GPU time in half on Cohere `long30` (159.5 -> 73.0 ms over 4 runs).
+- **Decoder Q4_K GEMV (`gemv_q.glsl`):** cut `QA == 2` Q8_K activation quantization from 13 barriers to 3 for `K <= 4096` (bit-identical) and broadcast Q4_K super-block headers across 16-lane groups (199.6 -> 185.7 ms over 4 runs).
+- **Selftest:** checks coopmat Q8_0 / Q4_K rows tightly (`<= 1e-3`) against exact dequantized f32 (`3.32e-4` on `matmul q8_0 m=130`) while keeping the `<= 1e-5` int8-vs-f32 check on non-coopmat rows.
+
+### Interleaved benchmark vs transcribe.cpp 0.5.2 (RX 7800 XT, 8 threads, load 4.2-6.0, ring=0)
+
+Steady-state median ms (two interleaved rounds of 5 runs each under `gpu.lock` + `bench.lock`):
+
+| Model (Vulkan, warm) | `speech_hello` (~1 s) | `hello16k` (~5 s) | `long30` (30 s) | `long35` (35 s) |
+|---|---|---|---|---|
+| Parakeet v3 F16 | 15.2 / 23.9 (**0.63x**) | 21.3 / 42.7 (**0.50x**) | 83.2 / 117.7 (**0.71x**) | 88.0 / 121.3 (**0.73x**) |
+| Cohere Q8_0 | 28.3 / 52.3 (**0.54x**) | 48.0 / 81.8 (**0.59x**) | 221.7 / 266.3 (**0.83x**) | - |
+| Cohere Q4_K_M | 42.5 / 54.7 (**0.78x**) | 49.8 / 76.0 (**0.66x**) | 224.8 / 260.9 (**0.86x**, was 1.05x) | - |
+
+### Verification
+- `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` all green (including `spirv_fresh` and `gpu_repack_matches_host_repack`).
+- `--selftest` passes on default, `VOXVK_DENY=coopmat`, `VOXVK_DENY=int_dot`, and `VOXVK_MAX_SHARED=28000`.
+- Transcript parity vs `p2/integration` (`3e36ca0`) across Parakeet v3 F16/Q8_0, Ultra Q8_0/Q4_K_M, Cohere Q8_0/Q4_K_M, Nemotron, GigaAM, Sortformer, and Whisper base.en/small/large-v3-turbo: 24/25 byte-identical; the single difference (`v3-q8 long30.wav`) now matches the unquantized F16 reference because `gemm_cm_q8` keeps activations in f16.
+
+

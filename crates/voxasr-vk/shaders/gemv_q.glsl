@@ -4,10 +4,10 @@
 // blocks of 32) or quant_q8k (QA = 2, blocks of 256) would, so one dispatch
 // replaces the quantize pass, the GEMM and its split-K reduce. Every thread
 // quantizes 4 values per 1024 (clustered max over a 32-block's 8 threads;
-// for 256-blocks, a short shared reduction), then 8 outputs of 32 lanes
-// stream the weights, 16 per lane per step (two load_qb). Same push
-// constants as gemm.glsl (M must be 1, no split). K a multiple of 1024 for
-// QA = 2 (of 256 otherwise... see vk.rs), at most 4096.
+// for 256-blocks, a 3-barrier shared reduction over all blocks at once),
+// then 8 outputs of 32 lanes stream the weights, 16 per lane per step.
+// Same push constants as gemm.glsl (M must be 1, no split). K a multiple
+// of 1024 for QA = 2 (of 256 otherwise... see vk.rs), at most 4096.
 layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
 layout(push_constant) uniform P {
@@ -20,81 +20,128 @@ layout(push_constant) uniform P {
 shared vec4 xs[1024];
 shared float red[256];
 #if QA == 2
-shared float ra[32];
-shared uint ri[32];
+// Up to 16 blocks of 256 (K <= 4096), 4 clusters of 16 threads per block.
+shared float ra[64];
+shared uint ri[64];
+shared float b_iscale[16];
+shared float b_d[16];
 #endif
 void main() {
     uint tid = gl_LocalInvocationID.x;
     F4Buf X = F4Buf(p.a);
     uint k4 = p.K / 4u;
+#if QA == 1
     for (uint i = tid; i < k4; i += 256u) {
         vec4 v = X.v[i];
-#if QA == 1
         vec4 a = abs(v);
         float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
         float id = amax != 0.0 ? 127.0 / amax : 0.0;
         float dh = unpackHalf2x16(packHalf2x16(vec2(amax / 127.0, 0.0))).x;
-        v = clamp(roundEven(v * id), -127.0, 127.0) * dh;
-#endif
-        xs[i] = v;
+        xs[i] = clamp(roundEven(v * id), -127.0, 127.0) * dh;
     }
     barrier();
-#if QA == 2
-    // Per block of 256 (64 vec4): the first value of largest magnitude, as
-    // the smallest index whose magnitude is the block's maximum.
-    for (uint base = 0u; base < k4; base += 256u) {
-        uint i = base + tid;
+#elif QA == 2
+    // Pass 1: load x into xs and reduce each 16-thread quarter of every
+    // 256-value block (64 vec4s) using 16-wide clustered subgroup ops.
+    for (uint i = tid; i < k4; i += 256u) {
+        vec4 v = X.v[i];
+        xs[i] = v;
+        vec4 a = abs(v);
         float am = 0.0;
         uint ai = 0xffffffffu;
-        if (i < k4) {
-            vec4 a = abs(xs[i]);
-            for (uint e = 0u; e < 4u; e++) {
-                if (a[e] > am) {
-                    am = a[e];
-                    ai = 4u * i + e;
-                }
+        for (uint e = 0u; e < 4u; e++) {
+            if (a[e] > am) {
+                am = a[e];
+                ai = 4u * i + e;
             }
         }
-        // 8 threads per group: reduce in the subgroup cluster, then across
-        // the 8 groups of each block in shared memory.
-        float cm = subgroupClusteredMax(am, 8u);
-        uint ci = subgroupClusteredMin(am == cm ? ai : 0xffffffffu, 8u);
-        if ((tid & 7u) == 0u) {
-            ra[tid >> 3u] = cm;
-            ri[tid >> 3u] = ci;
+        float cm = subgroupClusteredMax(am, 16u);
+        uint ci = subgroupClusteredMin(am == cm ? ai : 0xffffffffu, 16u);
+        if ((i & 15u) == 0u) {
+            ra[i >> 4u] = cm;
+            ri[i >> 4u] = ci;
         }
-        barrier();
-        if (i < k4 && (tid & 63u) == 0u) {
-            uint g0 = tid >> 3u;
-            float bm = ra[g0];
-            uint bi = ri[g0];
-            for (uint gq = 1u; gq < 8u; gq++) {
-                float o = ra[g0 + gq];
-                uint oi = ri[g0 + gq];
-                if (o > bm || (o == bm && oi < bi)) {
-                    bm = o;
-                    bi = oi;
-                }
-            }
-            ra[g0] = bm;
-            ri[g0] = bi;
-        }
-        barrier();
-        if (i < k4) {
-            uint g0 = (tid >> 6u) << 3u;
-            float amax = ra[g0];
-            float mx = amax != 0.0 ? xs[ri[g0] >> 2u][ri[g0] & 3u] : 0.0;
-            float iscale = amax != 0.0 ? -127.0 / mx : 0.0;
-            float d = amax != 0.0 ? 1.0 / iscale : 0.0;
-            xs[i] = min(roundEven(iscale * xs[i]), vec4(127.0)) * d;
-        }
-        barrier();
     }
+    barrier();
+    // Pass 2: one thread per 256-value block merges its 4 quarters.
+    uint nblocks = k4 >> 6u;
+    if (tid < nblocks) {
+        uint g0 = tid << 2u;
+        float bm = ra[g0];
+        uint bi = ri[g0];
+        for (uint gq = 1u; gq < 4u; gq++) {
+            float o = ra[g0 + gq];
+            uint oi = ri[g0 + gq];
+            if (o > bm || (o == bm && oi < bi)) {
+                bm = o;
+                bi = oi;
+            }
+        }
+        float mx = bm != 0.0 ? xs[bi >> 2u][bi & 3u] : 0.0;
+        float iscale = bm != 0.0 ? -127.0 / mx : 0.0;
+        b_iscale[tid] = iscale;
+        b_d[tid] = bm != 0.0 ? 1.0 / iscale : 0.0;
+    }
+    barrier();
+    // Pass 3: quantize all blocks in place.
+    for (uint i = tid; i < k4; i += 256u) {
+        uint b = i >> 6u;
+        xs[i] = min(roundEven(b_iscale[b] * xs[i]), vec4(127.0)) * b_d[b];
+    }
+    barrier();
+#else
+    for (uint i = tid; i < k4; i += 256u) xs[i] = X.v[i];
+    barrier();
 #endif
     uint n = gl_WorkGroupID.x * 8u + (tid >> 5u);
     uint lane = tid & 31u;
     float acc = 0.0;
     if (n < p.N) {
+#ifdef B_Q4K
+        // Each group of 16 lanes covers one 256-value Q4_K super-block:
+        // lane (lane & 15) == 0 loads the header (dm + 12 bytes of scales)
+        // once and broadcasts it across all 16 lanes.
+        UBuf B = UBuf(p.b);
+        uint l16 = lane & 15u;
+        uint j = l16 >> 1u;
+        uint sh = 4u * (j & 1u);
+        uint nib_off = 4u + 8u * (j >> 1u) + 4u * (l16 & 1u);
+        for (uint k = 16u * lane; k < p.K; k += 512u) {
+            uint w0 = ((n * p.ldb + k) >> 8u) * 36u;
+            uint sw0 = subgroupClusteredOr(l16 == 0u ? B.v[w0] : 0u, 16u);
+            uint s1  = subgroupClusteredOr(l16 == 0u ? B.v[w0 + 1u] : 0u, 16u);
+            uint s2  = subgroupClusteredOr(l16 == 0u ? B.v[w0 + 2u] : 0u, 16u);
+            uint s3  = subgroupClusteredOr(l16 == 0u ? B.v[w0 + 3u] : 0u, 16u);
+            vec2 dm = unpackHalf2x16(sw0);
+            uint sc, mn;
+            if (j < 4u) {
+                sc = (s1 >> (8u * j)) & 63u;
+                mn = (s2 >> (8u * j)) & 63u;
+            } else {
+                uint k4j = j - 4u;
+                uint b_hi = (s3 >> (8u * k4j)) & 255u;
+                uint b_s1 = (s1 >> (8u * k4j)) & 255u;
+                uint b_s2 = (s2 >> (8u * k4j)) & 255u;
+                sc = (b_hi & 15u) | ((b_s1 >> 6u) << 4u);
+                mn = (b_hi >> 4u) | ((b_s2 >> 6u) << 4u);
+            }
+            float d1 = dm.x * float(sc);
+            float m1 = dm.y * float(mn);
+            uint at = w0 + nib_off;
+            uint q = k >> 2u;
+            vec4 x0 = xs[q];
+            vec4 x1 = xs[q + 1u];
+            vec4 x2 = xs[q + 2u];
+            vec4 x3 = xs[q + 3u];
+            float qsum = dot(u4x4((B.v[at] >> sh) & 0x0f0f0f0fu), x0)
+                       + dot(u4x4((B.v[at + 1u] >> sh) & 0x0f0f0f0fu), x1)
+                       + dot(u4x4((B.v[at + 2u] >> sh) & 0x0f0f0f0fu), x2)
+                       + dot(u4x4((B.v[at + 3u] >> sh) & 0x0f0f0f0fu), x3);
+            vec4 xs4 = x0 + x1 + x2 + x3;
+            float xsum = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+            acc = fma(qsum, d1, fma(-xsum, m1, acc));
+        }
+#else
         for (uint k = 16u * lane; k < p.K; k += 512u) {
             vec4 l0, h0, l1, h1;
 #ifdef HAVE_LOAD16
@@ -106,6 +153,7 @@ void main() {
             uint q = k >> 2u;
             acc += dot(l0, xs[q]) + dot(h0, xs[q + 1u]) + dot(l1, xs[q + 2u]) + dot(h1, xs[q + 3u]);
         }
+#endif
     }
     acc = subgroupClusteredAdd(acc, 8u);
     if ((tid & 7u) == 0u) red[tid >> 3u] = acc;

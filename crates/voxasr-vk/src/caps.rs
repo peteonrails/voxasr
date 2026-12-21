@@ -10,7 +10,11 @@
 //!
 //! Optional: `shaderIntegerDotProduct` with signed 4x8-bit packed dot
 //! products reported as accelerated (the int8 GEMMs; the f32 GEMMs run
-//! otherwise). Mesa's turnip exposes the extension on Adreno but reports
+//! otherwise). Cooperative matrices (`VK_KHR_cooperative_matrix` with a
+//! 16x16x16 f16 x f16 -> f32 subgroup shape, `shaderFloat16`, subgroups of
+//! 32 or 64) for Whisper's large f16 GEMM (the regular GEMMs otherwise;
+//! turnip has no cooperative matrices, and Adreno X1's 128-wide subgroups
+//! would not fit the kernel's split either). Mesa's turnip exposes the extension on Adreno but reports
 //! signed packed products as not accelerated (it emulates them), so there
 //! the f32 GEMMs are the default; `VOXVK_INT_DOT=1` uses the int8 GEMMs
 //! anyway.
@@ -20,8 +24,9 @@
 //! checks follow the shaders as they change.
 //!
 //! To exercise the fallbacks on a device that has everything:
-//! - `VOXVK_DENY=int_dot,subgroup,bda` (any of them): treat the device as
-//!   lacking those (`VOXVK_INT_DOT=0` still turns int8 off too).
+//! - `VOXVK_DENY=int_dot,coopmat,subgroup,bda` (any of them): treat the
+//!   device as lacking those (`VOXVK_INT_DOT=0` and `VOXVK_COOPMAT=0` still
+//!   turn int8 and cooperative matrices off too).
 //! - `VOXVK_MAX_SHARED=<bytes>`, `VOXVK_MAX_WG=<invocations>`: lower the
 //!   device's limits to these.
 //! - `VOXVK_DENY_KERNELS=<name>,...`: leave these kernels out (only
@@ -32,8 +37,11 @@ use std::sync::OnceLock;
 
 /// Kernels with a fallback in `VkOps` when they are missing: the large-M
 /// GEMMs (the 64x64 tiled GEMM instead), the flash attentions (the
-/// row-per-workgroup attention instead) and the int8 GEMMs (f32 GEMMs).
-pub const OPTIONAL: [&str; 12] = [
+/// row-per-workgroup attention instead), the int8 GEMMs (f32 GEMMs),
+/// Whisper's cooperative-matrix GEMM (the regular f16 GEMMs), its one-row
+/// f16 product (the f16 GEMV) and its 64-wide long attention (the plain
+/// flash attention).
+pub const OPTIONAL: [&str; 15] = [
     "gemm_big4",
     "gemm_big8",
     "gemm_big4_q8",
@@ -46,6 +54,9 @@ pub const OPTIONAL: [&str; 12] = [
     "quant_q8i",
     "gemm_big4_q8i",
     "gemm_big4_q4ki",
+    "gemm_cm_f16",
+    "gemv1_f16",
+    "attention_rows64",
 ];
 
 /// Smallest subgroup the shaders' clustered reductions allow.
@@ -139,6 +150,9 @@ pub struct Caps {
     pub int_dot: bool,
     /// Packed 4x8-bit signed dot products are hardware-accelerated.
     pub int_dot_accel: bool,
+    /// Cooperative matrices in the shape `gemm_cm_f16` uses, with
+    /// `shaderFloat16` and subgroups of 32 or 64.
+    pub coopmat: bool,
     pub subgroup_size: u32,
     pub subgroup_compute: bool,
     pub subgroup_basic: bool,
@@ -160,7 +174,7 @@ fn env_u32(name: &str) -> Option<u32> {
 
 impl Caps {
     /// Probe `pd`. Chains 1.2 structures only when the device has 1.2.
-    pub fn probe(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Caps {
+    pub fn probe(entry: &ash::Entry, instance: &ash::Instance, pd: vk::PhysicalDevice) -> Caps {
         let props = unsafe { instance.get_physical_device_properties(pd) };
         let mut c = Caps {
             api: props.api_version,
@@ -174,9 +188,10 @@ impl Caps {
         }
         let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
         let mut dotp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
-        let dot_ext = unsafe { instance.enumerate_device_extension_properties(pd) }
-            .map(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME)))
-            .unwrap_or(false);
+        let exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
+        let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+        let dot_ext = has_ext(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME);
+        let cm_ext = has_ext(vk::KHR_COOPERATIVE_MATRIX_NAME);
         {
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
             if dot_ext {
@@ -186,17 +201,42 @@ impl Caps {
         }
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut dotf = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+        let mut cmf = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
             if dot_ext {
                 f2 = f2.push_next(&mut dotf);
             }
+            if cm_ext {
+                f2 = f2.push_next(&mut cmf);
+            }
             unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         }
+        // The kernel's shape: 16x16x16, f16 inputs, f32 accumulator and
+        // result, subgroup scope.
+        let cm_shape = cm_ext && {
+            let cm = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+            unsafe { cm.get_physical_device_cooperative_matrix_properties(pd) }
+                .map(|v| {
+                    v.iter().any(|c| {
+                        c.m_size == 16
+                            && c.n_size == 16
+                            && c.k_size == 16
+                            && c.a_type == vk::ComponentTypeKHR::FLOAT16
+                            && c.b_type == vk::ComponentTypeKHR::FLOAT16
+                            && c.c_type == vk::ComponentTypeKHR::FLOAT32
+                            && c.result_type == vk::ComponentTypeKHR::FLOAT32
+                            && c.scope == vk::ScopeKHR::SUBGROUP
+                    })
+                })
+                .unwrap_or(false)
+        };
         c.bda = f12.buffer_device_address == vk::TRUE;
         c.int_dot = dot_ext && dotf.shader_integer_dot_product == vk::TRUE;
         c.int_dot_accel = c.int_dot && dotp.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE;
         c.subgroup_size = sg.subgroup_size;
+        // The kernel splits its tile between 4 or 8 subgroups.
+        c.coopmat = cm_shape && cmf.cooperative_matrix == vk::TRUE && f12.shader_float16 == vk::TRUE && matches!(sg.subgroup_size, 32 | 64);
         c.subgroup_compute = sg.supported_stages.contains(vk::ShaderStageFlags::COMPUTE);
         c.subgroup_basic = sg.supported_operations.contains(vk::SubgroupFeatureFlags::BASIC);
         c.subgroup_arith = sg.supported_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC);
@@ -208,6 +248,7 @@ impl Caps {
         for f in env_list("VOXVK_DENY") {
             match f.as_str() {
                 "int_dot" => self.int_dot = false,
+                "coopmat" => self.coopmat = false,
                 "subgroup" => self.subgroup_clustered = false,
                 "bda" => self.bda = false,
                 _ => {}
@@ -217,6 +258,9 @@ impl Caps {
             Ok("0") => self.int_dot = false,
             Ok("1") => {}
             _ => self.int_dot &= self.int_dot_accel,
+        }
+        if std::env::var("VOXVK_COOPMAT").as_deref() == Ok("0") {
+            self.coopmat = false;
         }
         if let Some(s) = env_u32("VOXVK_MAX_SHARED") {
             self.max_shared = self.max_shared.min(s);
@@ -270,8 +314,9 @@ impl Caps {
                 && n.local[1] <= self.max_wg_size[1]
                 && n.local[2] <= self.max_wg_size[2];
             let int_dot_ok = self.int_dot || !crate::ctx::INT_DOT_KERNELS.contains(&(k as u32));
+            let coopmat_ok = self.coopmat || !crate::ctx::COOPMAT_KERNELS.contains(&(k as u32));
             let denied = self.deny_kernels.iter().any(|d| d == name);
-            let usable = fits && int_dot_ok && !denied;
+            let usable = fits && int_dot_ok && coopmat_ok && !denied;
             if !usable && !OPTIONAL.contains(&name) {
                 return Err(if denied {
                     format!("kernel {} (denied, and it has no fallback)", name)
@@ -282,70 +327,6 @@ impl Caps {
             ok.push(usable);
         }
         Ok(ok)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn needs_are_read_from_every_kernel() {
-        let n = kernel_needs();
-        assert_eq!(n.len(), crate::ctx::KERNEL_NAMES.len());
-        for (k, v) in n.iter().enumerate() {
-            assert!(v.local[0] >= 32 && v.local[0] <= 256, "{}: local size {:?}", crate::ctx::KERNEL_NAMES[k], v.local);
-        }
-        let by = |name: &str| n[crate::ctx::KERNEL_NAMES.iter().position(|k| *k == name).unwrap()];
-        // From the GLSL: gemm_big8's tiles take 32 KB, gemm_f16's 16 KB,
-        // dwconv1d none.
-        assert_eq!(by("gemm_big8").shared, 32768);
-        assert_eq!(by("gemm_f16").shared, 16384);
-        assert_eq!(by("dwconv1d").shared, 0);
-        assert_eq!(by("mha").local, [128, 1, 1]);
-        if std::env::var("VOXVK_PRINT_NEEDS").is_ok() {
-            for (k, v) in n.iter().enumerate() {
-                eprintln!("{:24} {:6} B  {:?}", crate::ctx::KERNEL_NAMES[k], v.shared, v.local);
-            }
-        }
-    }
-
-    #[test]
-    fn a_small_device_falls_back_or_is_refused() {
-        let full = Caps {
-            api: vk::make_api_version(0, 1, 3, 0),
-            bda: true,
-            int_dot: true,
-            subgroup_size: 64,
-            subgroup_compute: true,
-            subgroup_basic: true,
-            subgroup_arith: true,
-            subgroup_clustered: true,
-            max_shared: 32768,
-            max_wg_invocations: 1024,
-            max_wg_size: [1024, 1024, 64],
-            ..Caps::default()
-        };
-        assert!(full.missing().is_none());
-        assert!(full.kernels().unwrap().iter().all(|&k| k));
-        // 28 KB: gemm_big8 and the plain flash attention drop out.
-        let mut c = full.clone();
-        c.max_shared = 28 * 1024;
-        let k = c.kernels().unwrap();
-        let off: Vec<&str> = crate::ctx::KERNEL_NAMES.iter().zip(&k).filter(|(_, &u)| !u).map(|(n, _)| *n).collect();
-        assert_eq!(off, ["gemm_big8", "attention_plain_flash"]);
-        // The Vulkan minimum, 16 KB: long attention and the decoder's GEMVs
-        // do not fit, and they have no fallback.
-        c.max_shared = 16384;
-        let m = c.missing().unwrap();
-        assert!(m.contains("attention_long") && m.contains("workgroup memory"), "{}", m);
-        let mut c = full.clone();
-        c.subgroup_size = 8;
-        assert!(c.missing().is_some());
-        let mut c = full.clone();
-        c.int_dot = false;
-        assert!(c.missing().is_none());
-        assert!(!c.kernels().unwrap()[49]);
     }
 }
 
@@ -518,20 +499,93 @@ pub fn report(entry: &ash::Entry, instance: &ash::Instance) -> String {
         let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
         let heaps: Vec<String> = (0..mem.memory_heap_count as usize).map(|h| format!("{{\"size\": {}, \"flags\": {}}}", mem.memory_heaps[h].size, flag_names(mem.memory_heaps[h].flags, &[(vk::MemoryHeapFlags::DEVICE_LOCAL, "device_local")], |a, b| a.contains(b)))).collect();
         o.push(format!("\"memory_heaps\": [{}]", heaps.join(", ")));
-        let caps = Caps::probe(instance, pd);
+        let caps = Caps::probe(entry, instance, pd);
         let left_out: Vec<String> = match caps.kernels() {
             Ok(k) => crate::ctx::KERNEL_NAMES.iter().zip(&k).filter(|(_, &u)| !u).map(|(n, _)| js(n)).collect(),
             Err(_) => Vec::new(),
         };
         o.push(format!(
-            "\"voxasr\": {{\"usable\": {}, \"missing\": {}, \"int8_gemms\": {}, \"kernels_left_out\": [{}]}}",
+            "\"voxasr\": {{\"usable\": {}, \"missing\": {}, \"int8_gemms\": {}, \"coopmat_gemm\": {}, \"kernels_left_out\": [{}]}}",
             caps.missing().is_none(),
             caps.missing().map(|m| js(&m)).unwrap_or_else(|| String::from("null")),
             caps.int_dot,
+            caps.coopmat,
             left_out.join(", ")
         ));
         o.push(format!("\"extensions\": [{}]", ext_names.iter().map(|e| js(e)).collect::<Vec<_>>().join(", ")));
         devs.push(format!("{{{}}}", o.join(", ")));
     }
     format!("{{\"devices\": [{}]}}\n", devs.join(",\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_are_read_from_every_kernel() {
+        let n = kernel_needs();
+        assert_eq!(n.len(), crate::ctx::KERNEL_NAMES.len());
+        for (k, v) in n.iter().enumerate() {
+            assert!(v.local[0] >= 32 && v.local[0] <= 256, "{}: local size {:?}", crate::ctx::KERNEL_NAMES[k], v.local);
+        }
+        let by = |name: &str| n[crate::ctx::KERNEL_NAMES.iter().position(|k| *k == name).unwrap()];
+        // From the GLSL: gemm_big8's tiles take 32 KB, gemm_f16's 16 KB,
+        // dwconv1d none.
+        assert_eq!(by("gemm_big8").shared, 32768);
+        assert_eq!(by("gemm_f16").shared, 16384);
+        assert_eq!(by("dwconv1d").shared, 0);
+        assert_eq!(by("mha").local, [128, 1, 1]);
+        if std::env::var("VOXVK_PRINT_NEEDS").is_ok() {
+            for (k, v) in n.iter().enumerate() {
+                eprintln!("{:24} {:6} B  {:?}", crate::ctx::KERNEL_NAMES[k], v.shared, v.local);
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_device_falls_back_or_is_refused() {
+        let full = Caps {
+            api: vk::make_api_version(0, 1, 3, 0),
+            bda: true,
+            int_dot: true,
+            coopmat: true,
+            subgroup_size: 64,
+            subgroup_compute: true,
+            subgroup_basic: true,
+            subgroup_arith: true,
+            subgroup_clustered: true,
+            max_shared: 32768,
+            max_wg_invocations: 1024,
+            max_wg_size: [1024, 1024, 64],
+            ..Caps::default()
+        };
+        assert!(full.missing().is_none());
+        assert!(full.kernels().unwrap().iter().all(|&k| k));
+        // 28 KB: gemm_big8 and the plain flash attention drop out.
+        let mut c = full.clone();
+        c.max_shared = 28 * 1024;
+        let k = c.kernels().unwrap();
+        let off: Vec<&str> = crate::ctx::KERNEL_NAMES.iter().zip(&k).filter(|(_, &u)| !u).map(|(n, _)| *n).collect();
+        assert_eq!(off, ["gemm_big8", "attention_plain_flash"]);
+        // The Vulkan minimum, 16 KB: long attention and the decoder's GEMVs
+        // do not fit, and they have no fallback.
+        c.max_shared = 16384;
+        let m = c.missing().unwrap();
+        assert!(m.contains("attention_long") && m.contains("workgroup memory"), "{}", m);
+        let mut c = full.clone();
+        c.subgroup_size = 8;
+        assert!(c.missing().is_some());
+        let mut c = full.clone();
+        c.int_dot = false;
+        assert!(c.missing().is_none());
+        assert!(!c.kernels().unwrap()[49]);
+        // No cooperative matrices (turnip): only their GEMM drops out.
+        let mut c = full.clone();
+        c.coopmat = false;
+        assert!(c.missing().is_none());
+        let k = c.kernels().unwrap();
+        let off: Vec<&str> = crate::ctx::KERNEL_NAMES.iter().zip(&k).filter(|(_, &u)| !u).map(|(n, _)| *n).collect();
+        assert_eq!(off, ["gemm_cm_f16"]);
+    }
 }

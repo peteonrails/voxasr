@@ -1,0 +1,13 @@
+#!/bin/sh
+# glslc 2026.5's optimizer rejects whisper.cpp 1.8.3's RTE16 shaders
+# ("RoundingModeRTE execution mode must not be specified multiple times").
+# Retry such a shader without -O; every other shader is compiled unchanged.
+out=$(/usr/bin/glslc "$@" 2>&1) && { [ -n "$out" ] && printf '%s\n' "$out" >&2; exit 0; }
+case "$out" in
+  *"failed to optimize"*)
+    args=""
+    for a in "$@"; do [ "$a" = "-O" ] || args="$args '$(printf %s "$a" | sed "s/'/'\\\\''/g")'"; done
+    eval exec /usr/bin/glslc $args ;;
+esac
+printf '%s\n' "$out" >&2
+exit 1

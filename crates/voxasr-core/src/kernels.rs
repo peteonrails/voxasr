@@ -155,6 +155,20 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + exp(-x))
 }
 
+/// GELU's tanh approximation as `x * sigmoid(2y)`, y = sqrt(2/pi) (x +
+/// 0.044715 x^3) (since 0.5 (1 + tanh y) = sigmoid(2y)), on the fast `exp`.
+/// The vector kernel sets evaluate the same operations in the same order.
+#[inline(always)]
+pub fn gelu(x: f32) -> f32 {
+    let t = (((x * x) * GELU_A + 1.0) * x) * GELU_C2;
+    x / (1.0 + exp(0.0 - t))
+}
+
+/// 0.044715, and 2 sqrt(2 / pi).
+pub const GELU_A: f32 = 0.044_715;
+#[allow(clippy::excessive_precision)]
+pub const GELU_C2: f32 = 1.595_769_1;
+
 #[inline(always)]
 pub fn tanh(x: f32) -> f32 {
     2.0 * sigmoid(2.0 * x) - 1.0
@@ -441,6 +455,7 @@ pub fn act_ref(v: f32, act: Act) -> f32 {
         }
         Act::Silu => silu(v),
         Act::Sigmoid => sigmoid(v),
+        Act::Gelu => gelu(v),
     }
 }
 

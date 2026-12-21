@@ -365,7 +365,7 @@ mod tests {
                 }
                 let b = vals(n, 2 * n as u32, 1.0);
                 let g = vals(n, 3 * n as u32, 2.0);
-                for act in [Act::None, Act::Relu, Act::Silu, Act::Sigmoid] {
+                for act in [Act::None, Act::Relu, Act::Silu, Act::Sigmoid, Act::Gelu] {
                     for (bias, acc) in [(None, 0.0f32), (Some(&b[..]), 0.0), (Some(&b[..]), 0.5)] {
                         let mut d1 = g.clone();
                         let mut d2 = g.clone();

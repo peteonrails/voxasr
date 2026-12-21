@@ -606,6 +606,16 @@ unsafe fn sigmoid4(x: float32x4_t) -> float32x4_t {
     vdivq_f32(vdupq_n_f32(1.0), vaddq_f32(vdupq_n_f32(1.0), exp4(vnegq_f32(x))))
 }
 
+/// The scalar `kernels::gelu` lane by lane: the same operations in the
+/// same order, none fused.
+#[inline(always)]
+unsafe fn gelu4(x: float32x4_t) -> float32x4_t {
+    use voxasr_core::kernels::{GELU_A, GELU_C2};
+    let c = |v: f32| vdupq_n_f32(v);
+    let t = vmulq_f32(vmulq_f32(vaddq_f32(vmulq_f32(vmulq_f32(x, x), c(GELU_A)), c(1.0)), x), c(GELU_C2));
+    vdivq_f32(x, vaddq_f32(c(1.0), exp4(vsubq_f32(c(0.0), t))))
+}
+
 /// `v > 0 ? v : 0`, as the scalar reference (a NaN gives 0, -0 gives +0).
 #[inline(always)]
 unsafe fn relu4(v: float32x4_t) -> float32x4_t {
@@ -632,6 +642,7 @@ fn epilogue(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &
                 Act::Relu => relu4(v),
                 Act::Silu => silu4(v),
                 Act::Sigmoid => sigmoid4(v),
+                Act::Gelu => gelu4(v),
             };
             if accumulate != 0.0 {
                 v = vaddq_f32(vld1q_f32(dp.add(i)), vmulq_f32(acc, v));

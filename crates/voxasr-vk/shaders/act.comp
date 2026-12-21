@@ -1,6 +1,7 @@
 #version 460
 #include "common.glsl"
-// y[i] = act(x[i]): 0 none, 1 relu, 2 silu, 3 sigmoid.
+// y[i] = act(x[i]): 0 none, 1 relu, 2 silu, 3 sigmoid, 4 gelu (tanh form,
+// as x * sigmoid(2y), the CPU kernels' formula). In place is fine.
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P { uvec2 x; uvec2 y; uint n; uint act; } p;
 void main() {
@@ -10,5 +11,6 @@ void main() {
     if (p.act == 1u) v = max(v, 0.0);
     else if (p.act == 2u) v = silu(v);
     else if (p.act == 3u) v = sigm(v);
+    else if (p.act == 4u) v = v / (1.0 + exp(-(((v * v) * 0.044715 + 1.0) * v) * 1.5957691));
     FBuf(p.y).v[i] = v;
 }

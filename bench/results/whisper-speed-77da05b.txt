@@ -1,0 +1,165 @@
+Whisper speed at 77da05b vs whisper-rs 0.16.0 (whisper.cpp 1.8.3). Ryzen 9 9900X3D, RX 7800 XT (RADV).
+CPU: engine 4 threads AVX-512, whisperref native build 4 threads. Each measurement under the exclusive bench lock.
+Load average and VRAM in use per round at the foot of each table.
+
+base.en vulkan: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav                 46.8      39.4   0.84 |      200      183   0.92 | yes
+hello16k.wav                    60.9      46.6   0.76 |                          | NO
+c0_ES2004b_120_8.wav            47.1      32.6   0.69 |                          | yes
+c1_IS1009a_300_14.wav           58.7      42.3   0.72 |      202      187   0.93 | yes
+c5_cadba_60_18.wav             144.2     116.6   0.81 |                          | yes
+c2_TS3003a_600_22.wav           57.9      46.0   0.79 |                          | yes
+c3_EN2002b_400_30.wav          225.3     185.6   0.82 |      377      352   0.93 | yes
+long35.wav                     312.0     172.7   0.55 |                          | NO
+sum                            952.9     681.9   0.72
+ref r0: load 3.10 vram 5425 MiB
+nat r0: load 2.93 vram 5389 MiB
+nat r1: load 3.80 vram 5572 MiB
+ref r1: load 3.81 vram 5397 MiB
+ref r2: load 3.45 vram 5397 MiB
+nat r2: load 3.18 vram 5397 MiB
+
+large-v3-turbo vulkan: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav                179.9     135.1   0.75 |      642      531   0.83 | yes
+hello16k.wav                   189.6     140.4   0.74 |                          | NO
+c0_ES2004b_120_8.wav           179.1     134.6   0.75 |                          | yes
+c1_IS1009a_300_14.wav          172.7     127.6   0.74 |      640      535   0.84 | yes
+c5_cadba_60_18.wav             285.8     229.2   0.80 |                          | NO
+c2_TS3003a_600_22.wav          195.1     149.1   0.76 |                          | yes
+c3_EN2002b_400_30.wav          634.1     365.1   0.58 |     1013      745   0.74 | NO
+long35.wav                     518.3     409.3   0.79 |                          | yes
+sum                           2354.5    1690.5   0.72
+ref r0: load 6.72 vram 5191 MiB
+nat r0: load 5.69 vram 5191 MiB
+nat r1: load 3.94 vram 5191 MiB
+ref r1: load 3.41 vram 5191 MiB
+ref r2: load 2.31 vram 5191 MiB
+nat r2: load 2.09 vram 5191 MiB
+
+large-v3 vulkan: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav                282.8     244.2   0.86 |     1031      816   0.79 | yes
+hello16k.wav                   325.5     288.4   0.89 |                          | yes
+c0_ES2004b_120_8.wav           272.0     231.8   0.85 |                          | yes
+c1_IS1009a_300_14.wav          235.9     189.4   0.80 |      969      766   0.79 | yes
+c5_cadba_60_18.wav             708.1     713.2   1.01 |                          | yes
+c2_TS3003a_600_22.wav          334.9     297.2   0.89 |                          | yes
+c3_EN2002b_400_30.wav         2441.9    1049.2   0.43 |     2963     1620   0.55 | NO
+long35.wav                    1183.9    1181.3   1.00 |                          | yes
+sum                           5784.9    4194.7   0.73
+ref r0: load 5.55 vram 5243 MiB
+nat r0: load 6.76 vram 5243 MiB
+nat r1: load 5.64 vram 5243 MiB
+ref r1: load 5.21 vram 5243 MiB
+ref r2: load 4.22 vram 5247 MiB
+nat r2: load 4.12 vram 5247 MiB
+
+small.en vulkan: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav                 85.5      71.9   0.84 |      331      310   0.94 | yes
+hello16k.wav                    88.1      81.8   0.93 |                          | yes
+c0_ES2004b_120_8.wav            73.3      66.5   0.91 |                          | yes
+c1_IS1009a_300_14.wav           60.9      52.4   0.86 |      308      307   1.00 | yes
+c5_cadba_60_18.wav             245.9     226.5   0.92 |                          | yes
+c2_TS3003a_600_22.wav          101.2      78.6   0.78 |                          | yes
+c3_EN2002b_400_30.wav          466.2     396.1   0.85 |      691      662   0.96 | yes
+long35.wav                     416.1     347.5   0.83 |                          | yes
+sum                           1537.3    1321.4   0.86
+ref r0: load 3.94 vram 5399 MiB
+nat r0: load 5.31 vram 5395 MiB
+nat r1: load 4.43 vram 5397 MiB
+ref r1: load 4.56 vram 5397 MiB
+ref r2: load 3.86 vram 5399 MiB
+nat r2: load 3.71 vram 5633 MiB
+
+tiny.en vulkan: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav                 29.7      23.8   0.80 |      167      154   0.92 | yes
+hello16k.wav                    36.5      29.5   0.81 |                          | NO
+c0_ES2004b_120_8.wav            28.1      21.1   0.75 |                          | yes
+c1_IS1009a_300_14.wav           32.7      31.6   0.97 |      173      156   0.90 | yes
+c5_cadba_60_18.wav              98.5      86.0   0.87 |                          | yes
+c2_TS3003a_600_22.wav           39.8      35.9   0.90 |                          | yes
+c3_EN2002b_400_30.wav          178.5     156.8   0.88 |      318      292   0.92 | NO
+long35.wav                     174.6     151.6   0.87 |                          | yes
+sum                            618.5     536.1   0.87
+ref r0: load 4.23 vram 5377 MiB
+nat r0: load 4.21 vram 5352 MiB
+nat r1: load 3.93 vram 5363 MiB
+ref r1: load 4.09 vram 5255 MiB
+ref r2: load 3.29 vram 5537 MiB
+nat r2: load 3.18 vram 5570 MiB
+
+base.en cpu: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav                459.8     204.7   0.45 |      559      269   0.48 | yes
+hello16k.wav                   481.1     221.7   0.46 |                          | yes
+c0_ES2004b_120_8.wav           458.6     197.3   0.43 |                          | yes
+c1_IS1009a_300_14.wav          481.3     222.3   0.46 |      564      289   0.51 | yes
+c5_cadba_60_18.wav             606.3     409.7   0.68 |                          | yes
+c2_TS3003a_600_22.wav          481.1     205.2   0.43 |                          | yes
+c3_EN2002b_400_30.wav         1167.9     687.5   0.59 |     1217      755   0.62 | yes
+long35.wav                    1205.8     670.1   0.56 |                          | yes
+sum                           5341.8    2818.4   0.53
+ref r0: load 2.90 vram 5647 MiB
+nat r0: load 3.43 vram 6375 MiB
+nat r1: load 3.24 vram 5933 MiB
+ref r1: load 3.36 vram 5826 MiB
+ref r2: load 3.48 vram 5797 MiB
+nat r2: load 4.18 vram 5795 MiB
+
+large-v3-turbo cpu: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav               7843.1    2956.1   0.38 |     8385     3220   0.38 | yes
+hello16k.wav                  7843.7    3030.1   0.39 |                          | yes
+c0_ES2004b_120_8.wav          7827.6    2959.9   0.38 |                          | yes
+c1_IS1009a_300_14.wav         7764.3    2892.1   0.37 |     8311     3128   0.38 | yes
+c5_cadba_60_18.wav            8244.0    3507.1   0.43 |                          | yes
+c2_TS3003a_600_22.wav         7862.5    2990.0   0.38 |                          | yes
+c3_EN2002b_400_30.wav        16079.8    6401.8   0.40 |    16500     6663   0.40 | yes
+long35.wav                   16357.9    6687.2   0.41 |                          | yes
+sum                          79822.8   31424.2   0.39
+ref r0: load 1.60 vram 5191 MiB
+nat r0: load 5.76 vram 5243 MiB
+nat r1: load 4.06 vram 5243 MiB
+ref r1: load 4.51 vram 5247 MiB
+ref r2: load 5.20 vram 5243 MiB
+nat r2: load 4.72 vram 5247 MiB
+
+small.en cpu: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav               1570.1     661.1   0.42 |     1782      819   0.46 | yes
+hello16k.wav                  1632.1     731.9   0.45 |                          | yes
+c0_ES2004b_120_8.wav          1587.3     659.9   0.42 |                          | yes
+c1_IS1009a_300_14.wav         1516.9     592.8   0.39 |     1707      725   0.42 | yes
+c5_cadba_60_18.wav            2133.2    1330.0   0.62 |                          | yes
+c2_TS3003a_600_22.wav         1608.9     684.5   0.43 |                          | yes
+c3_EN2002b_400_30.wav         4072.0    2396.2   0.59 |     4217     2545   0.60 | yes
+long35.wav                    3944.1    2267.3   0.57 |                          | yes
+sum                          18064.5    9323.7   0.52
+ref r0: load 3.53 vram 5579 MiB
+nat r0: load 5.18 vram 5531 MiB
+nat r1: load 10.02 vram 5421 MiB
+ref r1: load 7.62 vram 5421 MiB
+ref r2: load 5.74 vram 5203 MiB
+nat r2: load 5.59 vram 5199 MiB
+
+tiny.en cpu: steady = median of runs 2..4 per process, median of 3 rounds; e2e = fresh process wall, median of 3
+clip                          ref st    nat st  ratio |  ref e2e  nat e2e  ratio | text
+speech_long.wav                215.0     104.3   0.49 |      276      156   0.57 | yes
+hello16k.wav                   222.9     112.2   0.50 |                          | yes
+c0_ES2004b_120_8.wav           219.2      96.5   0.44 |                          | yes
+c1_IS1009a_300_14.wav          219.7      96.4   0.44 |      302      164   0.54 | yes
+c5_cadba_60_18.wav             292.8     203.0   0.69 |                          | yes
+c2_TS3003a_600_22.wav          229.8     103.2   0.45 |                          | yes
+c3_EN2002b_400_30.wav          571.7     398.0   0.70 |      634      441   0.70 | yes
+long35.wav                     581.0     378.5   0.65 |                          | yes
+sum                           2551.9    1492.2   0.58
+ref r0: load 2.78 vram 5515 MiB
+nat r0: load 3.01 vram 5617 MiB
+nat r1: load 5.57 vram 5246 MiB
+ref r1: load 6.80 vram 5183 MiB
+ref r2: load 3.35 vram 5396 MiB
+nat r2: load 3.91 vram 5435 MiB

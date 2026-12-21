@@ -70,6 +70,13 @@ const GEMV1_MAX_K: usize = 4096;
 const K_QUANT_Q8I: u32 = 48;
 const K_GEMM_BIG4_Q8I: u32 = 49;
 const K_GEMM_BIG4_Q4KI: u32 = 50;
+const K_ADD: u32 = 56;
+const K_IM2COL3: u32 = 57;
+const K_ATTENTION_ROWS64: u32 = 58;
+const K_GEMV1_F16: u32 = 59;
+const K_GEMM_CM_F16: u32 = 60;
+/// Longest K the one-row F16 product takes (its shared activation row).
+const GEMV1_F16_MAX_K: usize = 5120;
 /// Most keys `mha` takes (its score array).
 pub const MHA_MAX_KEYS: usize = 4096;
 const K_DWCONV1D_PLAIN: u32 = 51;
@@ -417,6 +424,15 @@ pub struct VkOps {
     big_m: usize,
     big_tn: usize,
     small_target: usize,
+    /// From this length on, head-width-64 attention runs a row per lane
+    /// (`attention_rows64`; VOXVK_ROWS64_T).
+    rows64_t: usize,
+    /// One-row F16 products on `gemv1_f16` (off unless a model asks:
+    /// `prefer_gemv1_f16`; VOXVK_GEMV1_F16 overrides).
+    gemv1_f16: bool,
+    /// Large-M F16 products on cooperative matrices (`gemm_cm_f16`; off
+    /// unless a model asks: `prefer_coopmat`; VOXVK_COOPMAT_F16 overrides).
+    coopmat_f16: bool,
     /// How K-quant products quantize their activations: 0 not at all, 1 as
     /// Q8_0 (blocks of 32), 2 as Q8_K (blocks of 256, the default).
     kq_act: u32,
@@ -442,6 +458,9 @@ impl VkOps {
             big_m: env_usize("VOXASR_BIG_M", 128),
             big_tn: env_usize("VOXASR_BIG_TN", 4),
             small_target: env_usize("VOXASR_SMALL_TARGET", 256),
+            rows64_t: env_usize("VOXVK_ROWS64_T", ATT_PLAIN_MAX_T + 1),
+            gemv1_f16: env_usize("VOXVK_GEMV1_F16", 0) != 0,
+            coopmat_f16: env_usize("VOXVK_COOPMAT_F16", 0) != 0,
             int8_m: env_usize("VOXASR_VK_INT8_M", 17),
             kq_act: match std::env::var("VOXASR_VK_KQ_ACT").as_deref() {
                 Ok("none") => 0,
@@ -474,6 +493,68 @@ impl VkOps {
 
     /// Make the staging buffer hold `bytes` for uploads plus the decoder's
     /// area at its end.
+    /// Run one-row F16 products on the single-dispatch GEMV (Whisper's
+    /// decoder). Unless VOXVK_GEMV1_F16 is set, which wins.
+    pub fn prefer_gemv1_f16(&mut self, on: bool) {
+        if std::env::var("VOXVK_GEMV1_F16").is_err() {
+            self.gemv1_f16 = on;
+        }
+    }
+
+    /// Run large-M F16 products on cooperative matrices when the device
+    /// has them (Whisper's encoder): activations are rounded to f16 on the
+    /// way in, as ggml's cooperative-matrix GEMM rounds them. Unless
+    /// VOXVK_COOPMAT_F16 is set, which wins.
+    pub fn prefer_coopmat(&mut self, on: bool) {
+        if std::env::var("VOXVK_COOPMAT_F16").is_err() {
+            self.coopmat_f16 = on;
+        }
+    }
+
+    /// The cooperative-matrix product (see `prefer_coopmat`): one pass, no
+    /// split, any activation in its epilogue.
+    fn matmul_cm(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
+        let (n, k) = (w.rows, w.cols);
+        if !voxasr_core::extents::gemm_fits(x.len, out.len, m, k, n) {
+            self.keep(Err(EngineError::Failed(format!("matmul: bad shape m={} k={} n={}", m, k, n))));
+            return;
+        }
+        let mut flags: u32 = match act {
+            Act::None => 0,
+            Act::Relu => 2,
+            Act::Silu => 4,
+            Act::Sigmoid => 6,
+            Act::Gelu => 16,
+        };
+        let mut p: Vec<u32> = Vec::with_capacity(20);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.baddr(out));
+        match bias {
+            Some(b) => {
+                flags |= 1;
+                push_addr(&mut p, self.waddr(b));
+            }
+            None => push_addr(&mut p, 0),
+        }
+        if accumulate != 0.0 {
+            flags |= 8;
+        }
+        for v in [m, n, k, flags as usize, k, k, n, k] {
+            p.push(v as u32);
+        }
+        p.push(accumulate.to_bits());
+        self.dispatch(K_GEMM_CM_F16, &p, ceil_div(n, 128), ceil_div(m, 128), 1, (m * n * k) as f64);
+    }
+
+    /// Run head-width-64 attention from `t` frames on on `attention_rows64`.
+    /// Unless VOXVK_ROWS64_T is set, which wins.
+    pub fn set_rows64_from(&mut self, t: usize) {
+        if std::env::var("VOXVK_ROWS64_T").is_err() {
+            self.rows64_t = t;
+        }
+    }
+
     pub fn ensure_staging(&mut self, bytes: u64) -> Result<(), EngineError> {
         self.stream.ensure_staging(bytes + DECODE_STAGING)
     }
@@ -718,6 +799,55 @@ impl Ops for VkOps {
     }
 
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
+        // One row against F16 weights: one dispatch, no split-K reduce, any
+        // activation (GELU included) in its epilogue.
+        if m == 1 && w.dtype == DType::F16 && w.cols.is_multiple_of(16) && w.cols <= GEMV1_F16_MAX_K && self.baddr(x).is_multiple_of(16) && self.gemv1_f16 && self.ctx.has(K_GEMV1_F16) {
+            if !voxasr_core::extents::gemm_fits(x.len, out.len, 1, w.cols, w.rows) {
+                self.keep(Err(EngineError::Failed(format!("matmul: bad shape k={} n={}", w.cols, w.rows))));
+                return;
+            }
+            let mut flags: u32 = match act {
+                Act::None => 0,
+                Act::Relu => 2,
+                Act::Silu => 4,
+                Act::Sigmoid => 6,
+                Act::Gelu => 16,
+            };
+            let mut p: Vec<u32> = Vec::with_capacity(20);
+            push_addr(&mut p, self.baddr(x));
+            push_addr(&mut p, self.waddr(w));
+            push_addr(&mut p, self.baddr(out));
+            match bias {
+                Some(b) => {
+                    flags |= 1;
+                    push_addr(&mut p, self.waddr(b));
+                }
+                None => push_addr(&mut p, 0),
+            }
+            if accumulate != 0.0 {
+                flags |= 8;
+            }
+            for v in [1, w.rows, w.cols, flags as usize, w.cols, w.cols, w.rows, w.cols] {
+                p.push(v as u32);
+            }
+            p.push(accumulate.to_bits());
+            self.dispatch(K_GEMV1_F16, &p, ceil_div(w.rows, 8), 1, 1, (w.rows * w.cols) as f64);
+            return;
+        }
+        if self.coopmat_f16 && self.ctx.coopmat && w.dtype == DType::F16 && m >= self.big_m && w.cols.is_multiple_of(8) && self.baddr(x).is_multiple_of(16) {
+            return self.matmul_cm(x, w, bias, out, m, act, accumulate);
+        }
+        // GELU is a pass of its own after the product (the GEMM epilogues
+        // carry two bits of activation).
+        if act == Act::Gelu {
+            if accumulate != 0.0 {
+                self.keep(Err(EngineError::Unsupported(String::from("matmul: GELU with accumulate"))));
+                return;
+            }
+            self.matmul(x, w, bias, out, m, Act::None, 0.0);
+            self.activate(out, out, m * w.rows, Act::Gelu);
+            return;
+        }
         let n = w.rows;
         let k = w.cols;
         if !voxasr_core::extents::gemm_fits(x.len, out.len, m, k, n) || m == 0 || !k.is_multiple_of(8) {
@@ -729,6 +859,7 @@ impl Ops for VkOps {
             Act::Relu => 2,
             Act::Silu => 4,
             Act::Sigmoid => 6,
+            Act::Gelu => 0,
         };
         // One row against quantized weights: one dispatch that quantizes
         // the row in the workgroup (as the passes below would) and reduces
@@ -1023,8 +1154,11 @@ impl Ops for VkOps {
     fn attention(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, future: Option<usize>) {
         use voxasr_core::extents::fits;
         let d = heads * dk;
-        // The flash kernel (head widths up to 64) has no score array, so no length limit.
-        if t == 0 || (t > ATT_PLAIN_MAX_T && dk > 64) || dk > 256 {
+        // The online-softmax kernels (head widths up to 64) have no length
+        // limit; the plain one keeps every score of a row.
+        let rows64 = dk == 64 && t >= self.rows64_t && self.baddr(qkv).is_multiple_of(16) && self.ctx.has(K_ATTENTION_ROWS64);
+        let flash = dk <= 64 && t >= 64 && self.ctx.has(K_ATTENTION_PLAIN_FLASH);
+        if t == 0 || (t > ATT_PLAIN_MAX_T && !flash && !rows64) || dk > 256 {
             self.keep(Err(EngineError::Unsupported(format!("plain attention over {} frames (at most {}), head width {}", t, ATT_PLAIN_MAX_T, dk))));
             return;
         }
@@ -1040,7 +1174,9 @@ impl Ops for VkOps {
         p.push(dk as u32);
         p.push(future.is_some() as u32);
         p.push(future.unwrap_or(0).min(u32::MAX as usize) as u32);
-        if dk <= 64 && t >= 64 && self.ctx.has(K_ATTENTION_PLAIN_FLASH) {
+        if rows64 {
+            self.dispatch(K_ATTENTION_ROWS64, &p, ceil_div(t, 256), heads as u32, 1, (2 * t * t * d) as f64);
+        } else if flash {
             self.dispatch(K_ATTENTION_PLAIN_FLASH, &p, ceil_div(t, 32), heads as u32, 1, (2 * t * t * d) as f64);
         } else {
             self.dispatch(K_ATTENTION_PLAIN, &p, t as u32, heads as u32, 1, (2 * t * t * d) as f64);
@@ -1137,6 +1273,41 @@ impl Ops for VkOps {
         }
     }
 
+    fn copy(&mut self, src: Buf, dst: Buf, n: usize) -> Result<(), EngineError> {
+        if src.len < n || dst.len < n {
+            return Err(EngineError::Failed(String::from("copy: too long")));
+        }
+        self.activate(src, dst, n, Act::None);
+        Ok(())
+    }
+
+    fn add(&mut self, x: Buf, out: Buf, n: usize) {
+        if x.len < n || out.len < n {
+            self.keep(Err(EngineError::Failed(String::from("add: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(5);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(n as u32);
+        self.dispatch(K_ADD, &p, ceil_div(n, 256), 1, 1, n as f64);
+    }
+
+    fn im2col_k3(&mut self, x: Buf, out: Buf, t_in: usize, c: usize, stride: usize) {
+        let t_out = (t_in - 1) / stride + 1;
+        if !voxasr_core::extents::fits(x.len, t_in, c) || !voxasr_core::extents::fits(out.len, t_out, 3 * c) || stride == 0 {
+            self.keep(Err(EngineError::Failed(String::from("im2col_k3: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(8);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        for v in [t_in, c, stride, t_out] {
+            p.push(v as u32);
+        }
+        self.dispatch(K_IM2COL3, &p, ceil_div(c, 256), t_out as u32, 1, (t_out * c * 3) as f64);
+    }
+
     fn activate(&mut self, x: Buf, out: Buf, n: usize, act: Act) {
         if x.len < n || out.len < n {
             self.keep(Err(EngineError::Failed(String::from("activate: bad shape"))));
@@ -1147,6 +1318,7 @@ impl Ops for VkOps {
             Act::Relu => 1,
             Act::Silu => 2,
             Act::Sigmoid => 3,
+            Act::Gelu => 4,
         };
         let mut p: Vec<u32> = Vec::with_capacity(6);
         push_addr(&mut p, self.baddr(x));

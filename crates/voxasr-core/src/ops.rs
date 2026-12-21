@@ -24,6 +24,8 @@ pub enum Act {
     Relu,
     Silu,
     Sigmoid,
+    /// GELU, tanh approximation: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))).
+    Gelu,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -243,6 +245,21 @@ pub trait Ops {
     /// Run what is queued and wait for it (a no-op on the CPU), returning
     /// the first failure since the last flush.
     fn flush(&mut self) -> Result<(), EngineError>;
+
+    /// Copy the first `n` values of `src` into `dst`, after the queued work.
+    /// The default reads them back and writes them; backends queue a copy.
+    fn copy(&mut self, src: Buf, dst: Buf, n: usize) -> Result<(), EngineError> {
+        let mut v = vec![0.0f32; n];
+        self.read(src, &mut v)?;
+        self.write(dst, &v)
+    }
+    /// out[i] += x[i] for the first `n` values.
+    fn add(&mut self, x: Buf, out: Buf, n: usize);
+    /// The im2col of a 3-tap 1-D conv with padding 1: x is [t_in][c], out is
+    /// [t_out][c * 3] with out[t][ch * 3 + k] = x[t * stride + k - 1][ch]
+    /// (0 outside x), t_out = (t_in - 1) / stride + 1. A conv weight stored
+    /// as PyTorch's [out][c][3] is then an ordinary [out][c * 3] matrix.
+    fn im2col_k3(&mut self, x: Buf, out: Buf, t_in: usize, c: usize, stride: usize);
 
     /// Per-op time since the last call, if the backend measures it.
     fn take_profile(&mut self) -> String {

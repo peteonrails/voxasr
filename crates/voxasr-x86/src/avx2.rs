@@ -473,6 +473,14 @@ unsafe fn sigmoid8(x: __m256) -> __m256 {
     _mm256_div_ps(_mm256_set1_ps(1.0), _mm256_add_ps(_mm256_set1_ps(1.0), exp8(_mm256_sub_ps(_mm256_setzero_ps(), x))))
 }
 
+#[inline(always)]
+unsafe fn gelu8(x: __m256) -> __m256 {
+    use voxasr_core::kernels::{GELU_A, GELU_C2};
+    let c = |v: f32| _mm256_set1_ps(v);
+    let t = _mm256_mul_ps(_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(x, x), c(GELU_A)), c(1.0)), x), c(GELU_C2));
+    _mm256_div_ps(x, _mm256_add_ps(c(1.0), exp8(_mm256_sub_ps(_mm256_setzero_ps(), t))))
+}
+
 fn epilogue(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &mut [f32]) {
     let n = dst.len();
     assert!(src.len() >= n && bias.map(|b| b.len() >= n).unwrap_or(true), "epilogue: shapes");
@@ -481,6 +489,7 @@ fn epilogue(src: &[f32], bias: Option<&[f32]>, act: Act, accumulate: f32, dst: &
         Act::Relu => 1,
         Act::Silu => 2,
         Act::Sigmoid => 3,
+        Act::Gelu => 4,
     };
     let n8 = n / 8 * 8;
     unsafe { epilogue_k(src.as_ptr(), bias.map(|b| b.as_ptr()).unwrap_or(std::ptr::null()), a, accumulate, dst.as_mut_ptr(), n8) };
@@ -511,6 +520,7 @@ unsafe fn epilogue_k(src: *const f32, bias: *const f32, act: u32, accumulate: f3
             1 => _mm256_max_ps(v, _mm256_setzero_ps()),
             2 => silu8(v),
             3 => sigmoid8(v),
+            4 => gelu8(v),
             _ => v,
         };
         if accumulate != 0.0 {

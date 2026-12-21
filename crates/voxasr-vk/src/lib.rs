@@ -9,4 +9,4 @@ pub mod ctx;
 pub mod vk;
 pub mod vkdec;
 
-pub use ctx::{DeviceCtx, DeviceDesc, Instance};
+pub use ctx::{DeviceCtx, DeviceDesc, GgmlFacts, Instance};

@@ -38,6 +38,9 @@ below; the notices are at the end.
 | `diarize.rs` | Chunk grid: a translation of NeMo's `SortformerModules.streaming_feat_loader` (Apache-2.0, as above): chunks of `chunk_len * 8` mel frames, left context `min(lc * 8, start)`, right context `min(rc * 8, remaining)`, `lc = round(left / 8)`, `rc = ceil(right / 8)`. The rest (incremental mel with a PCM tail, the on-feed mode, turn emission, snapshots) is original. Binarization at p > 0.5 with no padding or minimum durations: a **black-box measurement** of transcribe-cpp 0.5.2's DIARIZE role (its RTTMs for tts3, humans2 and mix4 are reproduced exactly only that way). |
 | `par.rs` | Original (`Slots`: disjoint `&mut` pieces behind uncontended mutexes so the core stays free of unsafe code). |
 | `kernels.rs` | Original. Fast exp: Cody-Waite range reduction with a Taylor polynomial. Panel packing `[n/16][k][16]`, the per-product row tiles `[k][rows]`, and "product kernels add one ordered FMA chain per element" follow the design of transcribe-rt's `kernels/packed.rs` (not listed in its NOTICE as derived; read for design, rewritten). Q8_0 activation quantization (`d = amax/127` kept as f16, scale by `127/amax`, round half to even) and integer dot per 32-block: ggml's documented Q8_0 x Q8_0 behaviour on x86 (ggml, MIT, ggml-org); the unsigned-by-signed `vpdpbusd` trick with a `128 * sum(w)` correction and the `vpmaddubsw` sign trick are standard. |
+| `whisper.rs` | **Translated from whisper.cpp v1.8.3 (MIT, Copyright (c) 2023-2024 The ggml authors, ggml-org), read from the copy vendored in whisper-rs-sys 0.15.0**: the legacy ggml model format and `whisper_model_load` (hyperparameters, mel filters, vocabulary, the tensor table, tensor names and shapes), `whisper_vocab` (special-token numbering, extra-token names), `g_lang` (the language table), `tokenize` (its regex, written out by hand under ECMAScript/"C" locale semantics, then longest-match over the vocabulary), and the graphs of `whisper_build_graph_conv/encoder/cross/decoder` (layer order, which projections carry biases, eps 1e-5, GELU). The structure follows whisper-rt (`~/Work/rattle-src/whisper-rt`, Pete's own whisper.cpp port, same licence and NOTICE). Expressing the convs as im2col products, stacking q/k/v into one product and keeping the query in the self-attention cache row are original. |
+| `whisper_decode.rs` | **Translated from whisper.cpp v1.8.3 (MIT, as above)**: `whisper_full_with_state`, `whisper_process_logits`, `whisper_compute_logprobs/probs`, `whisper_sample_token`, `whisper_sample_token_topk`, `whisper_sequence_score`, `whisper_lang_auto_detect_with_state`, `whisper_full_default_params`, the non-speech token list; the beam bookkeeping keeps whisper.cpp's selection but moves caches by reassignment instead of copies through spare slots (original). `std::mt19937` from the C++ standard ([rand.eng.mers]); `std::discrete_distribution` and `generate_canonical` as libstdc++ 16 (GCC 16.2, GPL-3.0 with the runtime exception; behaviour reproduced from its headers, `bits/random.tcc`, not copied) implements them, so sampled decodes draw what whisper-rs built with that compiler draws. The step and attempt traces are original. |
+| `whisper_mel.rs` | **Translated from whisper.cpp v1.8.3 (MIT, as above)** through whisper-rt: `log_mel_spectrogram` and its worker, `dft`, `fft`, the global sin/cos/Hann cache, the padding. Threading on `Parallel` is original. |
 | `cpu.rs` | Original (`mha`, the decoder's attention over cached keys, is new for phase 2): `matmul_host` (products on host slices with a fused post-affine) and row-tile splitting of narrow products are new for phase 1. Routing by row count (fused binary16 tiles up to 64 rows, widened panels in slices of k above, after transcribe-rt's routing rule "fused for binary16 products with t <= 64"), banded relative attention as block products. |
 
 ## voxasr-x86
@@ -58,16 +61,17 @@ below; the notices are at the end.
 
 | Module | Sources |
 |---|---|
-| `caps.rs` | Original. SPIR-V binary layout (Khronos SPIR-V spec: instruction words, `OpExecutionMode LocalSize`, `OpTypeArray`, `OpVariable` with `Workgroup` storage class) for reading each kernel's workgroup memory and local size. Device facts quoted in comments (turnip's subgroup sizes, 32 KB of shared memory, signed packed dot products not accelerated, no cooperative matrices) were read from Mesa 26.3.2 (MIT): `src/freedreno/vulkan/tu_device.cc`, `src/freedreno/common/freedreno_devices.py`, `freedreno_dev_info.py`. No Mesa code is used. |
+| `caps.rs` | Original. The cooperative-matrix probe (`VK_KHR_cooperative_matrix` shapes and features, from its spec) came from p2/whisper's `ctx.rs`. SPIR-V binary layout (Khronos SPIR-V spec: instruction words, `OpExecutionMode LocalSize`, `OpTypeArray`, `OpVariable` with `Workgroup` storage class) for reading each kernel's workgroup memory and local size. Device facts quoted in comments (turnip's subgroup sizes, 32 KB of shared memory, signed packed dot products not accelerated, no cooperative matrices) were read from Mesa 26.3.2 (MIT): `src/freedreno/vulkan/tu_device.cc`, `src/freedreno/common/freedreno_devices.py`, `freedreno_dev_info.py`. No Mesa code is used. |
 | `ctx.rs` | Vulkan 1.2 spec (buffer device address, push constants, pipeline barriers, timestamp queries, fences, `VK_ERROR_DEVICE_LOST`); ash 0.38 API. Was voxvk (original). |
 | `vk.rs`, `vkdec.rs` | Original. Q8_0 activation quantization before Q8_0 products: ggml's behaviour (its Vulkan backend's integer-dot paths take quantized activations); the transcripts of transcribe.cpp 0.5.2 on Vulkan match only with it (`long30`). |
+| `shaders/attention_rows64.comp`, `gemv1_f16.comp`, `add.comp`, `im2col3.comp`, `gemm_cm_f16.comp` | Original (online-softmax attention with four rows and a quarter head a lane; one-row F16 product after `gemv_q.glsl`'s layout; the cooperative-matrix GEMM written from the GL_KHR_cooperative_matrix spec; rounding the activations to f16 as they are staged mirrors ggml's cooperative-matrix GEMM, a behaviour, not its code). |
 | `shaders/*` | Original GLSL (`gemm_big4_q8i`: per-block exact integer dot products of int8 activations and weights, then both scales, the scheme ggml's integer-dot paths use, written from the GL_EXT_integer_dot_product spec; `mha` split over keys with a combine pass: the standard flash-decoding scheme); `load_qb` for B_Q4K decodes ggml's `block_q4_K` (layout as for `kquant.rs`) and `quant_q8k.comp` follows `quantize_row_q8_K_ref`. GL_EXT_buffer_reference / _uvec2 specs. Tiled shared-memory GEMM is the standard textbook scheme. |
 
 ## voxasr (facade)
 
 | Module | Sources |
 |---|---|
-| `runtime.rs`, `device.rs`, `source.rs` | Original. |
+| `runtime.rs`, `device.rs`, `source.rs` | Original, except in `device.rs`: `ggml_vulkan_order` and `whisper_cpp_gpu` are **translated from ggml-vulkan as vendored by whisper.cpp v1.8.3 (MIT, Copyright (c) 2023-2024 The ggml authors, ggml-org), read from the copy in whisper-rs-sys 0.15.0, `ggml/src/ggml-vulkan/ggml-vulkan.cpp`**: `ggml_vk_instance_init`'s device list (GGML_VK_VISIBLE_DEVICES parsing, the discrete/integrated filter with `ggml_vk_device_is_supported`, the same-GPU check on UUID or LUID, the driver priorities per vendor, the first-non-CPU fallback), with `whisper_backend_init_gpu`'s `gpu_device` count from `whisper.cpp`. `ctx.rs`'s `GgmlFacts` gathers the properties that list reads. |
 | `diarize.rs` | Original (the facade over `voxasr_core::diarize`). |
 | `pool.rs` | Original. Spin-then-park workers and atomic job counters after transcribe-rt's `kernels/pool.rs` (not listed in its NOTICE; read for design). The gate word (job id, open bit, joiner count) is new. |
 
@@ -77,6 +81,7 @@ below; the notices are at the end.
 |---|---|
 | `cli` | Original. |
 | `convert/ecapa_spkrec_to_gguf.py` | Original. Reads SpeechBrain's `embedding_model.ckpt` (state-dict names from `ECAPA_TDNN.py`) and `hyperparams.yaml`; mel filterbank formula as SpeechBrain's `Filterbank` computes it (in float32, so the matrix equals the ONNX export's bit for bit); BatchNorm eval-mode folding (standard); Q8_0 through gguf-py's `quants` (ggml's reference rounding). Key and tensor naming as for `ecapa.rs`. |
+| `whisperref` | Uses whisper-rs 0.16.0's public API (MIT/Unlicense) with voxtype's parameters, to produce reference Whisper transcripts and timings. Not part of the engine. `bench/whisper/glslc-wrap/glslc` works around a glslc/whisper.cpp shader incompatibility when building it. |
 | `reftool` | Uses the `transcribe-cpp` 0.5.2 public Rust API only, to produce reference transcripts and timings. Not part of the engine. |
 
 ## Apache-2.0 notices for translated code
@@ -130,6 +135,33 @@ authors instead (`lobes/models/ECAPA_TDNN.py`: Hwidong Na, 2020; the
 features and CNN modules: their listed authors). The NOTICE file should
 credit "SpeechBrain (https://speechbrain.github.io), Apache-2.0" and list
 the files `ecapa.rs` follows, as its row above does.
+
+## MIT notice for code translated from whisper.cpp
+
+`whisper.rs`, `whisper_decode.rs` and `whisper_mel.rs` translate parts of
+whisper.cpp (https://github.com/ggml-org/whisper.cpp), distributed under:
+
+    MIT License
+
+    Copyright (c) 2023-2024 The ggml authors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
 
 ## Model weights
 

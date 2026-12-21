@@ -1,0 +1,214 @@
+No-speech rule at f4cfb3a: the engine's default (OpenAI decoding.py: softmax of the raw logits at the
+start-of-transcript token of each attempt's prompt pass) against whisper.cpp 1.8.3's stale row 0
+(VOXASR_WHISPER_CPP_NOSPEECH=1). CPU, 4 threads, voxtype's parameters; whisper-rs = tools/whisperref.
+'sot' and 'row0' are the two rules' probabilities for each attempt; the skip rule is
+no_speech > 0.6 and avg_logprob < -1 (whisper.cpp's and OpenAI's alike).
+
+c-ctxopt base.en: changed by the rule 0/22; whisper-rs = cpp rule 19/22, = default 19/22
+c-ctxopt small.en: changed by the rule 0/22; whisper-rs = cpp rule 22/22, = default 22/22
+c-ctxopt small: changed by the rule 2/22; whisper-rs = cpp rule 22/22, = default 20/22
+  silence_2s.wav
+    whisper-rs: Thank you.
+    cpp rule  : Thank you.
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.93310 row0 0.00002 avg_lp -1.04591 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.93310 row0 0.00002 avg_lp -1.04591 kept false; seek 0 T0.2 sot 0.93310 row0 0.00019 avg_lp -0.03676 kept true
+  white_noise.wav
+    whisper-rs: .
+    cpp rule  : .
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.66677 row0 0.00002 avg_lp -1.21631 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.66677 row0 0.00002 avg_lp -1.21631 kept false; seek 0 T0.2 sot 0.66677 row0 0.00011 avg_lp -0.71282 kept true
+c-ctxopt tiny.en: changed by the rule 0/22; whisper-rs = cpp rule 22/22, = default 22/22
+c-en base.en: changed by the rule 0/22; whisper-rs = cpp rule 21/22, = default 21/22
+c-en large-v3-turbo: changed by the rule 0/22; whisper-rs = cpp rule 22/22, = default 22/22
+c-en small.en: changed by the rule 0/22; whisper-rs = cpp rule 22/22, = default 22/22
+c-en small: changed by the rule 3/22; whisper-rs = cpp rule 22/22, = default 19/22
+  white_noise.wav
+    whisper-rs: Thanks for watching.
+    cpp rule  : Thanks for watching.
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.84011 row0 0.00002 avg_lp -1.20758 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.84011 row0 0.00002 avg_lp -1.20758 kept false; seek 0 T0.2 sot 0.84011 row0 0.00001 avg_lp -0.37209 kept true
+  tone_440hz.wav
+    whisper-rs: BEEP
+    cpp rule  : BEEP
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.60124 row0 0.00002 avg_lp -1.62778 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.60124 row0 0.00002 avg_lp -1.62778 kept false; seek 0 T0.2 sot 0.60124 row0 0.00001 avg_lp -0.16613 kept true
+  mixed_tones.wav
+    whisper-rs: BOOM!
+    cpp rule  : BOOM!
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.66522 row0 0.00002 avg_lp -1.66306 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.66522 row0 0.00002 avg_lp -1.66306 kept false; seek 0 T0.2 sot 0.66522 row0 0.00000 avg_lp -0.02892 kept true
+c-en tiny.en: changed by the rule 0/22; whisper-rs = cpp rule 22/22, = default 22/22
+c-ml-auto large-v3-turbo: changed by the rule 0/23; whisper-rs = cpp rule 23/23, = default 23/23
+c-ml-auto small: changed by the rule 0/23; whisper-rs = cpp rule 22/23, = default 22/23
+c-ml-detect small: changed by the rule 0/23; whisper-rs = cpp rule 22/23, = default 22/23
+c-ml-translate small: changed by the rule 0/23; whisper-rs = cpp rule 23/23, = default 23/23
+c-prompt base.en: changed by the rule 6/22; whisper-rs = cpp rule 20/22, = default 14/22
+  silence5.wav
+    whisper-rs: You
+    cpp rule  : You
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.95854 row0 0.00002 avg_lp -4.80435 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.95854 row0 0.00002 avg_lp -4.80435 kept false; seek 0 T0.2 sot 0.95854 row0 0.00004 avg_lp -0.25657 kept true
+  silence_2s.wav
+    whisper-rs: You
+    cpp rule  : You
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.95732 row0 0.00002 avg_lp -4.78799 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.95732 row0 0.00002 avg_lp -4.78799 kept false; seek 0 T0.2 sot 0.95732 row0 0.00004 avg_lp -0.33440 kept true
+  white_noise.wav
+    whisper-rs: ...
+    cpp rule  : ...
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.91457 row0 0.00002 avg_lp -2.82992 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.91457 row0 0.00002 avg_lp -2.82992 kept false; seek 0 T0.2 sot 0.91457 row0 0.00160 avg_lp -0.02935 kept true
+  low_noise.wav
+    whisper-rs: Subs by www.zeoranger.co.uk
+    cpp rule  : Subs by www.zeoranger.co.uk
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.96411 row0 0.00002 avg_lp -4.75216 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.96411 row0 0.00002 avg_lp -4.75216 kept false; seek 0 T0.2 sot 0.96411 row0 0.00004 avg_lp -0.18743 kept true
+  tone_440hz.wav
+    whisper-rs: ...and wayland.
+    cpp rule  : ...and wayland.
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.85036 row0 0.00002 avg_lp -1.52776 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.85036 row0 0.00002 avg_lp -1.52776 kept false; seek 0 T0.2 sot 0.85036 row0 0.00020 avg_lp -0.06873 kept true
+  mixed_tones.wav
+    whisper-rs: End
+    cpp rule  : End
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.87854 row0 0.00002 avg_lp -3.04459 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.87854 row0 0.00002 avg_lp -3.04459 kept false; seek 0 T0.2 sot 0.87854 row0 0.00392 avg_lp -0.51495 kept true
+c-prompt small.en: changed by the rule 3/22; whisper-rs = cpp rule 22/22, = default 19/22
+  silence5.wav
+    whisper-rs: Thanks for watching!
+    cpp rule  : Thanks for watching!
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.92060 row0 0.00002 avg_lp -1.15968 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.92060 row0 0.00002 avg_lp -1.15968 kept false; seek 0 T0.2 sot 0.92060 row0 0.00007 avg_lp -0.38471 kept true
+  silence_2s.wav
+    whisper-rs: Thank you for watching!
+    cpp rule  : Thank you for watching!
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.94814 row0 0.00002 avg_lp -1.07556 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.94814 row0 0.00002 avg_lp -1.07556 kept false; seek 0 T0.2 sot 0.94814 row0 0.00147 avg_lp -0.13166 kept true
+  tone_440hz.wav
+    whisper-rs: Beep.
+    cpp rule  : Beep.
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.73255 row0 0.00002 avg_lp -1.53453 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.73255 row0 0.00002 avg_lp -1.53453 kept false; seek 0 T0.2 sot 0.73255 row0 0.00120 avg_lp -0.22409 kept true
+c-prompt small: changed by the rule 1/22; whisper-rs = cpp rule 22/22, = default 21/22
+  silence5.wav
+    whisper-rs: Thanks for watching!
+    cpp rule  : Thanks for watching!
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.88861 row0 0.00002 avg_lp -1.05299 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.88861 row0 0.00002 avg_lp -1.05299 kept false; seek 0 T0.2 sot 0.88861 row0 0.00000 avg_lp -0.05144 kept true
+c-prompt tiny.en: changed by the rule 6/22; whisper-rs = cpp rule 19/22, = default 14/22
+  silence5.wav
+    whisper-rs: you
+    cpp rule  : you
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.96317 row0 0.00002 avg_lp -1.36473 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.96317 row0 0.00002 avg_lp -1.36473 kept false; seek 0 T0.2 sot 0.96317 row0 0.00132 avg_lp -inf kept false; seek 0 T0.4 sot 0.96317 row0 0.00000 avg_lp -0.17866 kept true
+  silence_2s.wav
+    whisper-rs: you
+    cpp rule  : you
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.95968 row0 0.00002 avg_lp -1.42224 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.95968 row0 0.00002 avg_lp -1.42224 kept false; seek 0 T0.2 sot 0.95968 row0 0.00092 avg_lp -inf kept false; seek 0 T0.4 sot 0.95968 row0 0.00000 avg_lp -0.22955 kept true
+  white_noise.wav
+    whisper-rs: ...
+    cpp rule  : ...
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.88782 row0 0.00002 avg_lp -3.61851 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.88782 row0 0.00002 avg_lp -3.61851 kept false; seek 0 T0.2 sot 0.88782 row0 0.00041 avg_lp -0.54209 kept true
+  low_noise.wav
+    whisper-rs: .
+    cpp rule  : .
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.96840 row0 0.00002 avg_lp -2.55386 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.96840 row0 0.00002 avg_lp -2.55386 kept false; seek 0 T0.2 sot 0.96840 row0 0.00097 avg_lp -0.23813 kept false; seek 0 T0.4 sot 0.96840 row0 0.00013 avg_lp -1.72026 kept false; seek 0 T0.6 sot 0.93125 row0 0.93125 avg_lp -0.99537 kept true
+  tone_440hz.wav
+    whisper-rs: Beeping.
+    cpp rule  : Beeping.
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.66022 row0 0.00002 avg_lp -1.19907 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.66022 row0 0.00002 avg_lp -1.19907 kept false; seek 0 T0.2 sot 0.66022 row0 0.00027 avg_lp -0.08202 kept true
+  mixed_tones.wav
+    whisper-rs: The video is going to be helpful.
+    cpp rule  : ♪♪
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.88602 row0 0.00002 avg_lp -1.68981 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.88602 row0 0.00002 avg_lp -1.68981 kept false; seek 0 T0.2 sot 0.88602 row0 0.00014 avg_lp -inf kept false; seek 0 T0.4 sot 0.88602 row0 0.00001 avg_lp -1.10374 kept false; seek 0 T0.6 sot 0.86758 row0 0.86758 avg_lp -0.46360 kept true
+c-timed base.en: changed by the rule 0/22; whisper-rs = cpp rule 21/22, = default 21/22
+c-timed small.en: changed by the rule 0/22; whisper-rs = cpp rule 22/22, = default 22/22
+c-timed small: changed by the rule 3/22; whisper-rs = cpp rule 22/22, = default 19/22
+  white_noise.wav
+    whisper-rs: Thanks for watching.
+    cpp rule  : Thanks for watching.
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.84011 row0 0.00002 avg_lp -1.20758 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.84011 row0 0.00002 avg_lp -1.20758 kept false; seek 0 T0.2 sot 0.84011 row0 0.00001 avg_lp -0.37209 kept true
+  tone_440hz.wav
+    whisper-rs: BEEP
+    cpp rule  : BEEP
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.60124 row0 0.00002 avg_lp -1.62778 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.60124 row0 0.00002 avg_lp -1.62778 kept false; seek 0 T0.2 sot 0.60124 row0 0.00001 avg_lp -0.16613 kept true
+  mixed_tones.wav
+    whisper-rs: BOOM!
+    cpp rule  : BOOM!
+    default   : 
+    attempts (default): seek 0 T0.0 sot 0.66522 row0 0.00002 avg_lp -1.66306 kept true
+    attempts (cpp rule): seek 0 T0.0 sot 0.66522 row0 0.00002 avg_lp -1.66306 kept false; seek 0 T0.2 sot 0.66522 row0 0.00000 avg_lp -0.02892 kept true
+c-timed tiny.en: changed by the rule 0/22; whisper-rs = cpp rule 21/22, = default 21/22
+TOTAL changed 24/466
+
+== Threshold crossings, and speech attempts with sot > 0.6
+c-ctxopt base.en: 44 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 1
+    speech long35.wav seek 0 T0.0: sot 0.672 row0 0.672 avg_logprob -0.30107 failed false kept true
+c-ctxopt small.en: 28 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-ctxopt small: 27 attempts, 4 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-ctxopt tiny.en: 34 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 1
+    speech c3_EN2002b_400_30.wav seek 2900 T0.0: sot 0.632 row0 0.632 avg_logprob -1.61899 failed false kept true
+c-en base.en: 30 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 1
+    speech long35.wav seek 0 T0.0: sot 0.672 row0 0.672 avg_logprob -0.30107 failed false kept true
+c-en large-v3-turbo: 28 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-en small.en: 30 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-en small: 25 attempts, 6 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-en tiny.en: 31 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 1
+    speech c3_EN2002b_400_30.wav seek 2900 T0.0: sot 0.632 row0 0.632 avg_logprob -1.61899 failed false kept true
+c-ml-auto large-v3-turbo: 23 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-ml-auto small: 23 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-ml-detect small: 23 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-ml-translate small: 27 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-prompt base.en: 32 attempts, 7 on opposite sides of 0.6; speech attempts with sot > 0.6: 1
+    speech long35.wav seek 0 T0.0: sot 0.764 row0 0.000 avg_logprob -0.42278 failed false kept true
+c-prompt small.en: 30 attempts, 8 on opposite sides of 0.6; speech attempts with sot > 0.6: 2
+    speech c3_EN2002b_400_30.wav seek 0 T0.0: sot 0.667 row0 0.000 avg_logprob -0.52250 failed false kept true
+    speech c7_dxokr_30_6.wav seek 0 T0.0: sot 0.606 row0 0.000 avg_logprob -0.26885 failed false kept true
+c-prompt small: 30 attempts, 5 on opposite sides of 0.6; speech attempts with sot > 0.6: 1
+    speech c7_dxokr_30_6.wav seek 0 T0.0: sot 0.666 row0 0.000 avg_logprob -0.48755 failed false kept true
+c-prompt tiny.en: 35 attempts, 15 on opposite sides of 0.6; speech attempts with sot > 0.6: 9
+    speech long30.wav seek 0 T0.0: sot 0.617 row0 0.000 avg_logprob -inf failed true kept false
+    speech long30.wav seek 0 T0.2: sot 0.617 row0 0.000 avg_logprob -inf failed true kept false
+    speech long30.wav seek 0 T0.4: sot 0.617 row0 0.000 avg_logprob -inf failed true kept false
+    speech long35.wav seek 0 T0.0: sot 0.750 row0 0.000 avg_logprob -inf failed true kept false
+    speech long35.wav seek 0 T0.2: sot 0.750 row0 0.000 avg_logprob -inf failed true kept false
+    speech long35.wav seek 0 T0.4: sot 0.750 row0 0.000 avg_logprob -inf failed true kept false
+    speech long55.wav seek 0 T0.0: sot 0.687 row0 0.000 avg_logprob -inf failed true kept false
+    speech long55.wav seek 0 T0.2: sot 0.687 row0 0.000 avg_logprob -inf failed true kept false
+    speech long55.wav seek 0 T0.4: sot 0.687 row0 0.000 avg_logprob -inf failed true kept false
+c-timed base.en: 30 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 1
+    speech long35.wav seek 0 T0.0: sot 0.672 row0 0.672 avg_logprob -0.30107 failed false kept true
+c-timed small.en: 31 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-timed small: 28 attempts, 6 on opposite sides of 0.6; speech attempts with sot > 0.6: 0
+c-timed tiny.en: 36 attempts, 0 on opposite sides of 0.6; speech attempts with sot > 0.6: 1
+    speech c3_EN2002b_400_30.wav seek 2900 T0.0: sot 0.632 row0 0.632 avg_logprob -1.61899 failed false kept true

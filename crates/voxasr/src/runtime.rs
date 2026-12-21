@@ -176,7 +176,7 @@ pub struct Runtime {
     instance: Mutex<Weak<Instance>>,
 }
 
-/// Keeps a Vulkan instance alive between `Runtime::select_held` and a load.
+/// Keeps a Vulkan instance alive while it lives; see [`Runtime::hold_instance`].
 pub struct InstanceHold(#[allow(dead_code)] Option<Arc<Instance>>);
 
 /// What a model file holds, from its header alone.
@@ -226,7 +226,21 @@ impl Runtime {
         self.par.clone()
     }
 
-    fn instance(&self) -> Result<Arc<Instance>, String> {
+    /// Keep the Vulkan instance alive while the returned value lives, so a
+    /// device listing (`select`, `devices`, `whisper_cpp_gpu`) and the load
+    /// after it share one instead of creating one each (about 70-150 ms
+    /// apiece). Drop it once the model is loaded: an idle hold keeps the
+    /// instance (and the driver's device files) open.
+    pub fn hold_instance(&self) -> InstanceHold {
+        InstanceHold(self.instance().ok())
+    }
+
+    /// The pool that packs weights at load.
+    pub(crate) fn load_parallel(&self) -> Arc<dyn Parallel> {
+        self.load_par.clone()
+    }
+
+    pub(crate) fn instance(&self) -> Result<Arc<Instance>, String> {
         let mut g = match self.instance.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -247,29 +261,28 @@ impl Runtime {
         }
     }
 
+    /// The device whisper.cpp's `gpu_device = n` uses, as a choice for this
+    /// engine: `vulkan:N` for the same physical device, `cpu` when ggml would
+    /// find no GPU at `n` (whisper.cpp then runs on the CPU). Reads
+    /// GGML_VK_VISIBLE_DEVICES as ggml does. `Err` when the answer cannot be
+    /// the same (see `device::whisper_cpp_gpu`).
+    pub fn whisper_cpp_gpu(&self, n: i32) -> Result<(Choice, Option<String>), String> {
+        let facts = match self.instance() {
+            Ok(i) => i.ggml_facts(),
+            Err(_) => Vec::new(),
+        };
+        let visible = std::env::var("GGML_VK_VISIBLE_DEVICES").ok();
+        Ok(match device::whisper_cpp_gpu(&facts, visible.as_deref(), n)? {
+            Some(index) => (Choice::Vulkan(Some(index)), facts.get(index as usize).map(|d| d.name.clone())),
+            None => (Choice::Cpu, None),
+        })
+    }
+
     pub fn select(&self, choice: &Choice) -> Result<Selected, Error> {
         if *choice == Choice::Cpu {
             return Ok(Selected::Cpu);
         }
         device::select(choice, &self.devices()).map_err(Error::Device)
-    }
-
-    /// As `select`, keeping the Vulkan instance the listing opened alive
-    /// while the returned hold lives, so a `load` right after reuses it
-    /// instead of creating another (each costs ~70-150 ms). Drop the hold
-    /// once the model is loaded: an idle hold keeps the instance (and the
-    /// driver's device files) open.
-    pub fn select_held(&self, choice: &Choice) -> Result<(Selected, InstanceHold), Error> {
-        if *choice == Choice::Cpu {
-            return Ok((Selected::Cpu, InstanceHold(None)));
-        }
-        let held = self.instance().ok();
-        let devices = match &held {
-            Some(i) => i.devices(),
-            None => Vec::new(),
-        };
-        let selected = device::select(choice, &devices).map_err(Error::Device)?;
-        Ok((selected, InstanceHold(held)))
     }
 
     /// Read a model file's header: architecture, tensors, types, sizes.
@@ -286,6 +299,9 @@ impl Runtime {
     /// `host_decoder`: on a GPU, also keep the TDT head on the host so a
     /// session can decode on the CPU (for --compare).
     pub fn load_with(&self, path: &str, choice: &Choice, host_decoder: bool) -> Result<Arc<Model>, Error> {
+        if crate::whisper::is_ggml_bin(path) {
+            return self.load_whisper(path, choice);
+        }
         let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
         let tl = Instant::now();
         {
@@ -377,7 +393,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) => {}
             }
         }
         let mel = match &def {
@@ -387,6 +403,7 @@ impl Runtime {
             // GigaAM's frontend is part of its definition.
             Def::GigaAm(_) | Def::SenseVoice(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
+            Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
         let mut frontend = match mel {
             None => None,
@@ -519,6 +536,7 @@ pub(crate) enum Def {
     Sortformer(Sortformer),
     Cohere(Cohere),
     Ecapa(Ecapa),
+    Whisper(voxasr_core::whisper::Whisper),
 }
 
 // One per model or session: the size difference costs nothing.
@@ -542,7 +560,7 @@ pub(crate) enum Backend {
 /// weights are read once, so the weights should be the ones that spill. The
 /// reserve is freed just before the session's arena is allocated, which
 /// then takes its place.
-fn arena_reserve() -> u64 {
+pub(crate) fn arena_reserve() -> u64 {
     std::env::var("VOXASR_VK_ARENA_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(128) << 20
 }
 
@@ -574,6 +592,12 @@ impl Drop for Trim {
 }
 
 impl Model {
+    /// A model from its parts, with no mel frontend (models that compute
+    /// their own features).
+    pub(crate) fn assemble(device: String, info: ModelInfo, model_id: u64, def: Def, backend: Backend, rt: &Runtime) -> Arc<Model> {
+        Arc::new(Model { device, info, model_id, def, frontend: None, backend, ks: rt.kernels(), par: rt.parallel(), host_decoder: false, _trim: Trim })
+    }
+
     /// Free the VRAM set aside at load (see `arena_reserve`): called just
     /// before a session or stream allocates its arena, which takes its place.
     pub(crate) fn release_reserve(&self) {
@@ -673,6 +697,7 @@ impl Model {
             Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
+            Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
         }
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),

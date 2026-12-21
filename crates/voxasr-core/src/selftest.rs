@@ -413,7 +413,39 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
         };
         out.push((name, r?, 1e-3));
     }
-    for (act, name) in [(Act::Relu, "relu"), (Act::Sigmoid, "sigmoid"), (Act::Silu, "silu")] {
+    // Whisper's ops: GELU (in products and alone), add, im2col, copy, and
+    // long full-context attention of head width 64.
+    for &m in [1usize, 37].iter() {
+        let x = rng.fill(m * MAT_K, 1.0);
+        let r = case(ops, &x, m * MAT_N, &mut |o, i, r| o.matmul(i, &w[0], Some(&w[1]), r, m, Act::Gelu, 0.0))?;
+        out.push((format!("matmul f16 gelu m={}", m), r, 1e-3));
+    }
+    {
+        let x = rng.fill(2 * 5000, 2.0);
+        let r = case(ops, &x, 5000, &mut |o, i, r| {
+            o.matmul(i, &w[2], None, r, 1, Act::None, 0.0);
+            o.add(i.view(5000), r, 5000);
+        })?;
+        out.push((String::from("add n=5000"), r, 1e-3));
+        let r = case(ops, &x, 5000, &mut |o, i, r| {
+            let _ = o.copy(i.view(1234), r, 5000);
+        })?;
+        out.push((String::from("copy n=5000"), r, 0.0));
+    }
+    for &(t, stride) in [(301usize, 1usize), (300, 2), (7, 2)].iter() {
+        let c = 96;
+        let x = rng.fill(t * c, 1.0);
+        let t_out = (t - 1) / stride + 1;
+        let r = case(ops, &x, t_out * 3 * c, &mut |o, i, r| o.im2col_k3(i, r, t, c, stride))?;
+        out.push((format!("im2col_k3 t={} c={} stride={}", t, c, stride), r, 0.0));
+    }
+    {
+        let (t, heads, dk) = (1500usize, 2usize, 64usize);
+        let qkv = rng.fill(t * 3 * heads * dk, 1.5);
+        let r = case(ops, &qkv, t * heads * dk, &mut |o, i, r| o.attention(i, r, t, heads, dk, None))?;
+        out.push((format!("attention t={} heads={} dk={}", t, heads, dk), r, 1e-3));
+    }
+    for (act, name) in [(Act::Relu, "relu"), (Act::Sigmoid, "sigmoid"), (Act::Silu, "silu"), (Act::Gelu, "gelu")] {
         let mut x = rng.fill(4099, 8.0);
         x[7] = 90.0;
         x[8] = -90.0;

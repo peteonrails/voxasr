@@ -27,11 +27,14 @@ use voxasr_core::ops::EngineError;
 
 /// Kernels that need packed int8 dot products (built only with them).
 pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
+/// Kernels on cooperative matrices (f16 x f16 -> f32, 16x16x16, subgroup
+/// scope; built only when the device has them).
+pub const COOPMAT_KERNELS: [u32; 1] = [60];
 
 // The profiler keeps per-kernel sums in arrays of 64.
 const _: () = assert!(KERNEL_NAMES.len() <= 64);
 
-pub const KERNEL_NAMES: [&str; 56] = [
+pub const KERNEL_NAMES: [&str; 61] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -88,9 +91,14 @@ pub const KERNEL_NAMES: [&str; 56] = [
     "rope",
     "copy_cols",
     "add_to",
+    "add",
+    "im2col3",
+    "attention_rows64",
+    "gemv1_f16",
+    "gemm_cm_f16",
 ];
 
-const SPIRV: [&[u8]; 56] = [
+const SPIRV: [&[u8]; 61] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -147,6 +155,11 @@ const SPIRV: [&[u8]; 56] = [
     include_bytes!("../spv/rope.spv"),
     include_bytes!("../spv/copy_cols.spv"),
     include_bytes!("../spv/add_to.spv"),
+    include_bytes!("../spv/add.spv"),
+    include_bytes!("../spv/im2col3.spv"),
+    include_bytes!("../spv/attention_rows64.spv"),
+    include_bytes!("../spv/gemv1_f16.spv"),
+    include_bytes!("../spv/gemm_cm_f16.spv"),
 ];
 
 /// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.
@@ -220,7 +233,7 @@ impl Instance {
                 vk::PhysicalDeviceType::CPU => 4,
                 _ => 0,
             };
-            let missing = crate::caps::Caps::probe(&self.raw, pd).missing();
+            let missing = crate::caps::Caps::probe(&self._entry, &self.raw, pd).missing();
             out.push(DeviceDesc {
                 missing,
                 index: index as u32,
@@ -232,6 +245,69 @@ impl Instance {
                 api: props.api_version,
                 driver_version: props.driver_version,
                 uuid: idp.device_uuid,
+            });
+        }
+        out
+    }
+}
+
+/// What ggml-vulkan's device listing looks at, per physical device, and
+/// whether this engine can open the device (see `voxasr::device`).
+#[derive(Clone, Debug)]
+pub struct GgmlFacts {
+    pub index: u32,
+    pub name: String,
+    /// As `DeviceDesc::kind`.
+    pub kind: u32,
+    pub vendor: u32,
+    /// `VkDriverId`.
+    pub driver_id: u32,
+    pub uuid: [u8; 16],
+    pub luid: Option<[u8; 8]>,
+    /// `storageBuffer16BitAccess`, ggml's `ggml_vk_device_is_supported`.
+    pub storage16: bool,
+    /// Why `DeviceCtx::open` would refuse it, if it would.
+    pub unusable: Option<String>,
+}
+
+impl Instance {
+    /// `GgmlFacts` for every physical device, in enumeration order.
+    pub fn ggml_facts(&self) -> Vec<GgmlFacts> {
+        let mut out = Vec::new();
+        let Ok(pdevs) = (unsafe { self.raw.enumerate_physical_devices() }) else { return out };
+        for (index, pd) in pdevs.into_iter().enumerate() {
+            let mut idp = vk::PhysicalDeviceIDProperties::default();
+            let mut drv = vk::PhysicalDeviceDriverProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv);
+            unsafe { self.raw.get_physical_device_properties2(pd, &mut p2) };
+            let props = p2.properties;
+            let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12);
+            unsafe { self.raw.get_physical_device_features2(pd, &mut f2) };
+            let qfs = unsafe { self.raw.get_physical_device_queue_family_properties(pd) };
+            let unusable = if !qfs.iter().any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)) {
+                Some(String::from("no compute queue"))
+            } else {
+                crate::caps::Caps::probe(&self._entry, &self.raw, pd).missing()
+            };
+            let kind = match props.device_type {
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                vk::PhysicalDeviceType::DISCRETE_GPU => 2,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 3,
+                vk::PhysicalDeviceType::CPU => 4,
+                _ => 0,
+            };
+            out.push(GgmlFacts {
+                index: index as u32,
+                name: unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned(),
+                kind,
+                vendor: props.vendor_id,
+                driver_id: drv.driver_id.as_raw() as u32,
+                uuid: idp.device_uuid,
+                luid: if idp.device_luid_valid == vk::TRUE { Some(idp.device_luid) } else { None },
+                storage16: f11.storage_buffer16_bit_access == vk::TRUE,
+                unusable,
             });
         }
         out
@@ -299,6 +375,8 @@ pub struct DeviceCtx {
     pipelines: Vec<vk::Pipeline>,
     /// Packed int8 dot products are enabled (the INT_DOT_KERNELS pipelines exist).
     pub int_dot: bool,
+    /// Cooperative matrices are enabled (the COOPMAT_KERNELS pipelines exist).
+    pub coopmat: bool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     ts_period: f64,
     ts_valid: bool,
@@ -347,7 +425,7 @@ impl DeviceCtx {
         let Some(family) = family else { return Err(String::from("no compute queue")) };
         let ts_valid = qfs[family as usize].timestamp_valid_bits > 0 && props.limits.timestamp_compute_and_graphics == vk::TRUE;
 
-        let caps = crate::caps::Caps::probe(raw, pd);
+        let caps = crate::caps::Caps::probe(&instance._entry, raw, pd);
         if let Some(m) = caps.missing() {
             return Err(m);
         }
@@ -355,15 +433,26 @@ impl DeviceCtx {
         // Packed int8 dot products (VK_KHR_shader_integer_dot_product), for
         // the integer Q8_0 GEMM; without them its pipelines are not built.
         let int_dot = caps.int_dot;
+        // Cooperative matrices (VK_KHR_cooperative_matrix) for the f16 GEMM,
+        // when the device has the shape the kernel uses (see `Caps`) and
+        // the kernel fits.
+        let coopmat = caps.coopmat && COOPMAT_KERNELS.iter().all(|&k| usable[k as usize]);
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true).shader_float16(coopmat);
         let mut dot_on = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default().shader_integer_dot_product(true);
-        let ext_names = [vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME.as_ptr()];
+        let mut cm_on = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut ext_names = Vec::new();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut f12);
         if int_dot {
-            dinfo = dinfo.enabled_extension_names(&ext_names).push_next(&mut dot_on);
+            ext_names.push(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME.as_ptr());
+            dinfo = dinfo.push_next(&mut dot_on);
         }
+        if coopmat {
+            ext_names.push(vk::KHR_COOPERATIVE_MATRIX_NAME.as_ptr());
+            dinfo = dinfo.push_next(&mut cm_on);
+        }
+        dinfo = dinfo.enabled_extension_names(&ext_names);
         let device = unsafe { raw.create_device(pd, &dinfo, None) }.map_err(|e| format!("vkCreateDevice: {:?}", e))?;
         let queue = unsafe { device.get_device_queue(family, 0) };
         let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(PUSH_BYTES)];
@@ -374,22 +463,45 @@ impl DeviceCtx {
                 return Err(format!("vkCreatePipelineLayout: {:?}", e));
             }
         };
-        let mut pipelines = Vec::new();
+        // Compiled on several threads: with a cold driver cache (first run,
+        // or after a driver update) one at a time takes over a second.
+        // Kernels this device cannot run (and that have a fallback) are left
+        // null; `has` reports them.
+        let wanted = |k: usize| usable[k] && (coopmat || !COOPMAT_KERNELS.contains(&(k as u32)));
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+        // Largest modules first (a fair proxy for compile time), so the few
+        // slow ones start together instead of finishing last.
+        let mut order: Vec<usize> = (0..SPIRV.len()).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(SPIRV[k].len()));
+        let next = AtomicU64::new(0);
+        let built: Vec<Vec<(usize, Result<vk::Pipeline, String>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                            let Some(&k) = order.get(i) else { break };
+                            mine.push((k, if wanted(k) { make_pipeline(&device, layout, SPIRV[k]) } else { Ok(vk::Pipeline::null()) }));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let mut pipelines = vec![vk::Pipeline::null(); SPIRV.len()];
+        let mut done = 0usize;
         let mut failed = None;
-        for (k, code) in SPIRV.iter().enumerate() {
-            // Kernels this device cannot run (and that have a fallback) are
-            // left null; `has` reports them.
-            if !usable[k] {
-                pipelines.push(vk::Pipeline::null());
-                continue;
+        for (k, r) in built.into_iter().flatten() {
+            done += 1;
+            match r {
+                Ok(p) => pipelines[k] = p,
+                Err(e) => failed = Some(e),
             }
-            match make_pipeline(&device, layout, code) {
-                Ok(p) => pipelines.push(p),
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            }
+        }
+        if failed.is_none() && done != SPIRV.len() {
+            failed = Some(String::from("pipeline: a compile thread panicked"));
         }
         if let Some(e) = failed {
             unsafe {
@@ -410,6 +522,7 @@ impl DeviceCtx {
             layout,
             pipelines,
             int_dot,
+            coopmat,
             mem_props,
             ts_period: props.limits.timestamp_period as f64,
             ts_valid,

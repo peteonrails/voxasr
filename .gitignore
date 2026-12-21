@@ -4,3 +4,8 @@ tools/reftool/target/
 bench/parity/
 target-next/
 models-cache/
+tools/whisperref/target-*/
+bench/whisper/parity/
+bench/whisper/logs/
+target-dev/
+bench/whisper/voxasr-*

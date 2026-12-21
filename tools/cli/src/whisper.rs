@@ -21,6 +21,7 @@
 //!   --fresh            a new session for every run
 //!   --profile          per-op profile on stderr (VOXVK_PROFILE=1 / VOXASR_PROFILE=1)
 //!   --trace            print every greedy step's two most probable tokens
+//!   --flash-attn       accepted and ignored: the engine's attention is always fused
 //!   --cpp-nospeech     whisper.cpp's no-speech rule (stale logits row 0), for parity runs;
 //!                      VOXASR_WHISPER_CPP_NOSPEECH=1 does the same
 //!   --device, --threads (default 4), --kernels as for transcription
@@ -86,6 +87,9 @@ pub fn main(args: &[String]) {
             "--temperature" => temperature = Some(next().parse().unwrap_or_else(|e| die(e))),
             "--trace" => trace = true,
             "--cpp-nospeech" => cpp_nospeech = true,
+            // whisper.cpp's kernel option; the engine always fuses its
+            // attention, so this changes nothing (accepted for parity runs).
+            "--flash-attn" => {}
             _ if a.starts_with("--") => die(format!("unknown option {}", a)),
             _ => pos.push(args[i].clone()),
         }

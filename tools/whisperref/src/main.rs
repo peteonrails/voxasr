@@ -6,6 +6,7 @@
 //!
 //! usage: whisperref [options] MODEL WAV...
 //!   --gpu             load with use_gpu (a Vulkan build); default CPU
+//!   --flash-attn      whisper.cpp's flash attention (voxtype's [whisper] flash_attention)
 //!   -t N              threads (default 4, voxtype's min(cores, 4))
 //!   --runs N          decodes per file on one state (default 1); timings per run
 //!   --beam            voxtype's retry: beam search 5, no single segment
@@ -26,6 +27,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 struct Opts {
     gpu: bool,
+    flash_attn: bool,
     threads: i32,
     runs: usize,
     beam: bool,
@@ -92,6 +94,7 @@ fn calculate_audio_ctx(duration_secs: f32) -> Option<i32> {
 fn main() {
     let mut o = Opts {
         gpu: false,
+        flash_attn: false,
         threads: 4,
         runs: 1,
         beam: false,
@@ -118,6 +121,7 @@ fn main() {
         };
         match a {
             "--gpu" => o.gpu = true,
+            "--flash-attn" => o.flash_attn = true,
             "-t" => o.threads = next().parse().unwrap(),
             "--runs" => o.runs = next().parse().unwrap(),
             "--beam" => o.beam = true,
@@ -143,6 +147,7 @@ fn main() {
     let t0 = Instant::now();
     let mut cp = WhisperContextParameters::default();
     cp.use_gpu(o.gpu);
+    cp.flash_attn(o.flash_attn);
     let ctx = WhisperContext::new_with_params(model, cp).expect("load");
     let load_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!("load_ms {:.1}", load_ms);

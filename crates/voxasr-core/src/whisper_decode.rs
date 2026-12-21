@@ -179,6 +179,10 @@ pub struct Output {
     pub segments: Vec<Segment>,
     /// The language decoded in (multilingual models), or detected.
     pub lang_id: i32,
+    /// Windows whose decode the no-speech rule dropped (no segment comes
+    /// from them), so a caller can tell an empty result that was judged
+    /// silence from one where decoding produced nothing usable.
+    pub no_speech_windows: usize,
     /// With `Params::trace`: every sampling step of every decoder.
     pub steps: Vec<StepTrace>,
     /// With `Params::trace`: every temperature tried, and why it was kept.
@@ -808,7 +812,7 @@ struct Candidate {
 /// `par` runs the vocabulary-wide exponentials of each step.
 pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, params: &Params, mel: &Mel, par: &dyn Parallel) -> Result<Output, FullError> {
     let mut p = params.clone();
-    let mut out = Output { segments: Vec::new(), lang_id: st.lang_id, steps: Vec::new(), attempts: Vec::new() };
+    let mut out = Output { segments: Vec::new(), lang_id: st.lang_id, no_speech_windows: 0, steps: Vec::new(), attempts: Vec::new() };
     let auto = match &p.language {
         None => true,
         Some(l) => l.is_empty() || l == "auto",
@@ -1205,6 +1209,7 @@ fn run(
         let result_len = best.seq.result_len.max(0) as usize;
         let toks = &best.seq.tokens;
         let is_no_speech = no_speech_prob > p.no_speech_thold && best.seq.avg_logprobs < p.logprob_thold as f64;
+        out.no_speech_windows += is_no_speech as usize;
         st.prompt_past1.clear();
         if !p.carry_initial_prompt && !prompt.is_empty() && prompt[0] == vocab.prev {
             st.prompt_past1.extend_from_slice(&prompt[1..prompt.len() - prompt_init.len()]);

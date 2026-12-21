@@ -823,6 +823,8 @@ pub struct DecPlan {
     pub att: Buf,
     pub ff: Buf,
     pub logits: Buf,
+    /// The logits of one other row of a pass (`queue_decoder`'s `also`).
+    pub row_logits: Buf,
     /// Self-attention caches: `sets[s][layer]` is [n_text_ctx][3d], each
     /// row a token's query, key and value (the query is kept with them so
     /// one product writes the row).
@@ -880,6 +882,7 @@ impl Whisper {
             att: ops.buffer(arena, rows * d)?,
             ff: ops.buffer(arena, rows * 4 * d)?,
             logits: ops.buffer(arena, self.hp.n_vocab + 1)?,
+            row_logits: ops.buffer(arena, self.hp.n_vocab + 1)?,
             sets: Vec::new(),
             set_arenas: Vec::new(),
         };
@@ -972,8 +975,10 @@ impl Whisper {
 
     /// Queue the decoder over `rows` tokens at positions `p0..` whose
     /// embeddings are in `p.x`, with KV set `set`, against `n_ctx` encoder
-    /// frames (in `enc.cross`), writing the last row's logits to `p.logits`.
-    pub fn queue_decoder(&self, ops: &mut dyn Ops, enc: &EncPlan, p: &DecPlan, set: usize, rows: usize, p0: usize, n_ctx: usize) {
+    /// frames (in `enc.cross`), writing the last row's logits to `p.logits`
+    /// and, with `also`, that row's logits to `p.row_logits`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_decoder(&self, ops: &mut dyn Ops, enc: &EncPlan, p: &DecPlan, set: usize, rows: usize, p0: usize, n_ctx: usize, also: Option<usize>) {
         let d = self.d;
         let heads = self.hp.n_text_head;
         let dk = d / heads;
@@ -995,6 +1000,14 @@ impl Whisper {
         let last = p.x.view((rows - 1) * d);
         ops.layer_norm(last, p.h, 1, d, &self.ln_dec.gamma, &self.ln_dec.beta, EPS);
         ops.matmul(p.h, &self.head, None, p.logits, 1, Act::None, 0.0);
+        if let Some(r) = also {
+            // A separate one-row product, so the last row's logits come from
+            // the same kernels whether or not another row is asked for. `q`
+            // is free once the layers are done (outputs start at offset 0:
+            // not every backend honours an output view's offset).
+            ops.layer_norm(p.x.view(r * d), p.q, 1, d, &self.ln_dec.gamma, &self.ln_dec.beta, EPS);
+            ops.matmul(p.q, &self.head, None, p.row_logits, 1, Act::None, 0.0);
+        }
     }
 
     /// Copy the first `n` positions of KV set `from` into set `to`.
@@ -1025,6 +1038,29 @@ pub struct Runner<'a> {
     pub decode_calls: usize,
 }
 
+impl Runner<'_> {
+    fn decode_rows(&mut self, set: usize, tokens: &[usize], n_past: usize, logits: &mut [f32], also: Option<(usize, &mut [f32])>) -> Result<(), EngineError> {
+        let t = std::time::Instant::now();
+        let rows = tokens.len();
+        let d = self.model.d;
+        if rows == 0 || rows > self.dec.cap_rows || n_past + rows > self.model.hp.n_text_ctx || set >= self.dec.sets.len() {
+            return Err(EngineError::Failed(String::from("decode: tokens do not fit the plan")));
+        }
+        self.host.resize(rows * d, 0.0);
+        self.model.embed(tokens, n_past, &mut self.host[..rows * d]);
+        self.ops.upload(self.dec.x, &self.host[..rows * d])?;
+        self.model.queue_decoder(self.ops, self.enc, self.dec, set, rows, n_past, self.n_ctx, also.as_ref().map(|a| a.0));
+        let n = self.model.hp.n_vocab;
+        self.ops.read(self.dec.logits, &mut logits[..n])?;
+        if let Some((_, out)) = also {
+            self.ops.read(self.dec.row_logits, &mut out[..n])?;
+        }
+        self.decode_ms += t.elapsed().as_secs_f64() * 1000.0;
+        self.decode_calls += 1;
+        Ok(())
+    }
+}
+
 impl crate::whisper_decode::Runner for Runner<'_> {
     fn encode(&mut self, mel: &crate::whisper_mel::Mel, seek: usize, n_ctx: usize) -> Result<(), EngineError> {
         let t = std::time::Instant::now();
@@ -1041,21 +1077,14 @@ impl crate::whisper_decode::Runner for Runner<'_> {
     }
 
     fn decode(&mut self, set: usize, tokens: &[usize], n_past: usize, logits: &mut [f32]) -> Result<(), EngineError> {
-        let t = std::time::Instant::now();
-        let rows = tokens.len();
-        let d = self.model.d;
-        if rows == 0 || rows > self.dec.cap_rows || n_past + rows > self.model.hp.n_text_ctx || set >= self.dec.sets.len() {
-            return Err(EngineError::Failed(String::from("decode: tokens do not fit the plan")));
+        self.decode_rows(set, tokens, n_past, logits, None)
+    }
+
+    fn decode_also(&mut self, set: usize, tokens: &[usize], n_past: usize, logits: &mut [f32], row: usize, row_logits: &mut [f32]) -> Result<(), EngineError> {
+        if row >= tokens.len() {
+            return Err(EngineError::Failed(String::from("decode: row outside the tokens")));
         }
-        self.host.resize(rows * d, 0.0);
-        self.model.embed(tokens, n_past, &mut self.host[..rows * d]);
-        self.ops.upload(self.dec.x, &self.host[..rows * d])?;
-        self.model.queue_decoder(self.ops, self.enc, self.dec, set, rows, n_past, self.n_ctx);
-        let n = self.model.hp.n_vocab;
-        self.ops.read(self.dec.logits, &mut logits[..n])?;
-        self.decode_ms += t.elapsed().as_secs_f64() * 1000.0;
-        self.decode_calls += 1;
-        Ok(())
+        self.decode_rows(set, tokens, n_past, logits, Some((row, row_logits)))
     }
 
     fn ensure_sets(&mut self, n: usize) -> Result<(), EngineError> {

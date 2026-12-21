@@ -36,6 +36,8 @@ pub trait Runner {
     /// Run `tokens` at positions `n_past..` with self-attention cache `set`,
     /// writing the last token's logits to `logits`.
     fn decode(&mut self, set: usize, tokens: &[usize], n_past: usize, logits: &mut [f32]) -> Result<(), EngineError>;
+    /// `decode`, also writing the logits of `tokens[row]` to `row_logits`.
+    fn decode_also(&mut self, set: usize, tokens: &[usize], n_past: usize, logits: &mut [f32], row: usize, row_logits: &mut [f32]) -> Result<(), EngineError>;
     /// Make sure caches `0..n` exist.
     fn ensure_sets(&mut self, n: usize) -> Result<(), EngineError>;
     /// Copy cache `from`'s first `n` positions into cache `to`.
@@ -90,6 +92,15 @@ pub struct Params {
     /// Not whisper.cpp's: record each greedy step's two most probable
     /// tokens in `Output::steps` (for near-tie analysis).
     pub trace: bool,
+    /// Not whisper.cpp's default: false (the default) takes the no-speech
+    /// probability from the start-of-transcript token's logits of each
+    /// attempt's prompt pass, as OpenAI's `decoding.py` does (`sot_index`).
+    /// true copies whisper.cpp 1.8.3, which reads row 0 of its logits
+    /// buffer: after a prompt of several tokens (an initial prompt, the
+    /// text carried from the last window, a multilingual task prompt) that
+    /// row is stale, so silence with a prompt can be transcribed as "you".
+    /// Only for parity runs against whisper.cpp.
+    pub whisper_cpp_no_speech: bool,
 }
 
 impl Params {
@@ -122,6 +133,7 @@ impl Params {
             best_of: if strategy == Strategy::Greedy { 5 } else { -1 },
             beam_size: if strategy == Strategy::BeamSearch { 5 } else { -1 },
             trace: false,
+            whisper_cpp_no_speech: false,
         }
     }
 
@@ -184,6 +196,10 @@ pub struct AttemptTrace {
     pub avg_logprob: f64,
     pub entropy: f64,
     pub no_speech_prob: f32,
+    /// Both rules' values, whichever was used: OpenAI's (the
+    /// start-of-transcript row) and whisper.cpp's (stale row 0).
+    pub no_speech_sot: f32,
+    pub no_speech_row0: f32,
     pub kept: bool,
 }
 
@@ -231,7 +247,8 @@ pub struct State {
     /// prompt pass writes only its last row, and its no-speech probability
     /// reads row 0: after a prompt of several tokens that is what the last
     /// one-row decode before it left there (zeros on a fresh state). It is
-    /// carried here so the no-speech rule sees the same numbers.
+    /// carried here so `Params::whisper_cpp_no_speech` (parity runs) sees
+    /// the same numbers; the default rule does not read it.
     logits_row0: Vec<f32>,
 }
 
@@ -440,6 +457,17 @@ fn compute_logprobs(logits: &[f32], logprobs: &mut [f32], par: &dyn Parallel) {
     for i in 0..logits.len() {
         logprobs[i] = if logits[i] > f32::NEG_INFINITY { logits[i] - lse } else { f32::NEG_INFINITY };
     }
+}
+
+/// Softmax probability of `nosp` over raw `logits` (as `whisper_full`
+/// computes it, and as `decoding.py` does: no logit filters applied).
+fn no_speech_from(logits: &[f32], nosp: usize, par: &dyn Parallel) -> f32 {
+    if logits[nosp] == f32::NEG_INFINITY {
+        return 0.0;
+    }
+    let mut lp = vec![0.0f32; logits.len()];
+    compute_logprobs(logits, &mut lp, par);
+    lp[nosp].exp()
 }
 
 fn compute_probs(logits: &[f32], logprobs: &[f32], probs: &mut [f32]) {
@@ -906,6 +934,7 @@ fn run(
     let mut seek = seek_start;
     let mut prompt: Vec<usize> = Vec::with_capacity(dims.n_text_ctx);
     let mut raw = vec![0.0f32; n];
+    let mut sot_logits = vec![0.0f32; n];
     let beg = vocab.beg;
     loop {
         if seek + DELTA_MIN >= seek_end {
@@ -918,6 +947,7 @@ fn run(
         }
         let mut best_decoder_id = 0usize;
         let mut no_speech_prob = 0.0f32;
+        let mut ns_pair: (f32, f32);
         for (it, &t_cur) in temperatures.iter().enumerate() {
             let n_cur = match p.strategy {
                 Strategy::Greedy => {
@@ -961,18 +991,30 @@ fn run(
             }
             prompt.extend_from_slice(&prompt_init);
             let s0 = decoders[0].set;
-            r.decode(s0, &prompt, 0, &mut raw)?;
+            let sot_index = prompt.len() - prompt_init.len();
+            let want_sot = !p.whisper_cpp_no_speech || p.trace;
+            if want_sot && sot_index + 1 != prompt.len() {
+                r.decode_also(s0, &prompt, 0, &mut raw, sot_index, &mut sot_logits)?;
+            } else {
+                r.decode(s0, &prompt, 0, &mut raw)?;
+                if want_sot {
+                    sot_logits[..n].copy_from_slice(&raw[..n]);
+                }
+            }
             if prompt.len() == 1 {
                 st.logits_row0.clear();
                 st.logits_row0.extend_from_slice(&raw[..n]);
             }
-            {
-                // From row 0 of whisper.cpp's logits buffer (see `State`).
+            let ns_sot = if want_sot { no_speech_from(&sot_logits[..n], vocab.nosp, par) } else { f32::NAN };
+            let ns_row0 = if p.whisper_cpp_no_speech || p.trace {
+                // Row 0 of whisper.cpp's logits buffer (see `State`).
                 let row0: Vec<f32> = if st.logits_row0.len() == n { st.logits_row0.clone() } else { vec![0.0f32; n] };
-                let mut lp = vec![0.0f32; n];
-                compute_logprobs(&row0, &mut lp, par);
-                no_speech_prob = if row0[vocab.nosp] == f32::NEG_INFINITY { 0.0 } else { lp[vocab.nosp].exp() };
-            }
+                no_speech_from(&row0, vocab.nosp, par)
+            } else {
+                f32::NAN
+            };
+            no_speech_prob = if p.whisper_cpp_no_speech { ns_row0 } else { ns_sot };
+            ns_pair = (ns_sot, ns_row0);
             let full = !(p.strategy == Strategy::Greedy && t_cur < 1e-6);
             process_logits(vocab, dims, &mut decoders[0], &raw, p, t_cur, full, par);
             for j in 1..n_cur {
@@ -1148,6 +1190,8 @@ fn run(
                     avg_logprob: d.seq.avg_logprobs,
                     entropy: d.seq.entropy,
                     no_speech_prob,
+                    no_speech_sot: ns_pair.0,
+                    no_speech_row0: ns_pair.1,
                     kept: success,
                 });
             }

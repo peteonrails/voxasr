@@ -242,6 +242,16 @@ impl WhisperSession {
         let (enc, dec, _) = self.plans.as_mut().ok_or_else(|| Error::Engine(EngineError::Failed(String::from("no plan"))))?;
         let mel = self.mel.as_ref().ok_or_else(|| Error::Audio(String::from("no mel")))?;
         let mut r = whisper::Runner { model: w, ops: self.ops.ops(), enc, dec, n_ctx: 0, host: &mut self.host, encode_ms: 0.0, decode_ms: 0.0, decode_calls: 0 };
+        // VOXASR_WHISPER_CPP_NOSPEECH=1: whisper.cpp's stale no-speech rule,
+        // for parity runs only (see `Params::whisper_cpp_no_speech`).
+        let cpp_rule = std::env::var("VOXASR_WHISPER_CPP_NOSPEECH").map(|v| v == "1").unwrap_or(false);
+        let forced;
+        let params = if cpp_rule && !params.whisper_cpp_no_speech {
+            forced = Params { whisper_cpp_no_speech: true, ..params.clone() };
+            &forced
+        } else {
+            params
+        };
         let out = whisper_decode::full(&mut r, &w.vocab, &dims, &mut self.state, params, mel, model.par.as_ref());
         self.timings = WhisperTimings { mel_ms, encode_ms: r.encode_ms, decode_ms: r.decode_ms, decode_calls: r.decode_calls, total_ms: ms(t0) };
         out.map_err(|e| match e {

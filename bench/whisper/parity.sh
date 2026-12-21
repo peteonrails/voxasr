@@ -9,6 +9,10 @@ set -u
 OUT=$1; MODELS=$2; BACKENDS=$3; shift 3
 mkdir -p "$OUT"
 echo "args: $*" > "$OUT/args.txt"
+# Like for like with whisper.cpp: its stale row-0 no-speech rule
+# (the engine's default is OpenAI's start-of-transcript rule).
+export VOXASR_WHISPER_CPP_NOSPEECH=${VOXASR_WHISPER_CPP_NOSPEECH:-1}
+echo "VOXASR_WHISPER_CPP_NOSPEECH=$VOXASR_WHISPER_CPP_NOSPEECH" >> "$OUT/args.txt"
 # Snapshot the binary so rebuilding during the sweep changes nothing.
 cp "$NAT" "$OUT/voxasr" && NAT=$OUT/voxasr
 echo "engine: $(git -C "$ROOT" rev-parse --short HEAD) $(git -C "$ROOT" status --short | grep -c .) changed files" >> "$OUT/args.txt"

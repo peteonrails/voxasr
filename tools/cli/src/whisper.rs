@@ -21,6 +21,8 @@
 //!   --fresh            a new session for every run
 //!   --profile          per-op profile on stderr (VOXVK_PROFILE=1 / VOXASR_PROFILE=1)
 //!   --trace            print every greedy step's two most probable tokens
+//!   --cpp-nospeech     whisper.cpp's no-speech rule (stale logits row 0), for parity runs;
+//!                      VOXASR_WHISPER_CPP_NOSPEECH=1 does the same
 //!   --device, --threads (default 4), --kernels as for transcription
 
 use std::time::Instant;
@@ -48,6 +50,7 @@ pub fn main(args: &[String]) {
     let mut ctx_opt = false;
     let mut temperature: Option<f32> = None;
     let mut trace = false;
+    let mut cpp_nospeech = false;
     let mut lang: Option<String> = Some(String::from("en"));
     let mut prompt: Option<String> = None;
     let mut audio_ctx: Option<i32> = None;
@@ -82,6 +85,7 @@ pub fn main(args: &[String]) {
             "--ctx-opt" => ctx_opt = true,
             "--temperature" => temperature = Some(next().parse().unwrap_or_else(|e| die(e))),
             "--trace" => trace = true,
+            "--cpp-nospeech" => cpp_nospeech = true,
             _ if a.starts_with("--") => die(format!("unknown option {}", a)),
             _ => pos.push(args[i].clone()),
         }
@@ -153,6 +157,7 @@ pub fn main(args: &[String]) {
                 p.temperature_inc = 0.0;
             }
             p.trace = trace;
+            p.whisper_cpp_no_speech = cpp_nospeech;
             let t = Instant::now();
             let out = s.full(&pcm, &p).unwrap_or_else(|e| die(e));
             let call_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -176,8 +181,8 @@ pub fn main(args: &[String]) {
             println!("text {}", text.trim());
             for a in &out.attempts {
                 println!(
-                    "attempt seek {} t {:.1} best {} failed {} avg_logprob {:.5} entropy {:.4} no_speech {:.5} kept {}",
-                    a.seek, a.temperature, a.best_decoder, a.failed, a.avg_logprob, a.entropy, a.no_speech_prob, a.kept
+                    "attempt seek {} t {:.1} best {} failed {} avg_logprob {:.5} entropy {:.4} no_speech {:.5} sot {:.5} row0 {:.5} kept {}",
+                    a.seek, a.temperature, a.best_decoder, a.failed, a.avg_logprob, a.entropy, a.no_speech_prob, a.no_speech_sot, a.no_speech_row0, a.kept
                 );
             }
             for st in &out.steps {

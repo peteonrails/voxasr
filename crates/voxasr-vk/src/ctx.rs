@@ -410,20 +410,41 @@ impl DeviceCtx {
                 return Err(format!("vkCreatePipelineLayout: {:?}", e));
             }
         };
-        let mut pipelines = Vec::new();
+        // Compiled on several threads: with a cold driver cache (first run,
+        // or after a driver update) one at a time takes over a second.
+        let wanted = |k: usize| !((!int_dot && INT_DOT_KERNELS.contains(&(k as u32))) || (!coopmat && COOPMAT_KERNELS.contains(&(k as u32))));
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+        let next = AtomicU64::new(0);
+        let built: Vec<Vec<(usize, Result<vk::Pipeline, String>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed) as usize;
+                            if k >= SPIRV.len() {
+                                break;
+                            }
+                            mine.push((k, if wanted(k) { make_pipeline(&device, layout, SPIRV[k]) } else { Ok(vk::Pipeline::null()) }));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let mut pipelines = vec![vk::Pipeline::null(); SPIRV.len()];
+        let mut done = 0usize;
         let mut failed = None;
-        for (k, code) in SPIRV.iter().enumerate() {
-            if (!int_dot && INT_DOT_KERNELS.contains(&(k as u32))) || (!coopmat && COOPMAT_KERNELS.contains(&(k as u32))) {
-                pipelines.push(vk::Pipeline::null());
-                continue;
+        for (k, r) in built.into_iter().flatten() {
+            done += 1;
+            match r {
+                Ok(p) => pipelines[k] = p,
+                Err(e) => failed = Some(e),
             }
-            match make_pipeline(&device, layout, code) {
-                Ok(p) => pipelines.push(p),
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            }
+        }
+        if failed.is_none() && done != SPIRV.len() {
+            failed = Some(String::from("pipeline: a compile thread panicked"));
         }
         if let Some(e) = failed {
             unsafe {

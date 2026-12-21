@@ -60,7 +60,7 @@ below; the notices are at the end.
 
 | Module | Sources |
 |---|---|
-| `runtime.rs`, `device.rs`, `source.rs` | Original. |
+| `runtime.rs`, `device.rs`, `source.rs` | Original, except in `device.rs`: `ggml_vulkan_order` and `whisper_cpp_gpu` are **translated from ggml-vulkan as vendored by whisper.cpp v1.8.3 (MIT, Copyright (c) 2023-2024 The ggml authors, ggml-org), read from the copy in whisper-rs-sys 0.15.0, `ggml/src/ggml-vulkan/ggml-vulkan.cpp`**: `ggml_vk_instance_init`'s device list (GGML_VK_VISIBLE_DEVICES parsing, the discrete/integrated filter with `ggml_vk_device_is_supported`, the same-GPU check on UUID or LUID, the driver priorities per vendor, the first-non-CPU fallback), with `whisper_backend_init_gpu`'s `gpu_device` count from `whisper.cpp`. `ctx.rs`'s `GgmlFacts` gathers the properties that list reads. |
 | `diarize.rs` | Original (the facade over `voxasr_core::diarize`). |
 | `pool.rs` | Original. Spin-then-park workers and atomic job counters after transcribe-rt's `kernels/pool.rs` (not listed in its NOTICE; read for design). The gate word (job id, open bit, joiner count) is new. |
 

@@ -229,6 +229,71 @@ impl Instance {
     }
 }
 
+/// What ggml-vulkan's device listing looks at, per physical device, and
+/// whether this engine can open the device (see `voxasr::device`).
+#[derive(Clone, Debug)]
+pub struct GgmlFacts {
+    pub index: u32,
+    pub name: String,
+    /// As `DeviceDesc::kind`.
+    pub kind: u32,
+    pub vendor: u32,
+    /// `VkDriverId`.
+    pub driver_id: u32,
+    pub uuid: [u8; 16],
+    pub luid: Option<[u8; 8]>,
+    /// `storageBuffer16BitAccess`, ggml's `ggml_vk_device_is_supported`.
+    pub storage16: bool,
+    /// Why `DeviceCtx::open` would refuse it, if it would.
+    pub unusable: Option<String>,
+}
+
+impl Instance {
+    /// `GgmlFacts` for every physical device, in enumeration order.
+    pub fn ggml_facts(&self) -> Vec<GgmlFacts> {
+        let mut out = Vec::new();
+        let Ok(pdevs) = (unsafe { self.raw.enumerate_physical_devices() }) else { return out };
+        for (index, pd) in pdevs.into_iter().enumerate() {
+            let mut idp = vk::PhysicalDeviceIDProperties::default();
+            let mut drv = vk::PhysicalDeviceDriverProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv);
+            unsafe { self.raw.get_physical_device_properties2(pd, &mut p2) };
+            let props = p2.properties;
+            let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12);
+            unsafe { self.raw.get_physical_device_features2(pd, &mut f2) };
+            let qfs = unsafe { self.raw.get_physical_device_queue_family_properties(pd) };
+            let unusable = if !qfs.iter().any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)) {
+                Some(String::from("no compute queue"))
+            } else if f12.buffer_device_address != vk::TRUE {
+                Some(String::from("device lacks bufferDeviceAddress"))
+            } else {
+                None
+            };
+            let kind = match props.device_type {
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                vk::PhysicalDeviceType::DISCRETE_GPU => 2,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 3,
+                vk::PhysicalDeviceType::CPU => 4,
+                _ => 0,
+            };
+            out.push(GgmlFacts {
+                index: index as u32,
+                name: unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned(),
+                kind,
+                vendor: props.vendor_id,
+                driver_id: drv.driver_id.as_raw() as u32,
+                uuid: idp.device_uuid,
+                luid: if idp.device_luid_valid == vk::TRUE { Some(idp.device_luid) } else { None },
+                storage16: f11.storage_buffer16_bit_access == vk::TRUE,
+                unusable,
+            });
+        }
+        out
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
         unsafe { self.raw.destroy_instance(None) };

@@ -235,6 +235,23 @@ impl Runtime {
         }
     }
 
+    /// The device whisper.cpp's `gpu_device = n` uses, as a choice for this
+    /// engine: `vulkan:N` for the same physical device, `cpu` when ggml would
+    /// find no GPU at `n` (whisper.cpp then runs on the CPU). Reads
+    /// GGML_VK_VISIBLE_DEVICES as ggml does. `Err` when the answer cannot be
+    /// the same (see `device::whisper_cpp_gpu`).
+    pub fn whisper_cpp_gpu(&self, n: i32) -> Result<(Choice, Option<String>), String> {
+        let facts = match self.instance() {
+            Ok(i) => i.ggml_facts(),
+            Err(_) => Vec::new(),
+        };
+        let visible = std::env::var("GGML_VK_VISIBLE_DEVICES").ok();
+        Ok(match device::whisper_cpp_gpu(&facts, visible.as_deref(), n)? {
+            Some(index) => (Choice::Vulkan(Some(index)), facts.get(index as usize).map(|d| d.name.clone())),
+            None => (Choice::Cpu, None),
+        })
+    }
+
     pub fn select(&self, choice: &Choice) -> Result<Selected, Error> {
         if *choice == Choice::Cpu {
             return Ok(Selected::Cpu);

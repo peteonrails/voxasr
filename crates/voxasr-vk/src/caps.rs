@@ -38,10 +38,12 @@ use std::sync::OnceLock;
 /// Kernels with a fallback in `VkOps` when they are missing: the large-M
 /// GEMMs (the 64x64 tiled GEMM instead), the flash attentions (the
 /// row-per-workgroup attention instead), the int8 GEMMs (f32 GEMMs),
-/// Whisper's cooperative-matrix GEMM (the regular f16 GEMMs), its one-row
-/// f16 product (the f16 GEMV) and its 64-wide long attention (the plain
-/// flash attention).
-pub const OPTIONAL: [&str; 15] = [
+/// Whisper's cooperative-matrix GEMM (the regular f16 GEMMs) and its
+/// one-row f16 product (the f16 GEMV). `attention_rows64` is required: it
+/// is what runs a long head-width-64 attention (Whisper's 1500 frames) when
+/// the plain flash attention is left out, and it needs no more workgroup
+/// memory than other required kernels.
+pub const OPTIONAL: [&str; 14] = [
     "gemm_big4",
     "gemm_big8",
     "gemm_big4_q8",
@@ -56,7 +58,6 @@ pub const OPTIONAL: [&str; 15] = [
     "gemm_big4_q4ki",
     "gemm_cm_f16",
     "gemv1_f16",
-    "attention_rows64",
 ];
 
 /// Smallest subgroup the shaders' clustered reductions allow.

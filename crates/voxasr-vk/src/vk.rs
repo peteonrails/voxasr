@@ -1156,8 +1156,10 @@ impl Ops for VkOps {
         let d = heads * dk;
         // The online-softmax kernels (head widths up to 64) have no length
         // limit; the plain one keeps every score of a row.
-        let rows64 = dk == 64 && t >= self.rows64_t && self.baddr(qkv).is_multiple_of(16) && self.ctx.has(K_ATTENTION_ROWS64);
         let flash = dk <= 64 && t >= 64 && self.ctx.has(K_ATTENTION_PLAIN_FLASH);
+        // From `rows64_t` frames on, or past the plain kernel's limit when
+        // the device lacks the plain flash kernel.
+        let rows64 = dk == 64 && (t >= self.rows64_t || (!flash && t > ATT_PLAIN_MAX_T)) && self.baddr(qkv).is_multiple_of(16) && self.ctx.has(K_ATTENTION_ROWS64);
         if t == 0 || (t > ATT_PLAIN_MAX_T && !flash && !rows64) || dk > 256 {
             self.keep(Err(EngineError::Unsupported(format!("plain attention over {} frames (at most {}), head width {}", t, ATT_PLAIN_MAX_T, dk))));
             return;

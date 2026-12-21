@@ -423,6 +423,13 @@ pub struct VkOps {
     error: Option<EngineError>,
     pub gpu_ns: i64,
     pub dispatches: usize,
+    pub submits: usize,
+    pub max_submit_gpu_ns: i64,
+    pub max_submit_wall_ns: u64,
+    pub max_submit_dispatches: u64,
+    /// Split command buffers once accumulated MACs reach this budget (0 = no
+    /// auto-split; VOXVK_SUBMIT_GMAC in GMACs).
+    max_submit_macs: f64,
     big_m: usize,
     big_tn: usize,
     small_target: usize,
@@ -461,6 +468,11 @@ impl VkOps {
             error: None,
             gpu_ns: 0,
             dispatches: 0,
+            submits: 0,
+            max_submit_gpu_ns: 0,
+            max_submit_wall_ns: 0,
+            max_submit_dispatches: 0,
+            max_submit_macs: (env_usize("VOXVK_SUBMIT_GMAC", 64) as f64) * 1e9,
             big_m: env_usize("VOXASR_BIG_M", 128),
             big_tn: env_usize("VOXASR_BIG_TN", 4),
             small_target: env_usize("VOXASR_SMALL_TARGET", 256),
@@ -687,6 +699,10 @@ impl VkOps {
         let r = self.stream.dispatch(kernel, push, [gx, gy, gz], macs);
         self.keep(r);
         self.dispatches += 1;
+        if self.error.is_none() && self.max_submit_macs > 0.0 && self.stream.batch_macs() >= self.max_submit_macs {
+            let r = self.flush();
+            self.keep(r);
+        }
     }
 
     /// Fail with the kept error, if any.
@@ -1535,12 +1551,31 @@ impl Ops for VkOps {
     fn flush(&mut self) -> Result<(), EngineError> {
         self.take_error()?;
         let ns = self.stream.submit()?;
-        self.gpu_ns += ns;
+        let st = self.stream.last_submit;
+        if st.dispatches > 0 {
+            self.gpu_ns += ns;
+            self.submits += 1;
+            if st.gpu_ns > self.max_submit_gpu_ns {
+                self.max_submit_gpu_ns = st.gpu_ns;
+            }
+            if st.wall_ns > self.max_submit_wall_ns {
+                self.max_submit_wall_ns = st.wall_ns;
+                self.max_submit_dispatches = st.dispatches;
+            }
+        }
         Ok(())
     }
 
     fn take_profile(&mut self) -> String {
-        let mut s = format!("  gpu {:.2} ms over {} dispatches\n", (self.gpu_ns as f64) / 1e6, self.dispatches);
+        let mut s = format!(
+            "  gpu {:.2} ms over {} dispatches ({} submits, max submit {:.2} ms gpu / {:.2} ms wall, {} dispatches)\n",
+            (self.gpu_ns as f64) / 1e6,
+            self.dispatches,
+            self.submits,
+            (self.max_submit_gpu_ns as f64) / 1e6,
+            (self.max_submit_wall_ns as f64) / 1e6,
+            self.max_submit_dispatches,
+        );
         if let Some((ns, calls)) = self.stream.take_kernel_times() {
             for (k, name) in KERNEL_NAMES.iter().enumerate() {
                 if calls[k] > 0 {
@@ -1550,6 +1585,10 @@ impl Ops for VkOps {
         }
         self.gpu_ns = 0;
         self.dispatches = 0;
+        self.submits = 0;
+        self.max_submit_gpu_ns = 0;
+        self.max_submit_wall_ns = 0;
+        self.max_submit_dispatches = 0;
         s
     }
 }

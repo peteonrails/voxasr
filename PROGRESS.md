@@ -938,4 +938,22 @@ Steady-state median ms (two interleaved rounds of 5 runs each under `gpu.lock` +
 - `--selftest` passes on default, `VOXVK_DENY=coopmat`, `VOXVK_DENY=int_dot`, and `VOXVK_MAX_SHARED=28000`.
 - Transcript parity vs `p2/integration` (`3e36ca0`) across Parakeet v3 F16/Q8_0, Ultra Q8_0/Q4_K_M, Cohere Q8_0/Q4_K_M, Nemotron, GigaAM, Sortformer, and Whisper base.en/small/large-v3-turbo: 24/25 byte-identical; the single difference (`v3-q8 long30.wav`) now matches the unquantized F16 reference because `gemm_cm_q8` keeps activations in f16.
 
+## 2026-12-21: Per-submission timing, submit splitting, and contention test (`p2/vk-contention`)
+
+### Changes
+- **Per-submission timing (`ctx.rs`, `vk.rs`):** `Stream::submit` records `SubmitTiming` (`gpu_ns`, `wall_ns`, `dispatches`, `macs`, `timeout_ns`) and `VOXVK_SUBMIT_TRACE=1` prints each submission. `VkOps::take_profile` now reports submit count and longest single submission (`max submit X ms gpu / Y ms wall, D dispatches`).
+- **Automatic submit splitting (`vk.rs`):** `VkOps::dispatch` flushes once a batch accumulates `VOXVK_SUBMIT_GMAC` GMACs (default `64`, `0` disables). Short clips (~1-10 s) stay a single submit; 30-35 s encoders split into ~7-15 ms submits on RX 7800 XT (~100-180 ms on a 10x slower iGPU), keeping individual ring submissions far below the 2 s amdgpu/fence timeout without measurable overhead.
+
+### Contention measurements (RX 7800 XT, `ring=0` throughout, 0 errors/mismatches)
+
+| Scenario | Model / Clip | Unsplit max submit (gpu / wall) | Split max submit (gpu / wall) |
+|---|---|---|---|
+| Isolated | Parakeet v3 F16 `long35` | 55.7 / 55.9 ms (650 disp) | 12.3 / 12.5 ms (40G) |
+| Isolated | Cohere Q4_K_M `long30` | 139.6 / 139.7 ms (1258 disp) | 9.4 / 9.5 ms (40G) |
+| Isolated | Whisper `large-v3-turbo` `long30` | 142.4 / 142.5 ms (292 disp) | 8.7 / 8.8 ms (40G) |
+| Step 1 (vs `v3-q8` split 40G, 88-98% busy) | Cohere Q4_K_M / v3 F16 / Whisper turbo | 112.8 / 54.0 / 112.6 ms wall | 12.7 / 15.1 / 11.5 ms wall (40G) |
+| Step 2 (vs unsplit `cohere-q8` 115ms submits, 97-99% busy) | Cohere Q4_K_M / v3 F16 / Whisper turbo | 115.0 / 153.3 / 110.4 ms wall | 6.8-7.7 ms gpu; 108.8-116.3 ms wall waiting on unsplit bg (40G) |
+| Step 3 (2 bg clients: `cohere-q8` + `v3-q8`, 100% busy, 10.2 GiB VRAM, all split 64G) | Cohere Q4_K_M / v3 F16 / Whisper turbo | - | **9.6 / 15.6 ms**, **11.3 / 27.6 ms**, **6.8 / 14.1 ms** (gpu / wall) |
+
+
 

@@ -13,7 +13,7 @@
 
 use crate::ctx::{f32_bytes, f32_bytes_mut, Buffer, DeviceCtx, Stream, KERNEL_NAMES};
 use std::sync::Arc;
-use voxasr_core::ops::{s2_len, Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
+use voxasr_core::ops::{causal_s2_len, conv_len, s2_len, Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
 
 pub const K_GEMM_F16: u32 = 0;
 pub const K_GEMM_F32: u32 = 1;
@@ -72,6 +72,11 @@ const K_GEMM_BIG4_Q8I: u32 = 49;
 const K_GEMM_BIG4_Q4KI: u32 = 50;
 /// Most keys `mha` takes (its score array).
 pub const MHA_MAX_KEYS: usize = 4096;
+const K_DWCONV1D_PLAIN: u32 = 51;
+const K_UNFOLD1D: u32 = 52;
+const K_ROPE: u32 = 53;
+const K_COPY_COLS: u32 = 54;
+const K_ADD_TO: u32 = 55;
 /// Split K until a GEMM has about this many workgroups.
 const TARGET_GROUPS: usize = 320;
 
@@ -552,6 +557,97 @@ impl VkOps {
     }
 }
 
+impl VkOps {
+    /// `rel_attention` with a symmetric `window`, or with `chunk` != 0 a
+    /// chunked_limited mask (`lchunks` chunks of left context).
+    #[allow(clippy::too_many_arguments)]
+    fn rel_attention_masked(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, window: usize, chunk: usize, lchunks: usize) {
+        use voxasr_core::extents::fits;
+        let d = heads * dk;
+        if t == 0 || t > ATT_MAX_T || dk > 256 {
+            self.keep(Err(EngineError::Unsupported(format!("attention over {} frames (at most {})", t, ATT_MAX_T))));
+            return;
+        }
+        if !(fits(qkv.len, t, 3 * d) && fits(pos.len, 2 * t - 1, d) && fits(out.len, t, d) && u.rows * u.cols >= d && v.rows * v.cols >= d) {
+            self.keep(Err(EngineError::Failed(String::from("rel_attention: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(15);
+        push_addr(&mut p, self.baddr(qkv));
+        push_addr(&mut p, self.baddr(pos));
+        push_addr(&mut p, self.waddr(u));
+        push_addr(&mut p, self.waddr(v));
+        push_addr(&mut p, self.baddr(out));
+        p.push(t as u32);
+        p.push(heads as u32);
+        p.push(dk as u32);
+        p.push(window as u32);
+        p.push(chunk as u32);
+        p.push(lchunks as u32);
+        let span = if chunk > 0 { ((lchunks + 1) * chunk).min(t) } else if window > 0 { (2 * window + 1).min(t) } else { t };
+        let macs = (3 * t * span * d) as f64;
+        let has = |k: u32| self.ctx.has(k);
+        if dk == 128 && t >= FLASH_T && has(K_ATTENTION_FLASH) {
+            self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1, macs);
+        } else if dk == 160 && t >= FLASH_T && has(K_ATTENTION_FLASH160) {
+            self.dispatch(K_ATTENTION_FLASH160, &p, ceil_div(t, 6), heads as u32, 1, macs);
+        } else if dk == 64 && t >= FLASH_T && has(K_ATTENTION_FLASH64) {
+            self.dispatch(K_ATTENTION_FLASH64, &p, ceil_div(t, 16), heads as u32, 1, macs);
+        } else {
+            let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
+            self.dispatch(kernel, &p, t as u32, heads as u32, 1, macs);
+        }
+    }
+}
+
+impl VkOps {
+    /// `conv2d_s2_relu` with `lead` zero rows and columns before the input
+    /// (1: padding 1 on both sides; 2: causal, 2 before and 1 after).
+    #[allow(clippy::too_many_arguments)]
+    fn conv2d_s2_relu_lead(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight, lead: usize) {
+        let s2 = |n: usize| if lead == 1 { s2_len(n) } else { causal_s2_len(n) };
+        use voxasr_core::extents::fits;
+        let c = w.rows;
+        if !(w.cols == 9 && bias.cols >= c && fits(x.len, t_in, f_in) && fits(out.len, s2(t_in), s2(f_in) * c)) {
+            self.keep(Err(EngineError::Failed(String::from("conv2d_s2: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(12);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.waddr(bias));
+        p.push(t_in as u32);
+        p.push(f_in as u32);
+        p.push(c as u32);
+        p.push(lead as u32);
+        let n = s2(t_in) * s2(f_in) * c;
+        self.dispatch(K_CONV2D, &p, ceil_div(n, 256), 1, 1, (n * 9) as f64);
+    }
+
+    /// `dwconv2d_s2` with `lead` zero rows and columns before the input.
+    #[allow(clippy::too_many_arguments)]
+    fn dwconv2d_s2_lead(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight, lead: usize) {
+        let s2 = |n: usize| if lead == 1 { s2_len(n) } else { causal_s2_len(n) };
+        use voxasr_core::extents::fits;
+        if !(w.rows == c && w.cols == 9 && bias.cols >= c && fits(x.len, t_in, f_in * c) && fits(out.len, s2(t_in), s2(f_in) * c)) {
+            self.keep(Err(EngineError::Failed(String::from("dwconv2d_s2: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(12);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.waddr(bias));
+        p.push(t_in as u32);
+        p.push(f_in as u32);
+        p.push(c as u32);
+        p.push(lead as u32);
+        let n = s2(t_in) * s2(f_in) * c;
+        self.dispatch(K_DWCONV2D, &p, ceil_div(n, 256), 1, 1, (n * 9) as f64);
+    }
+}
+
 impl Ops for VkOps {
     fn name(&self) -> String {
         format!("vulkan:{} ({})", self.ctx.desc.index, self.ctx.desc.name)
@@ -921,45 +1017,14 @@ impl Ops for VkOps {
     }
 
     fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, window: usize) {
-        use voxasr_core::extents::fits;
-        let d = heads * dk;
-        if t == 0 || t > ATT_MAX_T || dk > 256 {
-            self.keep(Err(EngineError::Unsupported(format!("attention over {} frames (at most {})", t, ATT_MAX_T))));
-            return;
-        }
-        if !(fits(qkv.len, t, 3 * d) && fits(pos.len, 2 * t - 1, d) && fits(out.len, t, d) && u.rows * u.cols >= d && v.rows * v.cols >= d) {
-            self.keep(Err(EngineError::Failed(String::from("rel_attention: bad shape"))));
-            return;
-        }
-        let mut p: Vec<u32> = Vec::with_capacity(13);
-        push_addr(&mut p, self.baddr(qkv));
-        push_addr(&mut p, self.baddr(pos));
-        push_addr(&mut p, self.waddr(u));
-        push_addr(&mut p, self.waddr(v));
-        push_addr(&mut p, self.baddr(out));
-        p.push(t as u32);
-        p.push(heads as u32);
-        p.push(dk as u32);
-        p.push(window as u32);
-        let span = if window > 0 { (2 * window + 1).min(t) } else { t };
-        let macs = (3 * t * span * d) as f64;
-        let has = |k: u32| self.ctx.has(k);
-        if dk == 128 && t >= FLASH_T && has(K_ATTENTION_FLASH) {
-            self.dispatch(K_ATTENTION_FLASH, &p, ceil_div(t, 8), heads as u32, 1, macs);
-        } else if dk == 160 && t >= FLASH_T && has(K_ATTENTION_FLASH160) {
-            self.dispatch(K_ATTENTION_FLASH160, &p, ceil_div(t, 6), heads as u32, 1, macs);
-        } else if dk == 64 && t >= FLASH_T && has(K_ATTENTION_FLASH64) {
-            self.dispatch(K_ATTENTION_FLASH64, &p, ceil_div(t, 16), heads as u32, 1, macs);
-        } else {
-            let kernel = if t <= ATT_SHORT_T { K_ATTENTION } else { K_ATTENTION_LONG };
-            self.dispatch(kernel, &p, t as u32, heads as u32, 1, macs);
-        }
+        self.rel_attention_masked(qkv, pos, u, v, out, t, heads, dk, window, 0, 0);
     }
 
     fn attention(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, future: Option<usize>) {
         use voxasr_core::extents::fits;
         let d = heads * dk;
-        if t == 0 || t > ATT_PLAIN_MAX_T || dk > 256 {
+        // The flash kernel (head widths up to 64) has no score array, so no length limit.
+        if t == 0 || (t > ATT_PLAIN_MAX_T && dk > 64) || dk > 256 {
             self.keep(Err(EngineError::Unsupported(format!("plain attention over {} frames (at most {}), head width {}", t, ATT_PLAIN_MAX_T, dk))));
             return;
         }
@@ -1092,40 +1157,131 @@ impl Ops for VkOps {
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
-        use voxasr_core::extents::fits;
-        let c = w.rows;
-        if !(w.cols == 9 && bias.cols >= c && fits(x.len, t_in, f_in) && fits(out.len, s2_len(t_in), s2_len(f_in) * c)) {
-            self.keep(Err(EngineError::Failed(String::from("conv2d_s2: bad shape"))));
-            return;
-        }
-        let mut p: Vec<u32> = Vec::with_capacity(11);
-        push_addr(&mut p, self.baddr(x));
-        push_addr(&mut p, self.baddr(out));
-        push_addr(&mut p, self.waddr(w));
-        push_addr(&mut p, self.waddr(bias));
-        p.push(t_in as u32);
-        p.push(f_in as u32);
-        p.push(c as u32);
-        let n = s2_len(t_in) * s2_len(f_in) * c;
-        self.dispatch(K_CONV2D, &p, ceil_div(n, 256), 1, 1, (n * 9) as f64);
+        self.conv2d_s2_relu_lead(x, out, t_in, f_in, w, bias, 1);
     }
 
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
+        self.dwconv2d_s2_lead(x, out, t_in, f_in, c, w, bias, 1);
+    }
+
+    fn conv2d_s2_relu_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
+        self.conv2d_s2_relu_lead(x, out, t_in, f_in, w, bias, 2);
+    }
+
+    fn dwconv2d_s2_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
+        self.dwconv2d_s2_lead(x, out, t_in, f_in, c, w, bias, 2);
+    }
+
+    fn dwconv1d(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, bias: Option<&Weight>, left: usize) {
         use voxasr_core::extents::fits;
-        if !(w.rows == c && w.cols == 9 && bias.cols >= c && fits(x.len, t_in, f_in * c) && fits(out.len, s2_len(t_in), s2_len(f_in) * c)) {
-            self.keep(Err(EngineError::Failed(String::from("dwconv2d_s2: bad shape"))));
+        if !(fits(x.len, t, c) && fits(out.len, t, c) && w.rows == c && left < w.cols && bias.is_none_or(|b| b.rows * b.cols >= c)) {
+            self.keep(Err(EngineError::Failed(String::from("dwconv1d: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(13);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, match bias {
+            Some(b) => self.waddr(b),
+            None => self.waddr(w),
+        });
+        p.push(t as u32);
+        p.push(c as u32);
+        p.push(w.cols as u32);
+        p.push(left as u32);
+        p.push(bias.is_some() as u32);
+        self.dispatch(K_DWCONV1D_PLAIN, &p, ceil_div(t * c, 256), 1, 1, (t * c * w.cols) as f64);
+    }
+
+    fn rel_attention_chunked(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, chunk: usize, left_chunks: usize) {
+        if chunk == 0 {
+            self.keep(Err(EngineError::Failed(String::from("rel_attention_chunked: chunk 0"))));
+            return;
+        }
+        self.rel_attention_masked(qkv, pos, u, v, out, t, heads, dk, 0, chunk, left_chunks);
+    }
+
+    fn unfold1d(&mut self, x: Buf, out: Buf, t_in: usize, c: usize, k: usize, stride: usize, pad: usize, round_f16: bool) {
+        use voxasr_core::extents::fits;
+        let t_out = conv_len(t_in, k, stride, pad);
+        if !(stride > 0 && fits(x.len, t_in, c) && fits(out.len, t_out, k * c)) {
+            self.keep(Err(EngineError::Failed(String::from("unfold1d: bad shape"))));
             return;
         }
         let mut p: Vec<u32> = Vec::with_capacity(11);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
-        push_addr(&mut p, self.waddr(w));
-        push_addr(&mut p, self.waddr(bias));
         p.push(t_in as u32);
-        p.push(f_in as u32);
         p.push(c as u32);
-        let n = s2_len(t_in) * s2_len(f_in) * c;
-        self.dispatch(K_DWCONV2D, &p, ceil_div(n, 256), 1, 1, (n * 9) as f64);
+        p.push(k as u32);
+        p.push(stride as u32);
+        p.push(pad as u32);
+        p.push(t_out as u32);
+        p.push(round_f16 as u32);
+        self.dispatch(K_UNFOLD1D, &p, ceil_div(t_out * k * c, 256), 1, 1, (t_out * k * c) as f64);
+    }
+
+    fn rope(&mut self, x: Buf, out: Buf, rows: usize, heads: usize, dk: usize, table: Buf) {
+        use voxasr_core::extents::fits;
+        let d = heads * dk;
+        if !(dk.is_multiple_of(2) && fits(x.len, rows, d) && fits(out.len, rows, d) && fits(table.len, rows, dk)) {
+            self.keep(Err(EngineError::Failed(String::from("rope: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(9);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.baddr(table));
+        p.push(rows as u32);
+        p.push(heads as u32);
+        p.push(dk as u32);
+        self.dispatch(K_ROPE, &p, ceil_div(rows * d / 2, 256), 1, 1, (rows * d) as f64);
+    }
+
+    fn copy_cols(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, out_stride: usize, out_col: usize) {
+        use voxasr_core::extents::fits;
+        if !(cols <= x_stride && out_col + cols <= out_stride && (rows == 0 || (rows - 1) * x_stride + cols <= x.len) && fits(out.len, rows, out_stride)) {
+            self.keep(Err(EngineError::Failed(String::from("copy_cols: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(9);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(rows as u32);
+        p.push(cols as u32);
+        p.push(x_stride as u32);
+        p.push(out_stride as u32);
+        p.push(out_col as u32);
+        self.dispatch(K_COPY_COLS, &p, ceil_div(rows * cols, 256), 1, 1, (rows * cols) as f64);
+    }
+
+    fn add_to(&mut self, x: Buf, out: Buf, n: usize) {
+        if x.len < n || out.len < n {
+            self.keep(Err(EngineError::Failed(String::from("add_to: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(5);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(n as u32);
+        self.dispatch(K_ADD_TO, &p, ceil_div(n, 256), 1, 1, n as f64);
+    }
+
+    fn argmax_rows(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        use voxasr_core::extents::fits;
+        if !(cols > 0 && fits(x.len, rows, cols) && out.len >= 2 * rows) {
+            self.keep(Err(EngineError::Failed(String::from("argmax_rows: bad shape"))));
+            return;
+        }
+        // The decoder's argmax: tokens [0, cols), no duration outputs.
+        let mut p: Vec<u32> = Vec::with_capacity(7);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(cols as u32);
+        p.push(cols as u32);
+        p.push(0);
+        self.dispatch(K_ARGMAX, &p, rows as u32, 1, 1, (rows * cols) as f64);
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {

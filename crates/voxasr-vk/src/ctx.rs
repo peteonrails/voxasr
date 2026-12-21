@@ -31,7 +31,7 @@ pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
 // The profiler keeps per-kernel sums in arrays of 64.
 const _: () = assert!(KERNEL_NAMES.len() <= 64);
 
-pub const KERNEL_NAMES: [&str; 51] = [
+pub const KERNEL_NAMES: [&str; 56] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -83,9 +83,14 @@ pub const KERNEL_NAMES: [&str; 51] = [
     "quant_q8i",
     "gemm_big4_q8i",
     "gemm_big4_q4ki",
+    "dwconv1d_plain",
+    "unfold1d",
+    "rope",
+    "copy_cols",
+    "add_to",
 ];
 
-const SPIRV: [&[u8]; 51] = [
+const SPIRV: [&[u8]; 56] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -137,6 +142,11 @@ const SPIRV: [&[u8]; 51] = [
     include_bytes!("../spv/quant_q8i.spv"),
     include_bytes!("../spv/gemm_big4_q8i.spv"),
     include_bytes!("../spv/gemm_big4_q4ki.spv"),
+    include_bytes!("../spv/dwconv1d_plain.spv"),
+    include_bytes!("../spv/unfold1d.spv"),
+    include_bytes!("../spv/rope.spv"),
+    include_bytes!("../spv/copy_cols.spv"),
+    include_bytes!("../spv/add_to.spv"),
 ];
 
 /// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.

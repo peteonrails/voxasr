@@ -419,7 +419,82 @@ pub fn run(ops: &mut dyn Ops, tw: &TestWeights) -> Result<Vec<(String, Vec<f32>,
         x[8] = -90.0;
         out.push((format!("activate {} n=4099", name), case(ops, &x, 4099, &mut |o, i, r| o.activate(i, r, 4099, act))?, 1e-3));
     }
+    run_variants(ops, w, &mut rng, &mut out)?;
     Ok(out)
+}
+
+/// Two inputs, one output: `op(ops, a, b, out)`.
+fn case2(ops: &mut dyn Ops, a_in: &[f32], b_in: &[f32], out_len: usize, op: &mut dyn FnMut(&mut dyn Ops, Buf, Buf, Buf)) -> Result<Vec<f32>, EngineError> {
+    let a = ops.arena_create();
+    let r = (|| {
+        let x = ops.buffer(a, a_in.len().max(1))?;
+        let y = ops.buffer(a, b_in.len().max(1))?;
+        let o = ops.buffer(a, out_len)?;
+        ops.write(x, a_in)?;
+        ops.write(y, b_in)?;
+        op(ops, x, y, o);
+        ops.flush()?;
+        let mut r = vec![0.0f32; out_len];
+        ops.read(o, &mut r)?;
+        Ok(r)
+    })();
+    ops.arena_free(a);
+    r
+}
+
+/// The conformer variants' ops (GigaAM, cache-aware streaming models).
+fn run_variants(ops: &mut dyn Ops, w: &[Weight], rng: &mut Rng, out: &mut Vec<(String, Vec<f32>, f32)>) -> Result<(), EngineError> {
+    use crate::ops::{causal_s2_len, conv_len};
+    let c = 256;
+    for &(ti, fi) in [(41usize, 128usize), (1, 128), (20, 80)].iter() {
+        let xc = rng.fill(ti * fi, 1.0);
+        let olen = causal_s2_len(ti) * causal_s2_len(fi) * c;
+        out.push((format!("conv2d_s2_relu_causal t={} f={}", ti, fi), case(ops, &xc, olen, &mut |o, i, r| o.conv2d_s2_relu_causal(i, r, ti, fi, &w[12], &w[13]))?, 1e-3));
+    }
+    for &(ti, fi) in [(21usize, 64usize), (22, 65)].iter() {
+        let xc = rng.fill(ti * fi * c, 1.0);
+        let olen = causal_s2_len(ti) * causal_s2_len(fi) * c;
+        out.push((format!("dwconv2d_s2_causal t={} f={}", ti, fi), case(ops, &xc, olen, &mut |o, i, r| o.dwconv2d_s2_causal(i, r, ti, fi, c, &w[12], &w[13]))?, 1e-3));
+    }
+    for &(t, left, bias) in [(1usize, 4usize, true), (29, 4, true), (29, 8, false), (30, 0, true)].iter() {
+        let xd = rng.fill(t * D, 1.0);
+        let b = if bias { Some(&w[9]) } else { None };
+        out.push((format!("dwconv1d t={} left={} bias={}", t, left, bias), case(ops, &xd, t * D, &mut |o, i, r| o.dwconv1d(i, r, t, D, &w[7], b, left))?, 1e-3));
+    }
+    for &(t, chunk, left) in [(1usize, 14usize, 4usize), (61, 14, 4), (130, 14, 4), (455, 14, 4), (700, 14, 2)].iter() {
+        let qkv = rng.fill(t * 3 * D, 1.0);
+        let pos = rng.fill((2 * t - 1) * D, 1.0);
+        let r = case2(ops, &qkv, &pos, t * D, &mut |o, q, p, r| o.rel_attention_chunked(q, p, &w[10], &w[11], r, t, 8, 128, chunk, left))?;
+        out.push((format!("rel_attention_chunked t={} chunk={} left={}", t, chunk, left), r, 1e-3));
+    }
+    for &(t_in, ch, k, round) in [(41usize, 64usize, 5usize, false), (41, 64, 5, true), (20, 768, 5, true), (1, 64, 5, false)].iter() {
+        let x = rng.fill(t_in * ch, 2.0);
+        let olen = conv_len(t_in, k, 2, (k - 1) / 2) * k * ch;
+        out.push((format!("unfold1d t={} c={} f16={}", t_in, ch, round), case(ops, &x, olen, &mut |o, i, r| o.unfold1d(i, r, t_in, ch, k, 2, (k - 1) / 2, round))?, 1e-6));
+    }
+    for &(rows, heads, dk) in [(1usize, 16usize, 48usize), (37, 16, 48), (130, 8, 128)].iter() {
+        let x = rng.fill(rows * heads * dk, 1.0);
+        let table = rng.fill(rows * dk, 1.0);
+        out.push((format!("rope rows={} heads={} dk={}", rows, heads, dk), case2(ops, &x, &table, rows * heads * dk, &mut |o, a, b, r| o.rope(a, r, rows, heads, dk, b))?, 1e-6));
+    }
+    let x = rng.fill(37 * 120, 1.0);
+    out.push((String::from("copy_cols"), case(ops, &x, 37 * 300, &mut |o, i, r| o.copy_cols(i, r, 37, 100, 120, 300, 150))?, 0.0));
+    // A strided view whose last row is short (SenseVoice's v columns).
+    let x = rng.fill(29 * 96, 1.0);
+    out.push((String::from("copy_cols view"), case(ops, &x, 29 * 32, &mut |o, i, r| o.copy_cols(i.view(64), r, 29, 32, 96, 32, 0))?, 0.0));
+    let (a, b) = (rng.fill(4099, 1.0), rng.fill(4099, 1.0));
+    out.push((String::from("add_to n=4099"), case2(ops, &a, &b, 4099, &mut |o, x, y, r| {
+        o.copy_cols(y, r, 1, 4099, 4099, 4099, 0);
+        o.add_to(x, r, 4099);
+    })?, 0.0));
+    for &(rows, cols) in [(1usize, 25055usize), (37, 1000), (5, 7)].iter() {
+        let mut x = rng.fill(rows * cols, 1.0);
+        // A tie: the first of two equal maxima wins.
+        x[cols / 3] = 9.0;
+        x[cols / 2] = 9.0;
+        out.push((format!("argmax_rows rows={} cols={}", rows, cols), case(ops, &x, 2 * rows, &mut |o, i, r| o.argmax_rows(i, r, rows, cols))?, 0.0));
+    }
+    Ok(())
 }
 
 /// Largest |x - y| over the largest finite |x|. A position where both are

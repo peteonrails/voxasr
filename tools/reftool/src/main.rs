@@ -3,6 +3,7 @@
 //! runs = 0: one untimed-warmup-free run per file (for end-to-end timing).
 //! runs = N: one warmup run, then N timed runs; prints the median.
 //! REFTOOL_WORDS=1: also print the word timestamps (`word<TAB>t0<TAB>t1<TAB>text`).
+//! REFTOOL_LANG=L: pass L as the run's language (prompt-conditioned models).
 use std::time::Instant;
 use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, SessionOptions};
 
@@ -25,17 +26,18 @@ fn main() {
     let model = Model::load_with(&args[4], &ModelOptions { backend, ..Default::default() }).unwrap();
     let mut session = model.session_with(&SessionOptions { n_threads: threads, ..Default::default() }).unwrap();
     eprintln!("load {:.1} ms, backend {}", t0.elapsed().as_secs_f64() * 1e3, model.backend());
+    let run_opts = RunOptions { language: std::env::var("REFTOOL_LANG").ok().filter(|l| !l.is_empty()), ..Default::default() };
     for wav in &args[5..] {
         let pcm = read_wav(wav);
         let mut text = String::new();
         let mut times: Vec<f64> = Vec::new();
         let mut stages: Vec<(f64, f32, f32, f32)> = Vec::new();
         if runs > 0 {
-            session.run(&pcm, &RunOptions::default()).unwrap();
+            session.run(&pcm, &run_opts).unwrap();
         }
         for _ in 0..runs.max(1) {
             let t = Instant::now();
-            let tr = session.run(&pcm, &RunOptions::default()).unwrap();
+            let tr = session.run(&pcm, &run_opts).unwrap();
             let e = t.elapsed().as_secs_f64() * 1e3;
             times.push(e);
             stages.push((e, tr.timings.mel_ms, tr.timings.encode_ms, tr.timings.decode_ms));

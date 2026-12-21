@@ -26,6 +26,8 @@ use voxasr_core::cohere::{self, Cohere, DecPlan};
 use voxasr_core::conformer::{encoder_len, rel_positions, Plan, Positions};
 use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
 use voxasr_core::ecapa::{self, Ecapa};
+use voxasr_core::gigaam::{self, GigaAm};
+use voxasr_core::sensevoice::{self, SenseVoice};
 use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
 use voxasr_core::kernels::KernelSet;
 use voxasr_core::mel::{Frontend, MelConfig};
@@ -33,7 +35,7 @@ use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
 use voxasr_core::parakeet::{self, Parakeet, Word};
 use voxasr_core::sortformer::{self, Sortformer};
-use voxasr_core::tdt::DecodeState;
+use voxasr_core::tdt::{DecodeState, TdtHead};
 use voxasr_vk::ctx::{DeviceCtx, Instance};
 use voxasr_vk::vk::{VkLoader, VkOps, VkWeights};
 use voxasr_vk::vkdec::{VkTdtState, VkTdtWeights};
@@ -174,6 +176,9 @@ pub struct Runtime {
     instance: Mutex<Weak<Instance>>,
 }
 
+/// Keeps a Vulkan instance alive between `Runtime::select_held` and a load.
+pub struct InstanceHold(#[allow(dead_code)] Option<Arc<Instance>>);
+
 /// What a model file holds, from its header alone.
 #[derive(Clone, Debug)]
 pub struct ModelInfo {
@@ -184,6 +189,15 @@ pub struct ModelInfo {
     pub file_bytes: u64,
     /// Bytes of tensor data per GGUF type name ("F16", "Q8_0", ...).
     pub dtype_bytes: Vec<(String, u64)>,
+}
+
+impl ModelInfo {
+    /// Whether `Model::session` transcribes with this file: Parakeet with a
+    /// TDT head, Parakeet-architecture RNN-T models (Nemotron ASR), GigaAM
+    /// RNN-T and SenseVoice (CTC). Callers route other files elsewhere.
+    pub fn transcribes(&self) -> bool {
+        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc"))
+    }
 }
 
 impl Runtime {
@@ -240,6 +254,24 @@ impl Runtime {
         device::select(choice, &self.devices()).map_err(Error::Device)
     }
 
+    /// As `select`, keeping the Vulkan instance the listing opened alive
+    /// while the returned hold lives, so a `load` right after reuses it
+    /// instead of creating another (each costs ~70-150 ms). Drop the hold
+    /// once the model is loaded: an idle hold keeps the instance (and the
+    /// driver's device files) open.
+    pub fn select_held(&self, choice: &Choice) -> Result<(Selected, InstanceHold), Error> {
+        if *choice == Choice::Cpu {
+            return Ok((Selected::Cpu, InstanceHold(None)));
+        }
+        let held = self.instance().ok();
+        let devices = match &held {
+            Some(i) => i.devices(),
+            None => Vec::new(),
+        };
+        let selected = device::select(choice, &devices).map_err(Error::Device)?;
+        Ok((selected, InstanceHold(held)))
+    }
+
     /// Read a model file's header: architecture, tensors, types, sizes.
     pub fn inspect(path: &str) -> Result<ModelInfo, Error> {
         let src = FileSource::open(path).map_err(Error::Model)?;
@@ -278,6 +310,8 @@ impl Runtime {
                 let mut loader = CpuLoader::new(self.load_par.clone()).with_advise(crate::source::advise_hugepages);
                 let def = match arch(&g)? {
                     Arch::Parakeet => Def::Parakeet(parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
+                    Arch::GigaAm => Def::GigaAm(gigaam::load(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
+                    Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
@@ -318,6 +352,12 @@ impl Runtime {
                         let dec = VkTdtWeights::load(&g, &src, &mut loader).map_err(Error::Model)?;
                         (Def::Parakeet(def), Some(dec))
                     }
+                    Arch::GigaAm => {
+                        let def = gigaam::load(&g, &src, &mut loader, host_decoder, &voxasr_core::par::Serial).map_err(Error::Model)?;
+                        let dec = VkTdtWeights::load_dims(&g, &src, &mut loader, &gigaam::head_dims(&g).map_err(Error::Model)?).map_err(Error::Model)?;
+                        (Def::GigaAm(def), Some(dec))
+                    }
+                    Arch::SenseVoice => (Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
@@ -337,16 +377,20 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) => {}
             }
         }
         let mel = match &def {
-            Def::Parakeet(p) => &p.mel,
-            Def::Sortformer(s) => &s.mel,
-            Def::Cohere(c) => &c.mel,
+            Def::Parakeet(p) => Some(&p.mel),
+            Def::Sortformer(s) => Some(&s.mel),
+            Def::Cohere(c) => Some(&c.mel),
+            // GigaAM's frontend is part of its definition.
+            Def::GigaAm(_) | Def::SenseVoice(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
         };
-        let frontend = Frontend::new(MelConfig {
+        let mut frontend = match mel {
+            None => None,
+            Some(mel) => Some(Frontend::new(MelConfig {
             sample_rate: mel.sample_rate,
             n_fft: mel.n_fft,
             win_length: mel.win_length,
@@ -357,13 +401,13 @@ impl Runtime {
             preemph: mel.preemph,
             normalize: mel.normalize,
         })
-        .map_err(Error::Model)?;
-        let mut frontend = frontend;
+        .map_err(Error::Model)?),
+        };
         // VOXASR_COHERE_PROMPT=id,id,...: another decoder prompt (experiments).
         if let (Def::Cohere(c), Ok(p)) = (&mut def, std::env::var("VOXASR_COHERE_PROMPT")) {
             c.prompt = p.split(',').filter_map(|t| t.trim().parse().ok()).collect();
         }
-        if let Def::Cohere(c) = &def {
+        if let (Def::Cohere(c), Some(frontend)) = (&def, frontend.as_mut()) {
             frontend.pad_frame = true;
             frontend.set_tables(c.mel_filters.as_deref(), c.mel_window.as_deref()).map_err(Error::Model)?;
         }
@@ -372,7 +416,7 @@ impl Runtime {
         if trace {
             eprintln!("load: frontend {:.1} ms", ms(tl));
         }
-        Ok(Arc::new(Model { device, info, model_id, def, frontend: Some(frontend), backend, ks: self.ks, par: self.par.clone(), host_decoder, _trim: Trim }))
+        Ok(Arc::new(Model { device, info, model_id, def, frontend, backend, ks: self.ks, par: self.par.clone(), host_decoder, _trim: Trim }))
     }
 
     /// An ECAPA-TDNN speaker-embedding model. Small models run on the host
@@ -427,6 +471,8 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
         head: match g.get_str("general.architecture") {
             Ok("sortformer") => String::from("diarizer"),
             Ok("cohere_asr") => String::from("transformer"),
+            Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
+            Ok("sensevoice") => String::from("ctc"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
         },
         tensors: g.tensors.len(),
@@ -444,6 +490,8 @@ fn host_decode_env() -> bool {
 
 enum Arch {
     Parakeet,
+    GigaAm,
+    SenseVoice,
     Sortformer,
     Cohere,
     Ecapa,
@@ -452,6 +500,8 @@ enum Arch {
 fn arch(g: &Gguf) -> Result<Arch, Error> {
     match g.get_str("general.architecture").map_err(Error::Model)? {
         "parakeet" => Ok(Arch::Parakeet),
+        "gigaam" => Ok(Arch::GigaAm),
+        "sensevoice" => Ok(Arch::SenseVoice),
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
@@ -464,6 +514,8 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Def {
     Parakeet(Parakeet),
+    GigaAm(GigaAm),
+    SenseVoice(SenseVoice),
     Sortformer(Sortformer),
     Cohere(Cohere),
     Ecapa(Ecapa),
@@ -556,6 +608,8 @@ impl Model {
     pub fn sample_rate(&self) -> usize {
         match (&self.def, &self.frontend) {
             (Def::Ecapa(e), _) => e.cfg.sample_rate,
+            (Def::GigaAm(m), _) => m.frontend.sample_rate,
+            (Def::SenseVoice(m), _) => m.frontend.sample_rate,
             (_, Some(f)) => f.cfg.sample_rate,
             (_, None) => 16000,
         }
@@ -583,12 +637,18 @@ impl Model {
         }
     }
 
-    /// The Parakeet definition; sessions exist only on Parakeet models.
-    fn parakeet(&self) -> &Parakeet {
+    /// The transducer model; transducer sessions exist only on these.
+    fn asr(&self) -> Asr<'_> {
         match &self.def {
-            Def::Parakeet(p) => p,
+            Def::Parakeet(p) => Asr::Parakeet(p),
+            Def::GigaAm(g) => Asr::GigaAm(g),
             _ => unreachable!("a transcription session on another kind of model"),
         }
+    }
+
+    /// Whether the model takes a language prompt (`Session::set_language`).
+    pub fn has_language_prompt(&self) -> bool {
+        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Cohere(_))
     }
 
     /// The mel frontend of a Parakeet or Sortformer model.
@@ -610,7 +670,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::Cohere(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
         }
@@ -618,29 +678,36 @@ impl Model {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
             Backend::Vk { ctx, weights, dec, .. } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
-                if let Def::Cohere(_) = self.def {
-                    SessionOps::Vk(v, None)
-                } else {
-                    let Some(dec) = dec else { return Err(Error::Model(String::from("no decoder weights"))) };
-                    let st = VkTdtState::new(dec, &mut v)?;
-                    SessionOps::Vk(v, Some(st))
-                }
+                // A CTC model decodes on the host from the argmax of each
+                // frame; Cohere's decoder keeps its own buffers.
+                let st = match (dec, &self.def) {
+                    (_, Def::SenseVoice(_) | Def::Cohere(_)) => None,
+                    (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
+                    (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
+                };
+                SessionOps::Vk(v, st)
             }
         };
-        let state = match &self.def {
-            Def::Parakeet(p) => p.head.state(),
-            _ => DecodeState::default(),
+        let (state, prompt) = match &self.def {
+            Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
+            // SenseVoice's language query (automatic by default).
+            Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
+            Def::Cohere(_) => (None, None),
+            _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
             ops,
             model: self.clone(),
             cpu_decode: self.host_decoder && self.on_gpu() && host_decode_env(),
             plan: None,
+            prompt,
+            prompt_bufs: None,
             enc_proj: None,
             mel_host: Vec::new(),
             pos_table: Vec::new(),
             proj_host: Vec::new(),
             state,
+            itn: std::env::var("VOXASR_SENSEVOICE_ITN").map(|v| v != "0").unwrap_or(true),
             co: None,
             lang_prompt: None,
         })
@@ -651,7 +718,6 @@ impl Model {
 #[allow(clippy::large_enum_variant)]
 enum SessionOps {
     Cpu(CpuOps),
-    /// The GPU TDT decoder's state, on Parakeet models.
     Vk(VkOps, Option<VkTdtState>),
 }
 
@@ -664,6 +730,83 @@ impl SessionOps {
     }
 }
 
+/// A transcription model's definition, by family.
+#[derive(Clone, Copy)]
+enum Asr<'a> {
+    Parakeet(&'a Parakeet),
+    GigaAm(&'a GigaAm),
+}
+
+impl<'a> Asr<'a> {
+    fn head(self) -> &'a TdtHead {
+        match self {
+            Asr::Parakeet(p) => &p.head,
+            Asr::GigaAm(g) => &g.head,
+        }
+    }
+
+    fn vocab(self) -> &'a [String] {
+        match self {
+            Asr::Parakeet(p) => &p.vocab,
+            Asr::GigaAm(g) => &g.vocab,
+        }
+    }
+
+    fn n_mels(self) -> usize {
+        match self {
+            Asr::Parakeet(p) => p.mel.n_mels,
+            Asr::GigaAm(g) => g.frontend.n_mels,
+        }
+    }
+
+    /// Encoder frames for `n_mel` feature frames.
+    fn out_len(self, n_mel: usize) -> usize {
+        match self {
+            Asr::Parakeet(p) => p.encoder.out_len(n_mel),
+            Asr::GigaAm(g) => g.encoder.out_len(n_mel),
+        }
+    }
+
+    fn frame_ms(self) -> (i64, i64) {
+        match self {
+            Asr::Parakeet(p) => p.frame_ms(),
+            Asr::GigaAm(g) => g.frame_ms(),
+        }
+    }
+
+    fn joint_enc(self) -> (&'a voxasr_core::ops::Weight, &'a voxasr_core::ops::Weight) {
+        match self {
+            Asr::Parakeet(p) => (&p.joint_enc_w, &p.joint_enc_b),
+            Asr::GigaAm(g) => (&g.joint_enc_w, &g.joint_enc_b),
+        }
+    }
+}
+
+/// A session's encoder activations, by family.
+enum EncPlan {
+    Fast(Plan),
+    Giga(gigaam::Plan),
+    Ctc(sensevoice::Plan),
+}
+
+impl EncPlan {
+    fn arena(&self) -> voxasr_core::ops::ArenaId {
+        match self {
+            EncPlan::Fast(p) => p.arena,
+            EncPlan::Giga(p) => p.arena,
+            EncPlan::Ctc(p) => p.arena,
+        }
+    }
+
+    fn cap_mel(&self) -> usize {
+        match self {
+            EncPlan::Fast(p) => p.cap_mel,
+            EncPlan::Giga(p) => p.cap_mel,
+            EncPlan::Ctc(p) => p.cap,
+        }
+    }
+}
+
 pub struct Session {
     // First, so a GPU session's stream and buffers go before the model.
     ops: SessionOps,
@@ -671,14 +814,21 @@ pub struct Session {
     /// Run the TDT loop on the CPU even with a GPU (needs a model loaded
     /// with `host_decoder`; for --compare).
     pub cpu_decode: bool,
-    plan: Option<Plan>,
+    plan: Option<EncPlan>,
+    /// The language prompt index, on prompt-conditioned models.
+    prompt: Option<usize>,
+    /// The prompt kernel's hidden and output buffers, in the plan's arena.
+    prompt_bufs: Option<(Buf, Buf)>,
     enc_proj: Option<Buf>,
     mel_host: Vec<f32>,
     /// Relative positions for the planned capacity; shorter clips take the
     /// middle rows (positions T-1 .. -(T-1)).
     pos_table: Vec<f32>,
     proj_host: Vec<f32>,
-    state: DecodeState,
+    /// The transducer's decoder state (none for a CTC model).
+    state: Option<DecodeState>,
+    /// SenseVoice's text normalization query (punctuation, case, numbers).
+    itn: bool,
     /// The decoder's buffers and scratch, on Cohere models.
     co: Option<CohereState>,
     /// The prompt for `set_language`'s language, before the plan exists.
@@ -702,7 +852,13 @@ impl Session {
     /// with the same or a shorter length.
     pub fn prepare(&mut self, seconds: f64) -> Result<(), Error> {
         let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
-        let n_mel = self.model.frontend().n_frames(samples);
+        if let Def::SenseVoice(sv) = &self.model.clone().def {
+            return self.ensure_ctc(sv, sv.frontend.n_frames(samples));
+        }
+        let n_mel = match &self.model.def {
+            Def::GigaAm(g) => g.frontend.n_frames(samples),
+            _ => self.model.frontend().n_frames(samples),
+        };
         self.ensure(n_mel)
     }
 
@@ -711,43 +867,67 @@ impl Session {
             return self.ensure_cohere(n_mel);
         }
         if let Some(p) = &self.plan {
-            if p.cap_mel >= n_mel {
+            if p.cap_mel() >= n_mel {
                 return Ok(());
             }
         }
         // Free the old plan first (re-planning used to leak it).
         if let Some(p) = self.plan.take() {
-            self.ops.ops().arena_free(p.arena);
+            self.ops.ops().arena_free(p.arena());
             self.enc_proj = None;
+            self.prompt_bufs = None;
         }
         // Grow by a margin so a slightly longer clip doesn't re-plan.
         let cap = n_mel + n_mel / 4 + 64;
         let model = self.model.clone();
-        let m = model.parakeet();
-        let t = encoder_len(cap);
-        let jh = m.head.joint_hidden;
-        let n_mels = m.mel.n_mels;
+        let m = model.asr();
+        let t = m.out_len(cap);
+        let jh = m.head().joint_hidden;
+        let n_mels = m.n_mels();
         if let SessionOps::Vk(v, _) = &mut self.ops {
             v.ensure_staging((cap * n_mels * 4) as u64)?;
         }
         model.release_reserve();
         let ops = self.ops.ops();
-        let plan = m.encoder.plan(ops, cap)?;
-        let enc_proj = match ops.buffer(plan.arena, t * jh) {
+        let plan = match m {
+            Asr::Parakeet(p) => EncPlan::Fast(p.encoder.plan(ops, cap)?),
+            Asr::GigaAm(g) => EncPlan::Giga(g.encoder.plan(ops, cap)?),
+        };
+        let arena = plan.arena();
+        let fail = |ops: &mut dyn Ops, e: EngineError| -> Error {
+            ops.arena_free(arena);
+            e.into()
+        };
+        let enc_proj = match ops.buffer(arena, t * jh) {
             Ok(b) => b,
-            Err(e) => {
-                ops.arena_free(plan.arena);
-                return Err(e.into());
-            }
+            Err(e) => return Err(fail(ops, e)),
         };
         self.mel_host = vec![0.0f32; cap * n_mels];
-        let d = m.encoder.d_model;
-        self.pos_table = vec![0.0f32; (2 * t - 1) * d];
-        rel_positions(t, d, &mut self.pos_table);
-        // The table stays resident; a clip of T frames reads its middle rows.
-        if let Err(e) = ops.write(plan.pos_in, &self.pos_table) {
-            ops.arena_free(plan.arena);
-            return Err(e.into());
+        match (m, &plan) {
+            (Asr::Parakeet(p), EncPlan::Fast(fp)) => {
+                let d = p.encoder.d_model;
+                self.pos_table = vec![0.0f32; (2 * t - 1) * d];
+                rel_positions(t, d, &mut self.pos_table);
+                // The table stays resident; a clip of T frames reads its middle rows.
+                if let Err(e) = ops.write(fp.pos_in, &self.pos_table) {
+                    return Err(fail(ops, e));
+                }
+                if let Some(pr) = &p.prompt {
+                    let bufs = ops.buffer(arena, t * pr.hidden).and_then(|h| Ok((h, ops.buffer(arena, t * d)?)));
+                    match bufs {
+                        Ok(b) => self.prompt_bufs = Some(b),
+                        Err(e) => return Err(fail(ops, e)),
+                    }
+                }
+            }
+            (Asr::GigaAm(g), EncPlan::Giga(gp)) => {
+                // RoPE angles for positions 0..t; a clip reads the first rows.
+                g.encoder.rope_table(gp.cap_t, &mut self.pos_table);
+                if let Err(e) = ops.write(gp.rope, &self.pos_table) {
+                    return Err(fail(ops, e));
+                }
+            }
+            _ => unreachable!("plan of another model"),
         }
         self.proj_host = vec![0.0f32; t * jh];
         self.enc_proj = Some(enc_proj);
@@ -755,15 +935,118 @@ impl Session {
         Ok(())
     }
 
-    /// Size the encoder and decoder buffers of a Cohere model for `n_mel` frames.
-    fn ensure_cohere(&mut self, n_mel: usize) -> Result<(), Error> {
+    /// Condition a model that takes a language on `language`. Nemotron ASR:
+    /// `None` or "auto" is the language-agnostic prompt, otherwise a name
+    /// from the model's prompt dictionary, e.g. "en-US" or "de". SenseVoice:
+    /// "auto", "zh", "en", "yue", "ja", "ko". Cohere: an ISO 639-1 code such
+    /// as "en" or "fr" in its decoder prompt (`None`, "" or "auto": the
+    /// file's default prompt). Fails if the model has no prompt for the
+    /// language; other models ignore it.
+    pub fn set_language(&mut self, language: Option<&str>) -> Result<(), Error> {
+        match &self.model.def {
+            Def::Parakeet(Parakeet { prompt: Some(p), .. }) => {
+                let lang = language.filter(|l| !l.is_empty() && *l != "auto");
+                self.prompt = Some(p.index(lang).map_err(Error::Model)?);
+            }
+            Def::SenseVoice(sv) => self.prompt = Some(sv.language(language).map_err(Error::Model)?),
+            Def::Cohere(c) => {
+                let p = match language.filter(|l| !l.is_empty() && *l != "auto") {
+                    Some(lang) => cohere::prompt(&c.vocab, lang).map_err(Error::Model)?,
+                    None => c.prompt.clone(),
+                };
+                if p.len() != c.prompt.len() {
+                    return Err(Error::Model(String::from("language prompt has an unexpected length")));
+                }
+                if let Some(co) = self.co.as_mut() {
+                    co.prompt = p.clone();
+                }
+                self.lang_prompt = Some(p);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Buffers for a CTC model (SenseVoice) up to `n` feature frames.
+    fn ensure_ctc(&mut self, sv: &SenseVoice, n: usize) -> Result<(), Error> {
         if let Some(p) = &self.plan {
-            if p.cap_mel >= n_mel {
+            if p.cap_mel() >= n {
                 return Ok(());
             }
         }
         if let Some(p) = self.plan.take() {
-            self.ops.ops().arena_free(p.arena);
+            self.ops.ops().arena_free(p.arena());
+        }
+        let cap = n + n / 4 + 16;
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging(((cap + sensevoice::QUERIES) * sv.frontend.dim() * 4) as u64)?;
+        }
+        self.model.release_reserve();
+        let plan = sv.plan(self.ops.ops(), cap)?;
+        self.mel_host = vec![0.0f32; cap * sv.frontend.dim()];
+        self.proj_host = vec![0.0f32; 2 * (cap + sensevoice::QUERIES)];
+        self.plan = Some(EncPlan::Ctc(plan));
+        Ok(())
+    }
+
+    /// SenseVoice: ask for text normalization (punctuation, case, digits)
+    /// or not. On by default, as transcribe.cpp 0.5.2 runs it (0.2.3 ran it
+    /// off); `VOXASR_SENSEVOICE_ITN=0` changes the default. Other models
+    /// ignore it.
+    pub fn set_text_normalization(&mut self, on: bool) {
+        self.itn = on;
+    }
+
+    /// Transcribe with a CTC model (SenseVoice): features, the encoder and
+    /// the CTC head's argmax per frame on the device, the greedy collapse on
+    /// the host.
+    fn transcribe_ctc(&mut self, sv: &SenseVoice, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let n = sv.frontend.n_frames(pcm.len());
+        if n == 0 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure_ctc(sv, n)?;
+        let dim = sv.frontend.dim();
+        sv.frontend.compute(pcm, &mut self.mel_host[..n * dim], model.par.as_ref());
+        let lang = self.prompt.unwrap_or(0);
+        sv.input(&self.mel_host, n, lang, self.itn, &mut self.pos_table);
+        let mel_ms = ms(t0);
+        let t1 = Instant::now();
+        let t = n + sensevoice::QUERIES;
+        let Some(EncPlan::Ctc(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        {
+            let ops = self.ops.ops();
+            ops.upload(plan.x, &self.pos_table[..t * dim])?;
+            sv.run(ops, plan, t);
+            ops.flush()?;
+            ops.read(plan.best, &mut self.proj_host[..2 * t])?;
+        }
+        let encode_ms = ms(t1);
+        let t2 = Instant::now();
+        let runs = sensevoice::ctc_collapse(&self.proj_host, t, sv.blank);
+        let tokens: Vec<usize> = runs.iter().map(|r| r.0).collect();
+        let text = parakeet::detokenize(&sv.vocab, &tokens);
+        // Frames of 60 ms after the four query rows.
+        let emissions: Vec<voxasr_core::tdt::Emission> =
+            runs.iter().filter(|r| r.1 >= sensevoice::QUERIES).map(|r| voxasr_core::tdt::Emission { token: r.0, frame: r.1 - sensevoice::QUERIES, duration: r.2 }).collect();
+        let frame = ((sv.frontend.hop * sv.frontend.lfr_n * 1000) as i64, sv.frontend.sample_rate.max(1) as i64);
+        let words = parakeet::words(&sv.vocab, &emissions, frame);
+        Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) } })
+    }
+
+    /// Size the encoder and decoder buffers of a Cohere model for `n_mel` frames.
+    fn ensure_cohere(&mut self, n_mel: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel() >= n_mel {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
             self.co = None;
         }
         let cap = n_mel + n_mel / 4 + 64;
@@ -797,7 +1080,7 @@ impl Session {
             None => self.lang_prompt.clone().unwrap_or_else(|| c.prompt.clone()),
         };
         self.co = Some(CohereState { dec, prompt, logits: Vec::new(), host: Vec::new() });
-        self.plan = Some(plan);
+        self.plan = Some(EncPlan::Fast(plan));
         Ok(())
     }
 
@@ -817,7 +1100,7 @@ impl Session {
         let d = c.encoder.d_model;
         let t = encoder_len(n_mel);
         let cap_t = (self.pos_table.len() / d).div_ceil(2);
-        let (Some(plan), Some(co)) = (&self.plan, &mut self.co) else {
+        let (Some(EncPlan::Fast(plan)), Some(co)) = (&self.plan, &mut self.co) else {
             return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
         };
         let ops = self.ops.ops();
@@ -831,23 +1114,6 @@ impl Session {
         let text = cohere::detokenize(&c.vocab, &tokens);
         let decode_ms = ms(t2);
         Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
-    }
-
-    /// The language to transcribe (an ISO 639-1 code such as "en" or "fr"),
-    /// on models whose decoder takes one in its prompt (Cohere). Fails if
-    /// the model has no token for it; models without a language prompt
-    /// ignore it.
-    pub fn set_language(&mut self, lang: &str) -> Result<(), Error> {
-        let Def::Cohere(c) = &self.model.def else { return Ok(()) };
-        let p = cohere::prompt(&c.vocab, lang).map_err(Error::Model)?;
-        if p.len() != c.prompt.len() {
-            return Err(Error::Model(String::from("language prompt has an unexpected length")));
-        }
-        if let Some(co) = self.co.as_mut() {
-            co.prompt = p.clone();
-        }
-        self.lang_prompt = Some(p);
-        Ok(())
     }
 
     /// Debug hook (Cohere): run the encoder on `pcm` and return each
@@ -868,7 +1134,7 @@ impl Session {
         let d = c.encoder.d_model;
         let t = encoder_len(n_mel);
         let cap_t = (self.pos_table.len() / d).div_ceil(2);
-        let (Some(plan), Some(co)) = (&self.plan, &mut self.co) else {
+        let (Some(EncPlan::Fast(plan)), Some(co)) = (&self.plan, &mut self.co) else {
             return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
         };
         let ops = self.ops.ops();
@@ -968,37 +1234,63 @@ impl Session {
     }
 
     fn transcribe_one(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        if let Def::SenseVoice(sv) = &self.model.clone().def {
+            return self.transcribe_ctc(sv, pcm);
+        }
         let t0 = Instant::now();
         let model = self.model.clone();
-        let m = model.parakeet();
-        let n_mel = model.frontend().n_frames(pcm.len());
+        let m = model.asr();
+        let n_mel = match m {
+            Asr::Parakeet(_) => model.frontend().n_frames(pcm.len()),
+            Asr::GigaAm(g) => g.frontend.n_frames(pcm.len()),
+        };
         if n_mel < 9 {
             return Err(Error::Audio(String::from("audio too short")));
         }
         self.ensure(n_mel)?;
-        let n_mels = m.mel.n_mels;
-        model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        let n_mels = m.n_mels();
+        match m {
+            Asr::Parakeet(_) => model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref()),
+            Asr::GigaAm(g) => g.frontend.compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref()),
+        }
         let mel_ms = ms(t0);
 
         let t1 = Instant::now();
-        let d = m.encoder.d_model;
-        let t = encoder_len(n_mel);
-        let jh = m.head.joint_hidden;
-        let cap_t = (self.pos_table.len() / d).div_ceil(2);
+        let t = m.out_len(n_mel);
+        let jh = m.head().joint_hidden;
         let (plan, enc_proj) = match (&self.plan, self.enc_proj) {
             (Some(p), Some(e)) => (p, e),
             _ => return Err(Error::Engine(EngineError::Failed(String::from("no plan")))),
         };
-        let pos = plan.pos_in.view((cap_t - t) * d);
         let gpu_decode = matches!(self.ops, SessionOps::Vk(..)) && !self.cpu_decode;
         if self.cpu_decode && !model.host_decoder && model.on_gpu() {
             return Err(Error::Engine(EngineError::Unsupported(String::from("CPU decoding needs a model loaded with host_decoder"))));
         }
         {
             let ops = self.ops.ops();
-            ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
-            let (t_out, out) = m.encoder.run(ops, plan, pos, n_mel);
-            ops.matmul(out, &m.joint_enc_w, Some(&m.joint_enc_b), enc_proj, t_out, Act::None, 0.0);
+            let (t_out, out) = match (m, plan) {
+                (Asr::Parakeet(p), EncPlan::Fast(fp)) => {
+                    let d = p.encoder.d_model;
+                    let cap_t = (self.pos_table.len() / d).div_ceil(2);
+                    let pos = fp.pos_in.view((cap_t - t) * d);
+                    ops.upload(fp.mel, &self.mel_host[..n_mel * n_mels])?;
+                    let (t_out, mut out) = p.encoder.run(ops, fp, pos, n_mel);
+                    if let (Some(pr), Some((hid, pout)), Some(idx)) = (&p.prompt, self.prompt_bufs, self.prompt) {
+                        // The prompt kernel: [enc; one-hot] -> Linear, ReLU, Linear.
+                        ops.matmul(out, &pr.up_w, Some(&pr.up_b[idx]), hid, t_out, Act::Relu, 0.0);
+                        ops.matmul(hid, &pr.down_w, Some(&pr.down_b), pout, t_out, Act::None, 0.0);
+                        out = pout;
+                    }
+                    (t_out, out)
+                }
+                (Asr::GigaAm(g), EncPlan::Giga(gp)) => {
+                    ops.upload(gp.mel, &self.mel_host[..n_mel * n_mels])?;
+                    g.encoder.run(ops, gp, n_mel)
+                }
+                _ => unreachable!("plan of another model"),
+            };
+            let (jw, jb) = m.joint_enc();
+            ops.matmul(out, jw, Some(jb), enc_proj, t_out, Act::None, 0.0);
             if !gpu_decode {
                 ops.flush()?;
                 ops.read(enc_proj, &mut self.proj_host[..t * jh])?;
@@ -1007,13 +1299,13 @@ impl Session {
         let encode_ms = ms(t1);
 
         let t2 = Instant::now();
+        let h = m.head();
         let emissions = if gpu_decode {
             // The encoder batch is still open: the first decoder window joins
             // it, so the whole encoder plus the first step is one submit.
             match (&mut self.ops, &model.backend) {
                 (SessionOps::Vk(v, Some(st)), Backend::Vk { dec: Some(dec), .. }) => {
                     let mut src = st.source(dec, v, enc_proj, t);
-                    let h = &m.head;
                     let tokens = voxasr_core::tdt::greedy(&mut src, t, h.blank, &h.durations, h.max_symbols);
                     if let Some(e) = src.error.take() {
                         return Err(e.into());
@@ -1023,11 +1315,15 @@ impl Session {
                 _ => Vec::new(),
             }
         } else {
-            m.head.decode(&mut self.state, &self.proj_host[..t * jh], t, model.ks, model.par.as_ref())
+            match self.state.as_mut() {
+                Some(state) => h.decode(state, &self.proj_host[..t * jh], t, model.ks, model.par.as_ref()),
+                None => return Err(Error::Engine(EngineError::Failed(String::from("no decoder state")))),
+            }
         };
         let tokens: Vec<usize> = emissions.iter().map(|e| e.token).collect();
-        let text = parakeet::detokenize(&m.vocab, &tokens);
-        let words = parakeet::words(&m.vocab, &emissions, m.frame_ms());
+        let vocab = m.vocab();
+        let text = parakeet::detokenize(vocab, &tokens);
+        let words = parakeet::words(vocab, &emissions, m.frame_ms());
         let decode_ms = ms(t2);
         Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
@@ -1043,24 +1339,26 @@ impl Session {
     /// block needs no larger buffers.
     pub fn speech_probs(&mut self, pcm: &[f32]) -> Result<Vec<f32>, Error> {
         let model = self.model.clone();
-        let m = model.parakeet();
+        let Def::Parakeet(m) = &model.def else {
+            return Err(Error::Model(String::from("this model has no VAD head")));
+        };
         let Some(seg) = &m.seg else {
             return Err(Error::Model(String::from("this model has no VAD head")));
         };
         let n_mel = model.frontend().n_frames(pcm.len());
         if n_mel < 9 {
-            return Ok(vec![0.0; encoder_len(n_mel)]);
+            return Ok(vec![0.0; m.encoder.out_len(n_mel)]);
         }
         let n_mels = m.mel.n_mels;
         let mut mel = vec![0.0f32; n_mel * n_mels];
         model.frontend().compute(pcm, &mut mel, model.par.as_ref());
         let seg_mel = model.frontend().n_frames((seg.cfg.max_segment_s * model.sample_rate() as f64).round() as usize);
         self.ensure(n_mel.min(seg_mel))?;
-        let Some(plan) = &self.plan else {
+        let Some(EncPlan::Fast(plan)) = &self.plan else {
             return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
         };
         let d = m.encoder.d_model;
-        let t = encoder_len(n_mel);
+        let t = m.encoder.out_len(n_mel);
         // Output frames [q0, q1) take mel frames from 8 (q0 - 1) on: one
         // frame of context, whose output is dropped (see `subsample`).
         let w = (plan.cap_mel / 8).saturating_sub(1).max(1);

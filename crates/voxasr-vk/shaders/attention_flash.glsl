@@ -9,9 +9,20 @@
 // covers only the 32-key blocks that touch the 8 rows' windows.
 layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
-layout(push_constant) uniform P { uvec2 qkv; uvec2 pos; uvec2 u; uvec2 vb; uvec2 o; uint t; uint heads; uint dk; uint window; } p;
+layout(push_constant) uniform P { uvec2 qkv; uvec2 pos; uvec2 u; uvec2 vb; uvec2 o; uint t; uint heads; uint dk; uint window; uint chunk; uint lchunks; } p;
 
 const uint QR = 1024u / DK;
+
+// Keys query i sees: within `window` of it (all when 0), or with `chunk`
+// set, NeMo's chunked_limited mask (its chunk and `lchunks` chunks before).
+bool key_visible(uint i, uint j) {
+    if (p.chunk != 0u) {
+        uint ci = i / p.chunk;
+        uint lo = ci >= p.lchunks ? (ci - p.lchunks) * p.chunk : 0u;
+        return j >= lo && j < (ci + 1u) * p.chunk;
+    }
+    return p.window == 0u || (j + p.window >= i && j <= i + p.window);
+}
 const uint C4 = DK / 4u;
 // Threads that own a query row's output vec4 (all 256 unless DK = 160).
 const uint OWN = QR * C4;
@@ -48,7 +59,12 @@ void main() {
     vec4 acc = vec4(0.0);
     uint jbeg = 0u;
     uint jstop = p.t;
-    if (p.window != 0u) {
+    if (p.chunk != 0u) {
+        uint c0 = i0 / p.chunk;
+        uint c1 = min(i0 + QR, p.t) - 1u;
+        jbeg = (c0 >= p.lchunks ? (c0 - p.lchunks) * p.chunk : 0u) & ~31u;
+        jstop = min(p.t, (c1 / p.chunk + 1u) * p.chunk);
+    } else if (p.window != 0u) {
         jbeg = i0 > p.window ? ((i0 - p.window) & ~31u) : 0u;
         jstop = min(p.t, i0 + QR + p.window);
     }
@@ -58,7 +74,7 @@ void main() {
         for (uint c = 0u; c < C4 / 8u; c++) kv[c] = j < p.t ? QKV.v[j * stride4 + d4 + h4 + lane + 8u * c] : vec4(0.0);
         for (uint q = 0u; q < QR; q++) {
             uint i = i0 + q;
-            bool live = j < p.t && i < p.t && (p.window == 0u || (j + p.window >= i && j <= i + p.window));
+            bool live = j < p.t && i < p.t && key_visible(i, j);
             float s = 0.0;
             if (live) {
                 uint r = p.t - 1u - i + j;

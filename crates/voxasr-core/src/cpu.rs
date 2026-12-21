@@ -23,7 +23,7 @@
 
 use crate::kernels::{self, KernelSet, PANEL, Q8_BLOCK_BYTES};
 use crate::kquant;
-use crate::ops::{s2_len, Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
+use crate::ops::{causal_s2_len, s2_len, Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
 use crate::par::{rows_mut, Parallel, Slots};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -829,6 +829,148 @@ fn matvec_by(ks: &KernelSet, par: &dyn Parallel, k: usize, np: usize, bias: Opti
     });
 }
 
+impl CpuOps {
+    /// `conv2d_s2_relu` with `lead` zero rows and columns before the input
+    /// (1: padding 1 on both sides; 2: causal, 2 before and 1 after).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_s2_relu_lead(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight, lead: usize) {
+        let t0 = self.clock();
+        let c = w.rows;
+        let t_out = if lead == 1 { s2_len(t_in) } else { causal_s2_len(t_in) };
+        let f_out = if lead == 1 { s2_len(f_in) } else { causal_s2_len(f_in) };
+        let weights = self.weights.clone();
+        let (ws, bs) = (weights.rows(w), weights.rows(bias));
+        let mut wt = vec![0.0f32; 9 * c];
+        for ch in 0..c {
+            for q in 0..9 {
+                wt[q * c + ch] = ws[ch * 9 + q];
+            }
+        }
+        let ks = self.ks;
+        let par = self.par.clone();
+        let parts = self.parts(t_out, t_out * f_out * c * 9);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            let wtr = &wt;
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
+                let rows = chunk.len() / (f_out * c);
+                for r in 0..rows {
+                    let to = first + r;
+                    for fo in 0..f_out {
+                        let base = (r * f_out + fo) * c;
+                        let dst = &mut chunk[base..base + c];
+                        dst.copy_from_slice(&bs[..c]);
+                        for kh in 0..3 {
+                            let ti = 2 * to + kh;
+                            if ti < lead || ti - lead >= t_in {
+                                continue;
+                            }
+                            for kx in 0..3 {
+                                let fi = 2 * fo + kx;
+                                if fi < lead || fi - lead >= f_in {
+                                    continue;
+                                }
+                                let xv = xs[(ti - lead) * f_in + fi - lead];
+                                let wb = &wtr[(kh * 3 + kx) * c..(kh * 3 + kx + 1) * c];
+                                (ks.axpy)(xv, wb, dst);
+                            }
+                        }
+                        for v in dst.iter_mut() {
+                            if *v < 0.0 {
+                                *v = 0.0;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("conv2d_s2_relu", t0);
+    }
+
+    /// `dwconv2d_s2` with `lead` zero rows and columns before the input (see `conv2d_s2_relu_lead`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dwconv2d_s2_lead(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight, lead: usize) {
+        let t0 = self.clock();
+        let t_out = if lead == 1 { s2_len(t_in) } else { causal_s2_len(t_in) };
+        let f_out = if lead == 1 { s2_len(f_in) } else { causal_s2_len(f_in) };
+        let weights = self.weights.clone();
+        let (ws, bs) = (weights.rows(w), weights.rows(bias));
+        let mut wt = vec![0.0f32; 9 * c];
+        for ch in 0..c {
+            for q in 0..9 {
+                wt[q * c + ch] = ws[ch * 9 + q];
+            }
+        }
+        let ks = self.ks;
+        let par = self.par.clone();
+        let parts = self.parts(t_out, t_out * f_out * c * 9);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            let wtr = &wt;
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
+                let rows = chunk.len() / (f_out * c);
+                for r in 0..rows {
+                    let to = first + r;
+                    for fo in 0..f_out {
+                        let base = (r * f_out + fo) * c;
+                        let dst = &mut chunk[base..base + c];
+                        dst.copy_from_slice(&bs[..c]);
+                        for kh in 0..3 {
+                            let ti = 2 * to + kh;
+                            if ti < lead || ti - lead >= t_in {
+                                continue;
+                            }
+                            for kx in 0..3 {
+                                let fi = 2 * fo + kx;
+                                if fi < lead || fi - lead >= f_in {
+                                    continue;
+                                }
+                                let src = ((ti - lead) * f_in + fi - lead) * c;
+                                mul_acc(ks, &wtr[(kh * 3 + kx) * c..(kh * 3 + kx + 1) * c], &xs[src..src + c], dst);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("dwconv2d_s2", t0);
+    }
+}
+
+impl CpuOps {
+    /// `rel_attention` over the keys `keys` gives each query.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rel_attention_keys(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, keys: Keys) {
+        let t0 = self.clock();
+        let d = heads * dk;
+        let weights = self.weights.clone();
+        let (uu, vv) = (weights.rows(u), weights.rows(v));
+        let ks = self.ks;
+        let par = self.par.clone();
+        let mut o = self.take(out);
+        if dk % (PANEL * ks.block_panels) != 0 {
+            // Head widths the block kernel can't tile: one row at a time.
+            let parts = self.parts(t, t * t * d);
+            let q = &self.bufs[qkv.id as usize][qkv.off..];
+            let p = &self.bufs[pos.id as usize][pos.off..];
+            rows_mut(par.as_ref(), &mut o[..t * d], d, t, parts, &|first, chunk| {
+                let rows = chunk.len() / d;
+                rel_attention_rows_keys(ks, q, p, uu, vv, t, heads, dk, keys, first, rows, chunk);
+            });
+        } else {
+            let q = &self.bufs[qkv.id as usize][qkv.off..];
+            let p = &self.bufs[pos.id as usize][pos.off..];
+            rel_attention_blocks_keys(ks, par.as_ref(), &mut self.attn, q, p, uu, vv, t, heads, dk, keys, &mut o[..t * d]);
+        }
+        self.give(out, o);
+        self.note("rel_attention", t0);
+    }
+}
+
 impl Ops for CpuOps {
     fn name(&self) -> String {
         format!("cpu ({}, {} threads)", self.ks.name, self.par.threads())
@@ -997,29 +1139,7 @@ impl Ops for CpuOps {
     }
 
     fn rel_attention(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, window: usize) {
-        let t0 = self.clock();
-        let d = heads * dk;
-        let weights = self.weights.clone();
-        let (uu, vv) = (weights.rows(u), weights.rows(v));
-        let ks = self.ks;
-        let par = self.par.clone();
-        let mut o = self.take(out);
-        if dk % (PANEL * ks.block_panels) != 0 {
-            // Head widths the block kernel can't tile: one row at a time.
-            let parts = self.parts(t, t * t * d);
-            let q = &self.bufs[qkv.id as usize][qkv.off..];
-            let p = &self.bufs[pos.id as usize][pos.off..];
-            rows_mut(par.as_ref(), &mut o[..t * d], d, t, parts, &|first, chunk| {
-                let rows = chunk.len() / d;
-                rel_attention_rows(ks, q, p, uu, vv, t, heads, dk, window, first, rows, chunk);
-            });
-        } else {
-            let q = &self.bufs[qkv.id as usize][qkv.off..];
-            let p = &self.bufs[pos.id as usize][pos.off..];
-            rel_attention_blocks(ks, par.as_ref(), &mut self.attn, q, p, uu, vv, t, heads, dk, window, &mut o[..t * d]);
-        }
-        self.give(out, o);
-        self.note("rel_attention", t0);
+        self.rel_attention_keys(qkv, pos, u, v, out, t, heads, dk, Keys::Window(window));
     }
 
     fn attention(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, future: Option<usize>) {
@@ -1093,100 +1213,91 @@ impl Ops for CpuOps {
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
-        let t0 = self.clock();
-        let c = w.rows;
-        let t_out = s2_len(t_in);
-        let f_out = s2_len(f_in);
-        let weights = self.weights.clone();
-        let (ws, bs) = (weights.rows(w), weights.rows(bias));
-        let mut wt = vec![0.0f32; 9 * c];
-        for ch in 0..c {
-            for q in 0..9 {
-                wt[q * c + ch] = ws[ch * 9 + q];
-            }
-        }
-        let ks = self.ks;
-        let par = self.par.clone();
-        let parts = self.parts(t_out, t_out * f_out * c * 9);
-        let mut o = self.take(out);
-        {
-            let xs = &self.bufs[x.id as usize][x.off..];
-            let wtr = &wt;
-            rows_mut(par.as_ref(), &mut o[..t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
-                let rows = chunk.len() / (f_out * c);
-                for r in 0..rows {
-                    let to = first + r;
-                    for fo in 0..f_out {
-                        let base = (r * f_out + fo) * c;
-                        let dst = &mut chunk[base..base + c];
-                        dst.copy_from_slice(&bs[..c]);
-                        for kh in 0..3 {
-                            let ti = 2 * to + kh;
-                            if ti < 1 || ti - 1 >= t_in {
-                                continue;
-                            }
-                            for kx in 0..3 {
-                                let fi = 2 * fo + kx;
-                                if fi < 1 || fi - 1 >= f_in {
-                                    continue;
-                                }
-                                let xv = xs[(ti - 1) * f_in + fi - 1];
-                                let wb = &wtr[(kh * 3 + kx) * c..(kh * 3 + kx + 1) * c];
-                                (ks.axpy)(xv, wb, dst);
-                            }
-                        }
-                        for v in dst.iter_mut() {
-                            if *v < 0.0 {
-                                *v = 0.0;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-        self.give(out, o);
-        self.note("conv2d_s2_relu", t0);
+        self.conv2d_s2_relu_lead(x, out, t_in, f_in, w, bias, 1);
     }
 
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
+        self.dwconv2d_s2_lead(x, out, t_in, f_in, c, w, bias, 1);
+    }
+
+    fn conv2d_s2_relu_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
+        self.conv2d_s2_relu_lead(x, out, t_in, f_in, w, bias, 2);
+    }
+
+    fn dwconv2d_s2_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
+        self.dwconv2d_s2_lead(x, out, t_in, f_in, c, w, bias, 2);
+    }
+
+    fn dwconv1d(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, bias: Option<&Weight>, left: usize) {
         let t0 = self.clock();
-        let t_out = s2_len(t_in);
-        let f_out = s2_len(f_in);
+        assert!(x.id != out.id);
+        let kw = w.cols;
+        assert!(left < kw && w.rows == c, "dwconv1d: shapes");
         let weights = self.weights.clone();
-        let (ws, bs) = (weights.rows(w), weights.rows(bias));
-        let mut wt = vec![0.0f32; 9 * c];
+        let ws = weights.rows(w);
+        let bs: Option<&[f32]> = bias.map(|b| weights.rows(b));
+        let mut wt = vec![0.0f32; kw * c];
         for ch in 0..c {
-            for q in 0..9 {
-                wt[q * c + ch] = ws[ch * 9 + q];
+            for q in 0..kw {
+                wt[q * c + ch] = ws[ch * kw + q];
             }
         }
         let ks = self.ks;
         let par = self.par.clone();
-        let parts = self.parts(t_out, t_out * f_out * c * 9);
+        let parts = self.parts(t, t * c * kw);
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize][x.off..];
             let wtr = &wt;
-            rows_mut(par.as_ref(), &mut o[out.off..out.off + t_out * f_out * c], f_out * c, t_out, parts, &|first, chunk| {
-                let rows = chunk.len() / (f_out * c);
-                for r in 0..rows {
-                    let to = first + r;
-                    for fo in 0..f_out {
-                        let base = (r * f_out + fo) * c;
-                        let dst = &mut chunk[base..base + c];
-                        dst.copy_from_slice(&bs[..c]);
-                        for kh in 0..3 {
-                            let ti = 2 * to + kh;
-                            if ti < 1 || ti - 1 >= t_in {
-                                continue;
-                            }
-                            for kx in 0..3 {
-                                let fi = 2 * fo + kx;
-                                if fi < 1 || fi - 1 >= f_in {
-                                    continue;
-                                }
-                                let src = ((ti - 1) * f_in + fi - 1) * c;
-                                mul_acc(ks, &wtr[(kh * 3 + kx) * c..(kh * 3 + kx + 1) * c], &xs[src..src + c], dst);
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t * c], c, t, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(c).enumerate() {
+                    let ti = first + r;
+                    match bs {
+                        Some(b) => row.copy_from_slice(&b[..c]),
+                        None => row.fill(0.0),
+                    }
+                    for q in 0..kw {
+                        if ti + q >= left && ti + q - left < t {
+                            let src = (ti + q - left) * c;
+                            mul_acc(ks, &wtr[q * c..(q + 1) * c], &xs[src..src + c], row);
+                        }
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("dwconv1d", t0);
+    }
+
+    fn rel_attention_chunked(&mut self, qkv: Buf, pos: Buf, u: &Weight, v: &Weight, out: Buf, t: usize, heads: usize, dk: usize, chunk: usize, left_chunks: usize) {
+        assert!(chunk > 0, "rel_attention_chunked: chunk 0");
+        self.rel_attention_keys(qkv, pos, u, v, out, t, heads, dk, Keys::Chunked(chunk, left_chunks));
+    }
+
+    fn unfold1d(&mut self, x: Buf, out: Buf, t_in: usize, c: usize, k: usize, stride: usize, pad: usize, round_f16: bool) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && stride > 0);
+        let t_out = crate::ops::conv_len(t_in, k, stride, pad);
+        assert!(crate::extents::fits(out.len, t_out, k * c) && crate::extents::fits(x.len, t_in, c), "unfold1d: shapes");
+        let par = self.par.clone();
+        let parts = self.parts(t_out, t_out * k * c);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t_out * k * c], k * c, t_out, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(k * c).enumerate() {
+                    let base = (first + r) * stride;
+                    for q in 0..k {
+                        let dst = &mut row[q * c..(q + 1) * c];
+                        if base + q >= pad && base + q - pad < t_in {
+                            let src = (base + q - pad) * c;
+                            dst.copy_from_slice(&xs[src..src + c]);
+                        } else {
+                            dst.fill(0.0);
+                        }
+                        if round_f16 {
+                            for v in dst.iter_mut() {
+                                *v = kernels::f16_to_f32(kernels::f32_to_f16(*v));
                             }
                         }
                     }
@@ -1194,7 +1305,91 @@ impl Ops for CpuOps {
             });
         }
         self.give(out, o);
-        self.note("dwconv2d_s2", t0);
+        self.note("unfold1d", t0);
+    }
+
+    fn rope(&mut self, x: Buf, out: Buf, rows: usize, heads: usize, dk: usize, table: Buf) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && dk % 2 == 0);
+        let d = heads * dk;
+        assert!(crate::extents::fits(x.len, rows, d) && crate::extents::fits(out.len, rows, d) && crate::extents::fits(table.len, rows, dk), "rope: shapes");
+        let par = self.par.clone();
+        let parts = self.parts(rows, rows * d);
+        let half = dk / 2;
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            let tb = &self.bufs[table.id as usize][table.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * d], d, rows, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(d).enumerate() {
+                    let i = first + r;
+                    let (cs, sn) = (&tb[i * dk..i * dk + half], &tb[i * dk + half..(i + 1) * dk]);
+                    let xr = &xs[i * d..(i + 1) * d];
+                    for h in 0..heads {
+                        let b = h * dk;
+                        for e in 0..half {
+                            let (a, z) = (xr[b + e], xr[b + half + e]);
+                            row[b + e] = a * cs[e] - z * sn[e];
+                            row[b + half + e] = z * cs[e] + a * sn[e];
+                        }
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("rope", t0);
+    }
+
+    fn copy_cols(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, out_stride: usize, out_col: usize) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && cols <= x_stride && out_col + cols <= out_stride);
+        assert!(rows == 0 || ((rows - 1) * x_stride + cols <= x.len && crate::extents::fits(out.len, rows, out_stride)), "copy_cols: shapes");
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            let os = &mut o[out.off..];
+            for r in 0..rows {
+                os[r * out_stride + out_col..r * out_stride + out_col + cols].copy_from_slice(&xs[r * x_stride..r * x_stride + cols]);
+            }
+        }
+        self.give(out, o);
+        self.note("copy_cols", t0);
+    }
+
+    fn add_to(&mut self, x: Buf, out: Buf, n: usize) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && x.len >= n && out.len >= n, "add_to: shapes");
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + n];
+            for (y, v) in o[out.off..out.off + n].iter_mut().zip(xs) {
+                *y += *v;
+            }
+        }
+        self.give(out, o);
+        self.note("add_to", t0);
+    }
+
+    fn argmax_rows(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && cols > 0 && crate::extents::fits(x.len, rows, cols) && out.len >= 2 * rows, "argmax_rows: shapes");
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + rows * cols];
+            for r in 0..rows {
+                let row = &xs[r * cols..(r + 1) * cols];
+                let mut best = 0;
+                for (j, &v) in row.iter().enumerate() {
+                    if v > row[best] {
+                        best = j;
+                    }
+                }
+                o[out.off + 2 * r] = best as f32;
+                o[out.off + 2 * r + 1] = 0.0;
+            }
+        }
+        self.give(out, o);
+        self.note("argmax_rows", t0);
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {
@@ -1287,6 +1482,30 @@ fn pack_strided(src: &[f32], stride: usize, n: usize, width: usize, np: usize, o
     }
 }
 
+/// The keys each query of a relative-position attention sees.
+#[derive(Clone, Copy, Debug)]
+pub enum Keys {
+    /// Keys within this many frames of the query, or all keys when 0.
+    Window(usize),
+    /// NeMo's `chunked_limited` mask: chunks of `.0` frames; a query sees
+    /// its own chunk and the `.1` chunks before it.
+    Chunked(usize, usize),
+}
+
+impl Keys {
+    /// The keys `[lo, hi)` query `i` of `t` sees. Both ends are monotone in `i`.
+    pub fn range(self, i: usize, t: usize) -> (usize, usize) {
+        match self {
+            Keys::Window(w) if w == 0 || w >= t => (0, t),
+            Keys::Window(w) => (i.saturating_sub(w), (i + w + 1).min(t)),
+            Keys::Chunked(c, l) => {
+                let ci = i / c;
+                (ci.saturating_sub(l) * c, ((ci + 1) * c).min(t))
+            }
+        }
+    }
+}
+
 /// Relative-position attention as block products, per head and block of
 /// query rows (the rows of `ks.block_rows`):
 /// - scores: (q + u) against the head's keys, packed as panels;
@@ -1303,6 +1522,12 @@ fn pack_strided(src: &[f32], stride: usize, n: usize, width: usize, np: usize, o
 /// dot products' summation order is the block kernel's.
 #[allow(clippy::too_many_arguments)]
 pub fn rel_attention_blocks(ks: &KernelSet, par: &dyn Parallel, pack: &mut Vec<f32>, qkv: &[f32], pos: &[f32], u: &[f32], vb: &[f32], t: usize, heads: usize, dk: usize, window: usize, out: &mut [f32]) {
+    rel_attention_blocks_keys(ks, par, pack, qkv, pos, u, vb, t, heads, dk, Keys::Window(window), out)
+}
+
+/// `rel_attention_blocks` over the keys `keys` gives each query.
+#[allow(clippy::too_many_arguments)]
+pub fn rel_attention_blocks_keys(ks: &KernelSet, par: &dyn Parallel, pack: &mut Vec<f32>, qkv: &[f32], pos: &[f32], u: &[f32], vb: &[f32], t: usize, heads: usize, dk: usize, keys: Keys, out: &mut [f32]) {
     let d = heads * dk;
     let stride = 3 * d;
     let r = ks.block_rows;
@@ -1333,7 +1558,6 @@ pub fn rel_attention_blocks(ks: &KernelSet, par: &dyn Parallel, pack: &mut Vec<f
         });
     }
     let pack: &[f32] = pack;
-    let w = if window == 0 || window >= t { t } else { window };
     let nqb = (t + r - 1) / r;
     let scale = 1.0 / (dk as f32).sqrt();
     let pieces = Slots::new(out, &vec![r * d; nqb]);
@@ -1349,8 +1573,8 @@ pub fn rel_attention_blocks(ks: &KernelSet, par: &dyn Parallel, pack: &mut Vec<f
         let pp = &hp[np_k * dk * PANEL..(np_k + np_p) * dk * PANEL];
         let vp = &hp[(np_k + np_p) * dk * PANEL..];
         // Keys the block's rows can see: [j_lo, j_hi), in whole panel groups.
-        let j_lo = i0.saturating_sub(w);
-        let j_hi = (i1 + w + 1).min(t);
+        let j_lo = keys.range(i0, t).0;
+        let j_hi = keys.range(i1, t).1;
         let pk0 = j_lo / group * bp;
         let pk1 = ((j_hi + group - 1) / group * bp).min(np_k);
         // Position rows they need: m = T-1-i+j for those rows and keys.
@@ -1405,8 +1629,7 @@ pub fn rel_attention_blocks(ks: &KernelSet, par: &dyn Parallel, pack: &mut Vec<f
             xp.fill(0.0);
             for j in 0..rows {
                 let i = i0 + j;
-                let lo = i.saturating_sub(w);
-                let hi = (i + w + 1).min(t);
+                let (lo, hi) = keys.range(i, t);
                 let ek = &mut e[..hi - lo];
                 let mut mx = f32::NEG_INFINITY;
                 for (c, slot) in ek.iter_mut().enumerate() {
@@ -1452,7 +1675,12 @@ pub fn rel_attention_blocks(ks: &KernelSet, par: &dyn Parallel, pack: &mut Vec<f
 /// Relative-position attention for query rows `i0 .. i0 + rows` (see Ops::rel_attention).
 #[allow(clippy::too_many_arguments)]
 pub fn rel_attention_rows(ks: &KernelSet, qkv: &[f32], pos: &[f32], u: &[f32], vb: &[f32], t: usize, heads: usize, dk: usize, window: usize, i0: usize, rows: usize, out: &mut [f32]) {
-    let w = if window == 0 || window >= t { t } else { window };
+    rel_attention_rows_keys(ks, qkv, pos, u, vb, t, heads, dk, Keys::Window(window), i0, rows, out)
+}
+
+/// `rel_attention_rows` over the keys `keys` gives each query.
+#[allow(clippy::too_many_arguments)]
+pub fn rel_attention_rows_keys(ks: &KernelSet, qkv: &[f32], pos: &[f32], u: &[f32], vb: &[f32], t: usize, heads: usize, dk: usize, keys: Keys, i0: usize, rows: usize, out: &mut [f32]) {
     let d = heads * dk;
     let stride = 3 * d;
     let scale = 1.0 / (dk as f32).sqrt();
@@ -1468,7 +1696,7 @@ pub fn rel_attention_rows(ks: &KernelSet, qkv: &[f32], pos: &[f32], u: &[f32], v
                 qu[e] = q[e] + u[h * dk + e];
                 qv[e] = q[e] + vb[h * dk + e];
             }
-            let (lo, hi) = (i.saturating_sub(w), (i + w + 1).min(t));
+            let (lo, hi) = keys.range(i, t);
             let mut mx = f32::NEG_INFINITY;
             for j in lo..hi {
                 let kb = j * stride + d + h * dk;

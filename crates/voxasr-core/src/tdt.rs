@@ -144,6 +144,20 @@ impl Lstm {
     }
 }
 
+/// The transducer head's sizes, from a model's GGUF keys.
+#[derive(Clone, Debug)]
+pub struct HeadDims {
+    /// Prediction network width (embedding and LSTM).
+    pub hidden: usize,
+    pub layers: usize,
+    /// Tokens including blank.
+    pub vocab: usize,
+    pub joint_hidden: usize,
+    /// TDT duration outputs after the tokens (0 for a plain RNN-T).
+    pub extra: usize,
+    pub blank: usize,
+}
+
 pub struct TdtHead {
     pub hidden: usize,
     pub joint_hidden: usize,

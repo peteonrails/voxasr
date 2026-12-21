@@ -3,3 +3,4 @@ tools/reftool/target/
 *.log
 bench/parity/
 target-next/
+models-cache/

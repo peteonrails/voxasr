@@ -1,0 +1,32 @@
+#version 460
+#include "common.glsl"
+// im2col for a 1-D conv over time: y[o][q * c + ch] = x[o * stride + q - pad][ch]
+// (zero outside 0..t_in), rounded to binary16 when round_f16 (as ggml's
+// im2col). x: [t_in][c]; y: [t_out][k * c].
+layout(local_size_x = 256) in;
+// x rounded to binary16 precision, to nearest with ties to even, as the
+// CPU's f32_to_f16 does (packHalf2x16 may round toward zero).
+float round_f16(float x) {
+    uint u = floatBitsToUint(x);
+    uint e = (u >> 23u) & 0xffu;
+    if (e == 0xffu) return x;
+    if (e < 113u) return roundEven(x * 16777216.0) * (1.0 / 16777216.0);
+    u += 0xfffu + ((u >> 13u) & 1u);
+    u &= ~0x1fffu;
+    float r = uintBitsToFloat(u);
+    return abs(r) > 65504.0 ? sign(r) * uintBitsToFloat(0x7f800000u) : r;
+}
+layout(push_constant) uniform P { uvec2 x; uvec2 y; uint t_in; uint c; uint k; uint stride; uint pad; uint t_out; uint round_f16; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint row = p.k * p.c;
+    if (i >= p.t_out * row) return;
+    uint o = i / row;
+    uint r = i - o * row;
+    uint q = r / p.c;
+    uint ch = r - q * p.c;
+    int src = int(o * p.stride + q) - int(p.pad);
+    float v = (src >= 0 && src < int(p.t_in)) ? FBuf(p.x).v[uint(src) * p.c + ch] : 0.0;
+    if (p.round_f16 != 0u) v = round_f16(v);
+    FBuf(p.y).v[i] = v;
+}

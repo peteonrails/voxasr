@@ -3,15 +3,26 @@
 // small MAXT and long ones the large variant.
 // Relative-position self-attention, one workgroup per (query row i, head h).
 // score_j = ((q_i + u_h) . k_j + (q_i + v_h) . p_{T-1-i+j}) / sqrt(dk);
-// out_i = softmax(score) . V over keys with |i - j| <= window (all keys when
-// window is 0). The Transformer-XL shift is the p index; no
+// out_i = softmax(score) . V over the keys key_visible gives (|i - j| <=
+// window, all keys when window is 0, or a chunked_limited mask). The Transformer-XL shift is the p index; no
 // shifted matrix is materialized. Scores: the 128 threads form 16 groups of
 // 8; each group takes one key j at a time, its 8 lanes read interleaved
 // runs of the k and p rows (32-byte segments) and a clustered subgroup sum
 // finishes the dot product. The weighted sum of V has one thread per
 // output dimension.
 layout(local_size_x = 128) in;
-layout(push_constant) uniform P { uvec2 qkv; uvec2 pos; uvec2 u; uvec2 vb; uvec2 o; uint t; uint heads; uint dk; uint window; } p;
+layout(push_constant) uniform P { uvec2 qkv; uvec2 pos; uvec2 u; uvec2 vb; uvec2 o; uint t; uint heads; uint dk; uint window; uint chunk; uint lchunks; } p;
+
+// Keys query i sees: within `window` of it (all when 0), or with `chunk`
+// set, NeMo's chunked_limited mask (its chunk and `lchunks` chunks before).
+bool key_visible(uint i, uint j) {
+    if (p.chunk != 0u) {
+        uint ci = i / p.chunk;
+        uint lo = ci >= p.lchunks ? (ci - p.lchunks) * p.chunk : 0u;
+        return j >= lo && j < (ci + 1u) * p.chunk;
+    }
+    return p.window == 0u || (j + p.window >= i && j <= i + p.window);
+}
 
 shared float sc[MAXT];
 shared float qu[256];
@@ -41,7 +52,7 @@ void main() {
     for (uint r = 0u; r < rounds; r++) {
         uint j = r * 16u + group;
         float s = 0.0;
-        bool live = j < p.t && (p.window == 0u || (j + p.window >= i && j <= i + p.window));
+        bool live = j < p.t && key_visible(i, j);
         if (live) {
             uint kb = j * stride + d + h * p.dk;
             uint pb = (p.t - 1u - i + j) * d + h * p.dk;

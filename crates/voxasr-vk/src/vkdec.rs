@@ -12,7 +12,7 @@
 use crate::vk::{push_addr, VkLoader, VkOps, K_ARGMAX, K_DEC_STEP, K_GEMV_F16, K_GEMV_Q8};
 use voxasr_core::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_Q8_0};
 use voxasr_core::ops::{ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
-use voxasr_core::tdt::JointSource;
+use voxasr_core::tdt::{HeadDims, JointSource};
 
 /// Frames of joint output computed per batch.
 pub const WINDOW: usize = 8;
@@ -72,12 +72,13 @@ fn f16_bytes(g: &Gguf, src: &dyn TensorSource, name: &str, dims: &[u64]) -> Resu
 
 impl VkTdtWeights {
     pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut VkLoader) -> Result<VkTdtWeights, String> {
-        let hidden = g.get_u64("stt.parakeet.predictor.hidden")? as usize;
-        let layers = g.get_u64("stt.parakeet.predictor.n_layers")? as usize;
-        let vocab = g.get_u64("stt.parakeet.predictor.vocab")? as usize;
-        let jh = g.get_u64("stt.parakeet.joint.hidden")? as usize;
-        let extra = g.get_u64("stt.parakeet.joint.num_extra_outputs")? as usize;
-        let blank = g.get_u64("tokenizer.ggml.blank_token_id")? as usize;
+        Self::load_dims(g, src, ops, &voxasr_core::parakeet::head_dims(g)?)
+    }
+
+    /// The decoder for a head of sizes `dims` (the tensor names are the
+    /// same in every transducer GGUF; the size keys are not).
+    pub fn load_dims(g: &Gguf, src: &dyn TensorSource, ops: &mut VkLoader, dims: &HeadDims) -> Result<VkTdtWeights, String> {
+        let (hidden, layers, vocab, jh, extra, blank) = (dims.hidden, dims.layers, dims.vocab, dims.joint_hidden, dims.extra, dims.blank);
         let n_out = vocab + extra;
         let h64 = hidden as u64;
         if 2 * hidden > 5120 || WINDOW * jh > 5120 {

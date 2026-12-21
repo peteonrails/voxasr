@@ -3,7 +3,7 @@
 //! (subsampling plus conformer blocks) under the `enc.*` tensor names that
 //! the Parakeet and Sortformer GGUFs share.
 
-use crate::conformer::{ConformerLayer, Encoder, Norm, Subsampler};
+use crate::conformer::{ConformerLayer, ConvNorm, Encoder, Norm, Subsampler};
 use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
 use crate::ops::{DType, Weight, WeightSink};
 
@@ -137,16 +137,46 @@ fn opt_vec(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &st
     }
 }
 
+/// What sets a FastConformer variant apart from Parakeet's encoder (the
+/// default): the cache-aware streaming models' LayerNorm conv module,
+/// causal depthwise conv and chunked attention. Causal subsampling is read
+/// from the shape of `enc.pre_encode.out.weight`.
+#[derive(Clone, Debug, Default)]
+pub struct EncoderVariant {
+    /// The conv module normalizes with a LayerNorm (`conv_norm_type =
+    /// layer_norm`) stored as `conv.bn.weight` / `conv.bn.bias`.
+    pub conv_layer_norm: bool,
+    /// Left context of the depthwise conv; `None` is centered.
+    pub conv_left: Option<usize>,
+    /// `chunked_limited` attention: (chunk size, chunks of left context).
+    pub chunked: Option<(usize, usize)>,
+}
+
 /// The subsampling and conformer blocks under `enc.*`, every shape checked.
 pub fn encoder(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, s: &EncoderShape) -> Result<Encoder, String> {
+    encoder_with(g, src, ops, s, &EncoderVariant::default())
+}
+
+/// As `encoder`, for a FastConformer variant.
+pub fn encoder_with(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, s: &EncoderShape, v: &EncoderVariant) -> Result<Encoder, String> {
     let (d, c, n_mels, heads, d_ff, kconv) = (s.d, s.channels, s.n_mels, s.heads, s.d_ff, s.kconv);
     if heads == 0 || d % heads != 0 || kconv % 2 != 1 {
         return Err(String::from("bad encoder hyperparameters"));
     }
+    let conv_left = v.conv_left.unwrap_or((kconv - 1) / 2);
+    if conv_left >= kconv {
+        return Err(String::from("bad conv context"));
+    }
     let d64 = d as u64;
     let c64 = c as u64;
-    // Subsampling.
-    let f3 = crate::ops::s2_len(crate::ops::s2_len(crate::ops::s2_len(n_mels)));
+    // Subsampling: the output layer's width tells padded (3 frequency
+    // halvings of ceil(n / 2)) from causal (n / 2 + 1) convs.
+    use crate::ops::{causal_s2_len, s2_len};
+    let f3_sym = s2_len(s2_len(s2_len(n_mels)));
+    let f3_causal = causal_s2_len(causal_s2_len(causal_s2_len(n_mels)));
+    let oi = g.find("enc.pre_encode.out.weight")?;
+    let causal_sub = g.tensors[oi].dims.first().copied() == Some((c * f3_causal) as u64) && f3_causal != f3_sym;
+    let f3 = if causal_sub { f3_causal } else { f3_sym };
     let out_in = c * f3;
     let out_w = {
         // Reorder input columns from (channel, freq) to (freq, channel).
@@ -201,23 +231,31 @@ pub fn encoder(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, s: &E
         } else {
             None
         };
-        // Fold BatchNorm (eval mode) into a per-channel scale and shift; the
-        // depthwise conv's bias, when there is one, goes into the shift:
-        // BN(conv(x) + b) = conv(x) * scale + (b * scale + shift).
-        let bw = host(g, src, &format!("{}.conv.bn.weight", p), &[d64])?;
-        let bb = host(g, src, &format!("{}.conv.bn.bias", p), &[d64])?;
-        let bm = host(g, src, &format!("{}.conv.bn.running_mean", p), &[d64])?;
-        let bv = host(g, src, &format!("{}.conv.bn.running_var", p), &[d64])?;
-        let dwb = if b { host(g, src, &format!("{}.conv.depthwise.bias", p), &[d64])? } else { vec![0.0f32; d] };
-        let mut scale = vec![0.0f32; d];
-        let mut shift = vec![0.0f32; d];
-        let mut j = 0;
-        while j < d {
-            let s = bw[j] / (bv[j] + 1e-5).sqrt();
-            scale[j] = s;
-            shift[j] = bb[j] - bm[j] * s + dwb[j] * s;
-            j += 1;
-        }
+        let conv_norm = if v.conv_layer_norm {
+            ConvNorm::Layer {
+                norm: norm(g, src, ops, &format!("{}.conv.bn", p), d)?,
+                dw_b: opt_vec(g, src, ops, &format!("{}.conv.depthwise.bias", p), d, b)?,
+            }
+        } else {
+            // Fold BatchNorm (eval mode) into a per-channel scale and shift; the
+            // depthwise conv's bias, when there is one, goes into the shift:
+            // BN(conv(x) + b) = conv(x) * scale + (b * scale + shift).
+            let bw = host(g, src, &format!("{}.conv.bn.weight", p), &[d64])?;
+            let bb = host(g, src, &format!("{}.conv.bn.bias", p), &[d64])?;
+            let bm = host(g, src, &format!("{}.conv.bn.running_mean", p), &[d64])?;
+            let bv = host(g, src, &format!("{}.conv.bn.running_var", p), &[d64])?;
+            let dwb = if b { host(g, src, &format!("{}.conv.depthwise.bias", p), &[d64])? } else { vec![0.0f32; d] };
+            let mut scale = vec![0.0f32; d];
+            let mut shift = vec![0.0f32; d];
+            let mut j = 0;
+            while j < d {
+                let s = bw[j] / (bv[j] + 1e-5).sqrt();
+                scale[j] = s;
+                shift[j] = bb[j] - bm[j] * s + dwb[j] * s;
+                j += 1;
+            }
+            ConvNorm::Batch { scale: ops.weight_f32(&scale, 1, d)?, shift: ops.weight_f32(&shift, 1, d)? }
+        };
         let layer = ConformerLayer {
             norm_ff1: norm(g, src, ops, &format!("{}.norm_ff1", p), d)?,
             ff1_up: mat(g, src, ops, &format!("{}.ff1.linear1.weight", p), &[d64, d_ff as u64], d_ff, d)?,
@@ -236,8 +274,7 @@ pub fn encoder(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, s: &E
             pw1: mat(g, src, ops, &format!("{}.conv.pointwise1.weight", p), &[1, d64, 2 * d64], 2 * d, d)?,
             pw1_b: opt_vec(g, src, ops, &format!("{}.conv.pointwise1.bias", p), 2 * d, b)?,
             dw: mat(g, src, ops, &format!("{}.conv.depthwise.weight", p), &[kconv as u64, 1, d64], d, kconv)?,
-            bn_scale: ops.weight_f32(&scale, 1, d)?,
-            bn_shift: ops.weight_f32(&shift, 1, d)?,
+            conv_norm,
             pw2: mat(g, src, ops, &format!("{}.conv.pointwise2.weight", p), &[1, d64, d64], d, d)?,
             pw2_b: opt_vec(g, src, ops, &format!("{}.conv.pointwise2.bias", p), d, b)?,
             norm_ff2: norm(g, src, ops, &format!("{}.norm_ff2", p), d)?,
@@ -250,5 +287,5 @@ pub fn encoder(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, s: &E
         layers.push(layer);
         li += 1;
     }
-    Ok(Encoder { att_window: s.att_window, d_model: d, heads, d_ff, n_mels, sub, layers })
+    Ok(Encoder { att_window: s.att_window, chunked: v.chunked, conv_left, causal_sub, d_model: d, heads, d_ff, n_mels, sub, layers })
 }

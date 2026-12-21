@@ -1,0 +1,29 @@
+gpu_device = N on both runtimes, voxtype 8bfca674 (engine f6def29), RX 7800 XT + Ryzen 9 9900X3D iGPU (RADV).
+legacy = whisper-rs (ggml-vulkan "using VulkanK backend" and its device list); native = the engine's load log.
+bench/whisper/gpu-device-check.sh.
+
+GGML_VK_VISIBLE_DEVICES=unset gpu_device=0: legacy [AMD Radeon RX 7800 XT (RADV NAVI32)] native [AMD Radeon RX 7800 XT (RADV NAVI32)] same: yes
+GGML_VK_VISIBLE_DEVICES=unset gpu_device=1: legacy [AMD Ryzen 9 9900X3D 12-Core Processor (RADV RAPHAEL_MENDOCINO)] native [AMD Ryzen 9 9900X3D 12-Core Processor (RADV RAPHAEL_MENDOCINO)] same: yes
+GGML_VK_VISIBLE_DEVICES=unset gpu_device=2: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=1,0 gpu_device=0: legacy [AMD Ryzen 9 9900X3D 12-Core Processor (RADV RAPHAEL_MENDOCINO)] native [AMD Ryzen 9 9900X3D 12-Core Processor (RADV RAPHAEL_MENDOCINO)] same: yes
+GGML_VK_VISIBLE_DEVICES=1,0 gpu_device=1: legacy [AMD Radeon RX 7800 XT (RADV NAVI32)] native [AMD Radeon RX 7800 XT (RADV NAVI32)] same: yes
+GGML_VK_VISIBLE_DEVICES=1,0 gpu_device=2: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=1 gpu_device=0: legacy [AMD Ryzen 9 9900X3D 12-Core Processor (RADV RAPHAEL_MENDOCINO)] native [AMD Ryzen 9 9900X3D 12-Core Processor (RADV RAPHAEL_MENDOCINO)] same: yes
+GGML_VK_VISIBLE_DEVICES=1 gpu_device=1: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=1 gpu_device=2: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=0 gpu_device=0: legacy [AMD Radeon RX 7800 XT (RADV NAVI32)] native [AMD Radeon RX 7800 XT (RADV NAVI32)] same: yes
+GGML_VK_VISIBLE_DEVICES=0 gpu_device=1: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=0 gpu_device=2: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=0,1 gpu_device=0: legacy [AMD Radeon RX 7800 XT (RADV NAVI32)] native [AMD Radeon RX 7800 XT (RADV NAVI32)] same: yes
+GGML_VK_VISIBLE_DEVICES=0,1 gpu_device=1: legacy [AMD Ryzen 9 9900X3D 12-Core Processor (RADV RAPHAEL_MENDOCINO)] native [AMD Ryzen 9 9900X3D 12-Core Processor (RADV RAPHAEL_MENDOCINO)] same: yes
+GGML_VK_VISIBLE_DEVICES=0,1 gpu_device=2: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES= gpu_device=0: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES= gpu_device=1: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES= gpu_device=2: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=5 gpu_device=0: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=5 gpu_device=1: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=5 gpu_device=2: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=1,5 gpu_device=0: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=1,5 gpu_device=1: legacy [CPU] native [CPU] same: yes
+GGML_VK_VISIBLE_DEVICES=1,5 gpu_device=2: legacy [CPU] native [CPU] same: yes
+GDDONE

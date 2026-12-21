@@ -9,17 +9,19 @@
 // those it attends (j < hi; hi = n_kv, or p0 + r + 1 when causal), and
 // writes its softmax partial (max m, sum l, unnormalized sum acc of V) to
 // `part`; mha_combine merges the splits. With one split it writes the
-// output directly. score_j = q_r . k_j / sqrt(dk). Query r of head h is
-// q[r * qs + h * dk ..]; key / value j of head h is k[j * kvs + h * dk ..] /
-// v[j * kvs + h * dk ..]. 16 groups of 8 lanes score one key each per
-// round; one thread per output dimension sums V.
+// output directly. score_j = q_r . k_j / sqrt(dk).
+// When dk, kvs, k and v are 16-byte aligned, K and V are loaded as vec4
+// and the V accumulation splits keys 4-way across the 128 threads.
 const uint MAXC = 256u;
 layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
 layout(push_constant) uniform P { uvec2 q; uvec2 k; uvec2 v; uvec2 o; uvec2 part; uint qs; uint kvs; uint nkv; uint heads; uint dk; uint causal; uint p0; uint chunk; } p;
 
 shared float sc[MAXC];
 shared float qv[256];
+shared vec4 qv4[64];
 shared float red[128];
+shared vec4 vpart[4][64];
 
 void main() {
     uint r = gl_WorkGroupID.x;
@@ -28,11 +30,8 @@ void main() {
     uint splits = gl_NumWorkGroups.z;
     uint tid = gl_LocalInvocationID.x;
     uint d = p.heads * p.dk;
+    bool vec4_ok = ((p.dk & 3u) == 0u) && ((p.kvs & 3u) == 0u) && ((p.k.x & 15u) == 0u) && ((p.v.x & 15u) == 0u);
     FBuf Q = FBuf(p.q);
-    FBuf K = FBuf(p.k);
-    FBuf V = FBuf(p.v);
-    for (uint e = tid; e < p.dk; e += 128u) qv[e] = Q.v[r * p.qs + h * p.dk + e];
-    barrier();
     uint hi = p.causal != 0u ? min(p.nkv, p.p0 + r + 1u) : p.nkv;
     uint j0 = s * p.chunk;
     uint j1 = min(hi, j0 + p.chunk);
@@ -40,12 +39,34 @@ void main() {
     float scale = inversesqrt(float(p.dk));
     uint lane = tid & 7u;
     uint group = tid >> 3u;
-    for (uint i = group; i < n; i += 16u) {
-        uint kb = (j0 + i) * p.kvs + h * p.dk;
-        float x = 0.0;
-        for (uint e = lane; e < p.dk; e += 8u) x = fma(qv[e], K.v[kb + e], x);
-        x = subgroupClusteredAdd(x, 8u);
-        if (lane == 0u) sc[i] = x * scale;
+    if (vec4_ok) {
+        uint dk4 = p.dk >> 2u;
+        uint kvs4 = p.kvs >> 2u;
+        uint h4 = (h * p.dk) >> 2u;
+        if (tid < dk4) {
+            uint qb = r * p.qs + h * p.dk + 4u * tid;
+            qv4[tid] = vec4(Q.v[qb], Q.v[qb + 1u], Q.v[qb + 2u], Q.v[qb + 3u]);
+        }
+        barrier();
+        F4Buf K4 = F4Buf(p.k);
+        for (uint i = group; i < n; i += 16u) {
+            uint kb4 = (j0 + i) * kvs4 + h4;
+            float x = 0.0;
+            for (uint e = lane; e < dk4; e += 8u) x += dot(qv4[e], K4.v[kb4 + e]);
+            x = subgroupClusteredAdd(x, 8u);
+            if (lane == 0u) sc[i] = x * scale;
+        }
+    } else {
+        for (uint e = tid; e < p.dk; e += 128u) qv[e] = Q.v[r * p.qs + h * p.dk + e];
+        barrier();
+        FBuf K = FBuf(p.k);
+        for (uint i = group; i < n; i += 16u) {
+            uint kb = (j0 + i) * p.kvs + h * p.dk;
+            float x = 0.0;
+            for (uint e = lane; e < p.dk; e += 8u) x = fma(qv[e], K.v[kb + e], x);
+            x = subgroupClusteredAdd(x, 8u);
+            if (lane == 0u) sc[i] = x * scale;
+        }
     }
     barrier();
     // Max and sum: within each subgroup, then across them through shared memory.
@@ -75,11 +96,50 @@ void main() {
         PT.v[pb] = n > 0u ? mx : -1e30;
         PT.v[pb + 1u] = total;
     }
-    for (uint e = tid; e < p.dk; e += 128u) {
-        float acc = 0.0;
-        uint vb = h * p.dk + e;
-        for (uint i = 0u; i < n; i++) acc = fma(sc[i], V.v[(j0 + i) * p.kvs + vb], acc);
-        if (splits > 1u) PT.v[pb + 2u + e] = acc;
-        else O.v[r * d + h * p.dk + e] = acc / total;
+    if (vec4_ok && p.dk <= 128u) {
+        // 4 groups of 32 lanes (dk4 <= 32) split the n keys 4-way and
+        // load V as coalesced vec4s, then sum the 4 partial vec4s.
+        uint dk4 = p.dk >> 2u;
+        uint kvs4 = p.kvs >> 2u;
+        uint h4 = (h * p.dk) >> 2u;
+        uint vg = tid >> 5u;
+        uint ve = tid & 31u;
+        F4Buf V4 = F4Buf(p.v);
+        vec4 acc = vec4(0.0);
+        if (ve < dk4) {
+            uint vb4 = h4 + ve;
+            for (uint i = vg; i < n; i += 4u) {
+                acc = fma(vec4(sc[i]), V4.v[(j0 + i) * kvs4 + vb4], acc);
+            }
+            vpart[vg][ve] = acc;
+        }
+        barrier();
+        if (tid < dk4) {
+            vec4 sum = vpart[0][tid] + vpart[1][tid] + vpart[2][tid] + vpart[3][tid];
+            if (splits > 1u) {
+                uint base = pb + 2u + 4u * tid;
+                PT.v[base]      = sum.x;
+                PT.v[base + 1u] = sum.y;
+                PT.v[base + 2u] = sum.z;
+                PT.v[base + 3u] = sum.w;
+            } else {
+                float inv = 1.0 / total;
+                vec4 out4 = sum * inv;
+                uint base = r * d + h * p.dk + 4u * tid;
+                O.v[base]      = out4.x;
+                O.v[base + 1u] = out4.y;
+                O.v[base + 2u] = out4.z;
+                O.v[base + 3u] = out4.w;
+            }
+        }
+    } else {
+        FBuf V = FBuf(p.v);
+        for (uint e = tid; e < p.dk; e += 128u) {
+            float acc = 0.0;
+            uint vb = h * p.dk + e;
+            for (uint i = 0u; i < n; i++) acc = fma(sc[i], V.v[(j0 + i) * p.kvs + vb], acc);
+            if (splits > 1u) PT.v[pb + 2u + e] = acc;
+            else O.v[r * d + h * p.dk + e] = acc / total;
+        }
     }
 }

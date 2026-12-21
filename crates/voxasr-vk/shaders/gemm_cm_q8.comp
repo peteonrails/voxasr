@@ -1,0 +1,147 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#define B_Q8 1
+#include "common.glsl"
+// Large-M Q8_0 GEMM on cooperative matrices: C[m][n] (= or +=)
+// act(sum_k A[m][k] * B[n][k] + bias[n]), A f32 rounded to f16 as it is
+// staged, B voxasr's repacked Q8_0 (int8 [N][K] at b, f16 scales per 32
+// at bscale) dequantized to f16 as it is staged, products summed in f32
+// on 16x16x16 matrices. 128 x 128 output tile per workgroup of 256 lanes,
+// K in steps of 32 (one Q8_0 block), split-K supported. Needs K, lda and
+// ldb multiples of 32.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4Buf { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 a; uvec2 b; uvec2 c; uvec2 bias;
+    uint M; uint N; uint K; uint flags;
+    uint lda; uint ldb; uint ldc; uint kchunk;
+    float alpha;
+    uvec2 bscale;
+} p;
+
+// Rows of 32 k values plus 8 halves of padding (keeps rows 16-byte aligned).
+const uint LD = 40u;
+shared float16_t As[128 * LD];
+shared float16_t Bs[128 * LD];
+// One 16x16 block per subgroup at a time for the epilogue (up to 8 subgroups).
+shared float Cs[8 * 256];
+
+// A: lane loads row tid / 2, k 16 * (tid & 1) .. +16 (four vec4).
+// B: rows tid / 4 and tid / 4 + 64, k 8 * (tid & 3) .. +8 (one uvec2 of
+// 8 int8 values each); lane (tid & 3) == 0 loads the block's f16 scale
+// and broadcasts it across the 4 lanes of that row.
+void load_tile(uint m0, uint n0, uint k0, uint kend, out vec4 a[4], out uvec2 b[2], out float bs[2]) {
+    uint tid = gl_LocalInvocationID.x;
+    uint gm = m0 + (tid >> 1u);
+    uint gk = k0 + 16u * (tid & 1u);
+    F4Buf A = F4Buf(p.a);
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        a[q] = (gm < p.M && gk + 4u * q < kend) ? A.v[(gm * p.lda + gk + 4u * q) >> 2u] : vec4(0.0);
+    }
+    uint bk = k0 + 8u * (tid & 3u);
+    U2Buf B = U2Buf(p.b);
+    [[unroll]] for (uint r = 0u; r < 2u; r++) {
+        uint gn = n0 + (tid >> 2u) + 64u * r;
+        bool live = gn < p.N && bk < kend;
+        b[r] = live ? B.v[(gn * p.ldb + bk) >> 3u] : uvec2(0u);
+        float s = (live && (tid & 3u) == 0u) ? q8_scale(p.bscale, gn * p.ldb + k0) : 0.0;
+        bs[r] = subgroupClusteredAdd(s, 4u);
+    }
+}
+
+void store_tile(vec4 a[4], uvec2 bb[2], float bs[2]) {
+    uint tid = gl_LocalInvocationID.x;
+    uint ra = (tid >> 1u) * LD + 16u * (tid & 1u);
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) As[ra + 4u * q + e] = float16_t(a[q][e]);
+    }
+    [[unroll]] for (uint r = 0u; r < 2u; r++) {
+        int s0 = int(bb[r].x);
+        int s1 = int(bb[r].y);
+        float d = bs[r];
+        uint rb = ((tid >> 2u) + 64u * r) * LD + 8u * (tid & 3u);
+        Bs[rb]      = float16_t(float(bitfieldExtract(s0,  0, 8)) * d);
+        Bs[rb + 1u] = float16_t(float(bitfieldExtract(s0,  8, 8)) * d);
+        Bs[rb + 2u] = float16_t(float(bitfieldExtract(s0, 16, 8)) * d);
+        Bs[rb + 3u] = float16_t(float(bitfieldExtract(s0, 24, 8)) * d);
+        Bs[rb + 4u] = float16_t(float(bitfieldExtract(s1,  0, 8)) * d);
+        Bs[rb + 5u] = float16_t(float(bitfieldExtract(s1,  8, 8)) * d);
+        Bs[rb + 6u] = float16_t(float(bitfieldExtract(s1, 16, 8)) * d);
+        Bs[rb + 7u] = float16_t(float(bitfieldExtract(s1, 24, 8)) * d);
+    }
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.y * 128u;
+    uint n0 = gl_WorkGroupID.x * 128u;
+    uint sg = gl_SubgroupID;
+    uint nb = 8u / gl_NumSubgroups;
+    uint band0 = sg * nb;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][8];
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        [[unroll]] for (uint j = 0u; j < 8u; j++) acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    uint kbeg = gl_WorkGroupID.z * p.kchunk;
+    uint kend = min(p.K, kbeg + p.kchunk);
+    vec4 a[4];
+    uvec2 b[2];
+    float bs[2];
+    load_tile(m0, n0, kbeg, kend, a, b, bs);
+    for (uint k0 = kbeg; k0 < kend; k0 += 32u) {
+        barrier();
+        store_tile(a, b, bs);
+        barrier();
+        if (k0 + 32u < kend) load_tile(m0, n0, k0 + 32u, kend, a, b, bs);
+        [[unroll]] for (uint kk = 0u; kk < 32u; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[8];
+            [[unroll]] for (uint j = 0u; j < 8u; j++) coopMatLoad(mb[j], Bs, j * 16u * LD + kk, LD, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                if (i < nb) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+                    coopMatLoad(ma, As, (band0 + i) * 16u * LD + kk, LD, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) acc[i][j] = coopMatMulAdd(ma, mb[j], acc[i][j]);
+                }
+            }
+        }
+    }
+    FBuf C = FBuf(p.c);
+    bool split = gl_NumWorkGroups.z > 1u;
+    uint act = (p.flags >> 1u) & 3u;
+    uint lane = gl_SubgroupInvocationID;
+    uint cs0 = sg * 256u;
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        if (i < nb) {
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                coopMatStore(acc[i][j], Cs, cs0, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                for (uint x = lane; x < 256u; x += gl_SubgroupSize) {
+                    uint gm = m0 + (band0 + i) * 16u + (x >> 4u);
+                    uint gn = n0 + j * 16u + (x & 15u);
+                    if (gm >= p.M || gn >= p.N) continue;
+                    float v = Cs[cs0 + x];
+                    if (split) {
+                        C.v[gl_WorkGroupID.z * p.M * p.N + gm * p.N + gn] = v;
+                        continue;
+                    }
+                    if ((p.flags & 1u) != 0u) v += FBuf(p.bias).v[gn];
+                    if ((p.flags & 16u) != 0u) v = v / (1.0 + exp(-(((v * v) * 0.044715 + 1.0) * v) * 1.5957691));
+                    else if (act == 1u) v = max(v, 0.0);
+                    else if (act == 2u) v = silu(v);
+                    else if (act == 3u) v = sigm(v);
+                    uint at = gm * p.ldc + gn;
+                    if ((p.flags & 8u) != 0u) C.v[at] += p.alpha * v;
+                    else C.v[at] = v;
+                }
+                subgroupBarrier();
+            }
+        }
+    }
+}

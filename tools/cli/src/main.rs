@@ -120,10 +120,12 @@ fn cpu_outputs(ks: &'static voxasr::kernels::KernelSet, threads: usize) -> Resul
     selftest::run(&mut ops, &tw).map_err(|e| e.to_string())
 }
 
-/// The selftest cases on a GPU, and with `f32_kernels` without its int8
-/// kernels (K-quant activations then quantized per 32, as those do).
-/// Also returns whether int8 kernels ran the 17-row-and-up products.
-fn gpu_outputs(rt: &Runtime, index: u32, f32_kernels: bool) -> Result<(Outputs, bool), String> {
+/// The selftest cases on a GPU, and with `f32_kernels` without its int8 or
+/// cooperative-matrix kernels (K-quant activations then quantized per 32, as
+/// those do). Also returns whether int8 kernels ran the 17-row-and-up
+/// products, and the minimum row count where cooperative-matrix kernels took
+/// over Q8_0/Q4_K products (if active).
+fn gpu_outputs(rt: &Runtime, index: u32, f32_kernels: bool) -> Result<(Outputs, bool, Option<usize>), String> {
     let inst = voxasr::vk::Instance::new()?;
     let _ = rt;
     let ctx = voxasr::vk::DeviceCtx::open(inst, index)?;
@@ -134,7 +136,8 @@ fn gpu_outputs(rt: &Runtime, index: u32, f32_kernels: bool) -> Result<(Outputs, 
         ops.use_f32_kernels();
     }
     let int8 = ops.int8_rows(17);
-    Ok((selftest::run(&mut ops, &tw).map_err(|e| e.to_string())?, int8))
+    let cm_m = ops.coopmat_min_rows();
+    Ok((selftest::run(&mut ops, &tw).map_err(|e| e.to_string())?, int8, cm_m))
 }
 
 /// Rows of a "matmul <type> ... m=N" case.
@@ -158,10 +161,24 @@ fn report(name: &str, reference: &Outputs, other: &Outputs) -> bool {
 /// value's rounding), so its Q8_0 output is checked against the reference's
 /// quantized product at a tighter bound than the case's own: within the
 /// quantization step of a rare tipped value.
-fn report_q8_dequantized(reference: &Outputs, gpu: &Outputs) -> bool {
+fn report_q8_dequantized(reference: &Outputs, gpu: &Outputs, cm_m: Option<usize>) -> bool {
     let mut ok = true;
     for (name, rv, _) in reference.iter().filter(|c| c.0.starts_with("matmul q8_0 m=")) {
         let Some(g) = gpu.iter().find(|c| &c.0 == name) else { continue };
+        let rows = case_rows(name);
+        if cm_m.is_some_and(|m| rows >= m) {
+            // Cooperative-matrix Q8_0 keeps activations in f16 (more accurate
+            // than the CPU's 8-bit activation path): compare against the
+            // exact dequantized f32 product.
+            let deq_name = name.replace("matmul q8_0 ", "matmul q8_0 dequantized ");
+            if let Some(d) = reference.iter().find(|c| c.0 == deq_name) {
+                let err = selftest::rel_err(&d.1, &g.1);
+                let pass = err <= 1e-3;
+                ok &= pass;
+                println!("  {:<34} max rel err {:.2e}  {}", format!("{} (coopmat vs f32)", name), err, if pass { "ok" } else { "FAIL" });
+            }
+            continue;
+        }
         let err = selftest::rel_err(rv, &g.1);
         let pass = err <= 1e-3;
         ok &= pass;
@@ -186,17 +203,22 @@ fn selftest_all(rt: &Runtime, choice: &Choice, threads: usize) {
     if *choice != Choice::Cpu {
         match rt.select(&if *choice == Choice::Auto { Choice::Vulkan(None) } else { choice.clone() }) {
             Ok(Selected::Vulkan(d)) => {
-                let (out, int8) = gpu_outputs(rt, d.index, false).unwrap_or_else(|e| die(e));
+                let (out, int8, cm_m) = gpu_outputs(rt, d.index, false).unwrap_or_else(|e| die(e));
                 // The int8 kernels quantize Q4_K products' activations per 32
                 // (as ggml's integer paths do), the reference per 256 (Q8_K):
                 // checked against the GPU's f32 kernels with the same
                 // quantization, tightly, and against the reference within a
-                // quantization step.
+                // quantization step. Rows handled by cooperative-matrix
+                // kernels keep activations in f16 and are checked against the
+                // exact dequantized f32 product.
                 let mut reference = reference.clone();
                 if int8 {
-                    let (f32k, _) = gpu_outputs(rt, d.index, true).unwrap_or_else(|e| die(e));
+                    let (f32k, _, _) = gpu_outputs(rt, d.index, true).unwrap_or_else(|e| die(e));
                     println!("vulkan:{} int8 kernels vs its f32 kernels (activations per 32):", d.index);
-                    for (name, v, _) in out.iter().filter(|c| (c.0.starts_with("matmul q4_k m=") || c.0.starts_with("matmul q8_0 m=")) && case_rows(&c.0) >= 17) {
+                    for (name, v, _) in out.iter().filter(|c| {
+                        let r = case_rows(&c.0);
+                        (c.0.starts_with("matmul q4_k m=") || c.0.starts_with("matmul q8_0 m=")) && r >= 17 && cm_m.is_none_or(|m| r < m)
+                    }) {
                         let Some(f) = f32k.iter().find(|c| &c.0 == name) else { continue };
                         let err = selftest::rel_err(&f.1, v);
                         let pass = err <= 1e-5;
@@ -207,8 +229,24 @@ fn selftest_all(rt: &Runtime, choice: &Choice, threads: usize) {
                         c.2 = 2e-2;
                     }
                 }
+                if let Some(m) = cm_m {
+                    println!("vulkan:{} coopmat quantized vs exact dequantized f32:", d.index);
+                    for (name, v, _) in out.iter().filter(|c| (c.0.starts_with("matmul q4_k m=") || c.0.starts_with("matmul q8_0 m=")) && case_rows(&c.0) >= m) {
+                        let deq_name = name.replace("matmul q4_k ", "matmul q4_k dequantized ").replace("matmul q8_0 ", "matmul q8_0 dequantized ");
+                        let Some(r) = reference.iter().find(|c| c.0 == deq_name) else { continue };
+                        let err = selftest::rel_err(&r.1, v);
+                        let pass = err <= 1e-3;
+                        ok &= pass;
+                        println!("  {:<34} max rel err {:.2e}  {}", name, err, if pass { "ok" } else { "FAIL" });
+                    }
+                    // Cooperative-matrix Q4_K keeps activations in f16 rather than Q8_K
+                    // (checked tightly above against exact dequantized f32).
+                    for c in reference.iter_mut().filter(|c| c.0.starts_with("matmul q4_k m=") && case_rows(&c.0) >= m) {
+                        c.2 = 2e-2;
+                    }
+                }
                 ok &= report(&format!("vulkan:{} ({})", d.index, d.name), &reference, &out);
-                ok &= report_q8_dequantized(&reference, &out);
+                ok &= report_q8_dequantized(&reference, &out, cm_m);
             }
             _ => {
                 if *choice != Choice::Auto {

@@ -29,12 +29,12 @@ use voxasr_core::ops::EngineError;
 pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
 /// Kernels on cooperative matrices (f16 x f16 -> f32, 16x16x16, subgroup
 /// scope; built only when the device has them).
-pub const COOPMAT_KERNELS: [u32; 1] = [60];
+pub const COOPMAT_KERNELS: [u32; 3] = [60, 61, 62];
 
 // The profiler keeps per-kernel sums in arrays of 64.
 const _: () = assert!(KERNEL_NAMES.len() <= 64);
 
-pub const KERNEL_NAMES: [&str; 61] = [
+pub const KERNEL_NAMES: [&str; 63] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -96,9 +96,11 @@ pub const KERNEL_NAMES: [&str; 61] = [
     "attention_rows64",
     "gemv1_f16",
     "gemm_cm_f16",
+    "gemm_cm_q8",
+    "gemm_cm_q4k",
 ];
 
-const SPIRV: [&[u8]; 61] = [
+const SPIRV: [&[u8]; 63] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -160,6 +162,8 @@ const SPIRV: [&[u8]; 61] = [
     include_bytes!("../spv/attention_rows64.spv"),
     include_bytes!("../spv/gemv1_f16.spv"),
     include_bytes!("../spv/gemm_cm_f16.spv"),
+    include_bytes!("../spv/gemm_cm_q8.spv"),
+    include_bytes!("../spv/gemm_cm_q4k.spv"),
 ];
 
 /// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.
@@ -389,6 +393,7 @@ pub struct DeviceCtx {
     submits: AtomicU64,
     faults: Vec<(FaultKind, u64)>,
     prof: bool,
+    submit_trace: bool,
     // Last, so it is dropped after the device.
     _instance: Arc<Instance>,
 }
@@ -532,6 +537,7 @@ impl DeviceCtx {
             submits: AtomicU64::new(0),
             faults,
             prof: std::env::var("VOXVK_PROFILE").map(|v| v == "1").unwrap_or(false),
+            submit_trace: std::env::var("VOXVK_SUBMIT_TRACE").map(|v| v == "1").unwrap_or(false),
             _instance: instance,
         }))
     }
@@ -745,6 +751,16 @@ fn prior_rate(kind: u32) -> f64 {
     }
 }
 
+/// Timing and size of one compute submission.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubmitTiming {
+    pub gpu_ns: i64,
+    pub wall_ns: u64,
+    pub dispatches: u64,
+    pub macs: f64,
+    pub timeout_ns: u64,
+}
+
 pub struct Stream {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
@@ -765,6 +781,7 @@ pub struct Stream {
     /// Measured device rate (MAC/ns), the slowest seen on a large batch.
     rate: f64,
     pub last_timeout_ns: u64,
+    pub last_submit: SubmitTiming,
     /// Copies written into staging and not yet submitted (`stage`):
     /// destination buffer and region, and the staging bytes in use.
     staged: Vec<(vk::Buffer, vk::BufferCopy)>,
@@ -806,6 +823,7 @@ impl Stream {
             batch_dispatches: 0,
             rate: prior_rate(ctx.desc.kind),
             last_timeout_ns: 0,
+            last_submit: SubmitTiming::default(),
             staged: Vec::new(),
             staged_at: 0,
             ctx: ctx.clone(),
@@ -830,6 +848,14 @@ impl Stream {
 
     pub fn recording(&self) -> bool {
         self.recording
+    }
+
+    pub fn batch_macs(&self) -> f64 {
+        self.batch_macs
+    }
+
+    pub fn batch_dispatches(&self) -> u64 {
+        self.batch_dispatches
     }
 
     pub fn profiling(&self) -> bool {
@@ -1117,6 +1143,7 @@ impl Stream {
     /// nanoseconds (0 when the queue has no timestamps).
     pub fn submit(&mut self) -> Result<i64, EngineError> {
         if !self.recording {
+            self.last_submit = SubmitTiming::default();
             return Ok(0);
         }
         self.recording = false;
@@ -1133,6 +1160,7 @@ impl Stream {
             self.ctx.mark_lost();
             return Err(EngineError::DeviceLost);
         }
+        let wall0 = std::time::Instant::now();
         self.submit_raw(self.cmd)?;
         if fault == Some(FaultKind::FenceTimeout) {
             // Report a timeout whatever the fence says; drops then wait for
@@ -1145,6 +1173,7 @@ impl Stream {
         let timeout = self.timeout_ns();
         self.last_timeout_ns = timeout;
         self.wait(timeout)?;
+        let wall_ns = wall0.elapsed().as_nanos() as u64;
         if self.profiling() && !self.prof_kernels.is_empty() {
             let n = self.prof_kernels.len() + 1;
             let mut ts = vec![0u64; n];
@@ -1169,6 +1198,25 @@ impl Stream {
             if r < self.rate {
                 self.rate = r;
             }
+        }
+        self.last_submit = SubmitTiming {
+            gpu_ns: ns,
+            wall_ns,
+            dispatches: self.batch_dispatches,
+            macs: self.batch_macs,
+            timeout_ns: timeout,
+        };
+        if self.ctx.submit_trace {
+            let seq = self.ctx.submits.load(Ordering::Relaxed);
+            eprintln!(
+                "submit #{}: gpu {:.2} ms wall {:.2} ms dispatches {} macs {:.2}G timeout {:.2} s",
+                seq,
+                ns as f64 / 1e6,
+                wall_ns as f64 / 1e6,
+                self.batch_dispatches,
+                self.batch_macs / 1e9,
+                timeout as f64 / 1e9
+            );
         }
         Ok(ns)
     }

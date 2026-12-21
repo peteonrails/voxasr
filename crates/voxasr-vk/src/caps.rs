@@ -43,7 +43,7 @@ use std::sync::OnceLock;
 /// is what runs a long head-width-64 attention (Whisper's 1500 frames) when
 /// the plain flash attention is left out, and it needs no more workgroup
 /// memory than other required kernels.
-pub const OPTIONAL: [&str; 14] = [
+pub const OPTIONAL: [&str; 16] = [
     "gemm_big4",
     "gemm_big8",
     "gemm_big4_q8",
@@ -57,6 +57,8 @@ pub const OPTIONAL: [&str; 14] = [
     "gemm_big4_q8i",
     "gemm_big4_q4ki",
     "gemm_cm_f16",
+    "gemm_cm_q8",
+    "gemm_cm_q4k",
     "gemv1_f16",
 ];
 
@@ -581,12 +583,12 @@ mod tests {
         c.int_dot = false;
         assert!(c.missing().is_none());
         assert!(!c.kernels().unwrap()[49]);
-        // No cooperative matrices (turnip): only their GEMM drops out.
+        // No cooperative matrices (turnip): only their GEMMs drop out.
         let mut c = full.clone();
         c.coopmat = false;
         assert!(c.missing().is_none());
         let k = c.kernels().unwrap();
         let off: Vec<&str> = crate::ctx::KERNEL_NAMES.iter().zip(&k).filter(|(_, &u)| !u).map(|(n, _)| *n).collect();
-        assert_eq!(off, ["gemm_cm_f16"]);
+        assert_eq!(off, ["gemm_cm_f16", "gemm_cm_q8", "gemm_cm_q4k"]);
     }
 }

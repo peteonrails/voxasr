@@ -1,6 +1,9 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #define B_Q4K 1
 #include "common.glsl"
 // Large-M Q4_K GEMM on packed int8 dot products: as gemm_big4_q8i, with B
@@ -26,18 +29,25 @@ layout(push_constant) uniform P {
 shared uint As[8][128];
 shared uint Bs[8][64];
 shared float sa[128];
+shared float asum_s[128];
 shared float sb[64];
 shared float sm[64];
 
 // Thread tid loads A row tid >> 1 (words 4 * (tid & 1)..), B row (tid >> 1)
 // for tid < 128 (same words), and one scale: A's for tid < 128, B's for
-// 128 <= tid < 192.
-void load_tile(uint m0, uint n0, uint k0, out uvec4 a, out uvec4 b, out float s, out float smn) {
+// 128 <= tid < 192. The two lanes loading each A row reduce sum(a_q) once
+// via a 2-wide clustered add so the inner loop never recomputes it.
+void load_tile(uint m0, uint n0, uint k0, out uvec4 a, out uvec4 b, out float s, out float smn, out float asum_row) {
     uint tid = gl_LocalInvocationID.x;
     uint row = tid >> 1u;
-    uint w = 4u * (tid & 1u);
     uint gm = m0 + row;
     a = gm < p.M ? U4Buf(p.a).v[(gm * p.K + k0) / 16u + (tid & 1u)] : uvec4(0u);
+    int ah = 0;
+    ah = dotPacked4x8AccSatEXT(int(a.x), 0x01010101, ah);
+    ah = dotPacked4x8AccSatEXT(int(a.y), 0x01010101, ah);
+    ah = dotPacked4x8AccSatEXT(int(a.z), 0x01010101, ah);
+    ah = dotPacked4x8AccSatEXT(int(a.w), 0x01010101, ah);
+    asum_row = float(subgroupClusteredAdd(ah, 2u));
     b = uvec4(0u);
     uint gn = n0 + row;
     if (tid < 128u && gn < p.N) {
@@ -59,13 +69,20 @@ void load_tile(uint m0, uint n0, uint k0, out uvec4 a, out uvec4 b, out float s,
             uint w0 = (idx >> 8u) * 36u;
             uint j = (idx & 255u) >> 5u;
             vec2 dm = unpackHalf2x16(B.v[w0]);
+            uint s1 = B.v[w0 + 1u];
+            uint s2 = B.v[w0 + 2u];
             uint sc, mn;
             if (j < 4u) {
-                sc = q4k_byte(B, w0 + 1u, j) & 63u;
-                mn = q4k_byte(B, w0 + 1u, j + 4u) & 63u;
+                sc = (s1 >> (8u * j)) & 63u;
+                mn = (s2 >> (8u * j)) & 63u;
             } else {
-                sc = (q4k_byte(B, w0 + 1u, j + 4u) & 15u) | ((q4k_byte(B, w0 + 1u, j - 4u) >> 6u) << 4u);
-                mn = (q4k_byte(B, w0 + 1u, j + 4u) >> 4u) | ((q4k_byte(B, w0 + 1u, j) >> 6u) << 4u);
+                uint s3 = B.v[w0 + 3u];
+                uint k4 = j - 4u;
+                uint b_hi = (s3 >> (8u * k4)) & 255u;
+                uint b_s1 = (s1 >> (8u * k4)) & 255u;
+                uint b_s2 = (s2 >> (8u * k4)) & 255u;
+                sc = (b_hi & 15u) | ((b_s1 >> 6u) << 4u);
+                mn = (b_hi >> 4u) | ((b_s2 >> 6u) << 4u);
             }
             s = dm.x * float(sc);
             smn = dm.y * float(mn);
@@ -73,11 +90,12 @@ void load_tile(uint m0, uint n0, uint k0, out uvec4 a, out uvec4 b, out float s,
     }
 }
 
-void store_tile(uvec4 a, uvec4 b, float s, float smn) {
+void store_tile(uvec4 a, uvec4 b, float s, float smn, float asum_row) {
     uint tid = gl_LocalInvocationID.x;
     uint row = tid >> 1u;
     uint w = 4u * (tid & 1u);
     for (uint e = 0u; e < 4u; e++) As[w + e][row] = a[e];
+    if ((tid & 1u) == 0u) asum_s[row] = asum_row;
     if (tid < 128u) {
         for (uint e = 0u; e < 4u; e++) Bs[w + e][row] = b[e];
         sa[tid] = s;
@@ -100,13 +118,13 @@ void main() {
     uint kbeg = gl_WorkGroupID.z * p.kchunk;
     uint kend = min(p.K, kbeg + p.kchunk);
     uvec4 a, b;
-    float s, smn;
-    load_tile(m0, n0, kbeg, a, b, s, smn);
+    float s, smn, asum_row;
+    load_tile(m0, n0, kbeg, a, b, s, smn, asum_row);
     for (uint k0 = kbeg; k0 < kend; k0 += 32u) {
         barrier();
-        store_tile(a, b, s, smn);
+        store_tile(a, b, s, smn, asum_row);
         barrier();
-        if (k0 + 32u < kend) load_tile(m0, n0, k0 + 32u, a, b, s, smn);
+        if (k0 + 32u < kend) load_tile(m0, n0, k0 + 32u, a, b, s, smn, asum_row);
         int isum[8][4];
         [[unroll]] for (uint i = 0u; i < 8u; i++) {
             [[unroll]] for (uint j = 0u; j < 4u; j++) isum[i][j] = 0;
@@ -121,9 +139,7 @@ void main() {
         }
         [[unroll]] for (uint i = 0u; i < 8u; i++) {
             float ai = sa[8u * ty + i];
-            int asum = 0;
-            [[unroll]] for (uint w = 0u; w < 8u; w++) asum = dotPacked4x8AccSatEXT(int(As[w][8u * ty + i]), 0x01010101, asum);
-            float am = -ai * float(asum);
+            float am = -ai * asum_s[8u * ty + i];
             [[unroll]] for (uint j = 0u; j < 4u; j++) {
                 acc[i][j] = fma(float(isum[i][j]), ai * sb[4u * tx + j], acc[i][j]);
                 acc[i][j] = fma(am, sm[4u * tx + j], acc[i][j]);

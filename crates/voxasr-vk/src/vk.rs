@@ -75,6 +75,8 @@ const K_IM2COL3: u32 = 57;
 const K_ATTENTION_ROWS64: u32 = 58;
 const K_GEMV1_F16: u32 = 59;
 const K_GEMM_CM_F16: u32 = 60;
+const K_GEMM_CM_Q8: u32 = 61;
+const K_GEMM_CM_Q4K: u32 = 62;
 /// Longest K the one-row F16 product takes (its shared activation row).
 const GEMV1_F16_MAX_K: usize = 5120;
 /// Most keys `mha` takes (its score array).
@@ -421,6 +423,13 @@ pub struct VkOps {
     error: Option<EngineError>,
     pub gpu_ns: i64,
     pub dispatches: usize,
+    pub submits: usize,
+    pub max_submit_gpu_ns: i64,
+    pub max_submit_wall_ns: u64,
+    pub max_submit_dispatches: u64,
+    /// Split command buffers once accumulated MACs reach this budget (0 = no
+    /// auto-split; VOXVK_SUBMIT_GMAC in GMACs).
+    max_submit_macs: f64,
     big_m: usize,
     big_tn: usize,
     small_target: usize,
@@ -430,9 +439,13 @@ pub struct VkOps {
     /// One-row F16 products on `gemv1_f16` (off unless a model asks:
     /// `prefer_gemv1_f16`; VOXVK_GEMV1_F16 overrides).
     gemv1_f16: bool,
-    /// Large-M F16 products on cooperative matrices (`gemm_cm_f16`; off
-    /// unless a model asks: `prefer_coopmat`; VOXVK_COOPMAT_F16 overrides).
+    /// Large-M F16, Q8_0 and Q4_K products on cooperative matrices when the
+    /// device has them (VOXVK_COOPMAT_F16=0 turns them off).
     coopmat_f16: bool,
+    /// Minimum M rows for cooperative-matrix GEMMs (VOXVK_CM_M).
+    cm_m: usize,
+    /// Target workgroups for cooperative-matrix split-K (VOXVK_CM_TARGET).
+    cm_target: usize,
     /// How K-quant products quantize their activations: 0 not at all, 1 as
     /// Q8_0 (blocks of 32), 2 as Q8_K (blocks of 256, the default).
     kq_act: u32,
@@ -455,12 +468,19 @@ impl VkOps {
             error: None,
             gpu_ns: 0,
             dispatches: 0,
+            submits: 0,
+            max_submit_gpu_ns: 0,
+            max_submit_wall_ns: 0,
+            max_submit_dispatches: 0,
+            max_submit_macs: (env_usize("VOXVK_SUBMIT_GMAC", 64) as f64) * 1e9,
             big_m: env_usize("VOXASR_BIG_M", 128),
             big_tn: env_usize("VOXASR_BIG_TN", 4),
             small_target: env_usize("VOXASR_SMALL_TARGET", 256),
             rows64_t: env_usize("VOXVK_ROWS64_T", ATT_PLAIN_MAX_T + 1),
             gemv1_f16: env_usize("VOXVK_GEMV1_F16", 0) != 0,
-            coopmat_f16: env_usize("VOXVK_COOPMAT_F16", 0) != 0,
+            coopmat_f16: env_usize("VOXVK_COOPMAT_F16", 1) != 0,
+            cm_m: env_usize("VOXVK_CM_M", 128),
+            cm_target: env_usize("VOXVK_CM_TARGET", 320),
             int8_m: env_usize("VOXASR_VK_INT8_M", 17),
             kq_act: match std::env::var("VOXASR_VK_KQ_ACT").as_deref() {
                 Ok("none") => 0,
@@ -479,10 +499,21 @@ impl VkOps {
         self.ctx.int_dot && self.ctx.has(K_GEMM_BIG4_Q8I) && self.ctx.has(K_QUANT_Q8I) && rows >= self.int8_m
     }
 
-    /// Checks: no int8 kernels, and K-quant activations quantized per 32 as
-    /// the int8 kernels do, so their results can be compared with these.
+    /// Minimum rows for cooperative-matrix Q8_0/Q4_K products, if active.
+    pub fn coopmat_min_rows(&self) -> Option<usize> {
+        if self.coopmat_f16 && self.ctx.coopmat && self.ctx.has(K_GEMM_CM_Q8) && self.ctx.has(K_GEMM_CM_Q4K) {
+            Some(self.cm_m)
+        } else {
+            None
+        }
+    }
+
+    /// Checks: no int8 or cooperative-matrix kernels, and K-quant activations
+    /// quantized per 32 as the int8 kernels do, so their results can be
+    /// compared with these.
     pub fn use_f32_kernels(&mut self) {
         self.int8_m = usize::MAX;
+        self.coopmat_f16 = false;
         self.kq_act = 1;
     }
 
@@ -511,9 +542,10 @@ impl VkOps {
         }
     }
 
-    /// The cooperative-matrix product (see `prefer_coopmat`): one pass, no
-    /// split, any activation in its epilogue.
-    fn matmul_cm(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
+    /// Cooperative-matrix product for F16, Q8_0 or Q4_K weights: split-K
+    /// when the output grid is small, any activation (including GELU) in the
+    /// epilogue.
+    fn matmul_cm(&mut self, kernel: u32, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
         let (n, k) = (w.rows, w.cols);
         if !voxasr_core::extents::gemm_fits(x.len, out.len, m, k, n) {
             self.keep(Err(EngineError::Failed(format!("matmul: bad shape m={} k={} n={}", m, k, n))));
@@ -526,10 +558,37 @@ impl VkOps {
             Act::Sigmoid => 6,
             Act::Gelu => 16,
         };
+        let groups = ceil_div(n, 128) as usize * ceil_div(m, 128) as usize;
+        let mut splits = 1usize;
+        if groups < self.cm_target && k >= 512 {
+            splits = ((self.cm_target + groups - 1) / groups).min(k / 256).max(1);
+        }
+        let kchunk = ((k + splits - 1) / splits + 31) / 32 * 32;
+        let splits = (k + kchunk - 1) / kchunk;
+        let mut out_addr = self.baddr(out);
+        if splits > 1 {
+            let need = (splits * m * n * 4) as u64;
+            if self.scratch.as_ref().map(|s| s.size < need).unwrap_or(true) {
+                if self.stream.recording() {
+                    if let Err(e) = self.flush() {
+                        self.keep(Err(e));
+                        return;
+                    }
+                }
+                match self.ctx.buffer(need, false) {
+                    Ok(b) => self.scratch = Some(b),
+                    Err(e) => {
+                        self.keep(Err(e));
+                        return;
+                    }
+                }
+            }
+            out_addr = self.scratch.as_ref().map(|s| s.addr).unwrap_or(0);
+        }
         let mut p: Vec<u32> = Vec::with_capacity(20);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.waddr(w));
-        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, out_addr);
         match bias {
             Some(b) => {
                 flags |= 1;
@@ -540,11 +599,30 @@ impl VkOps {
         if accumulate != 0.0 {
             flags |= 8;
         }
-        for v in [m, n, k, flags as usize, k, k, n, k] {
+        for v in [m, n, k, flags as usize, k, k, n, kchunk] {
             p.push(v as u32);
         }
         p.push(accumulate.to_bits());
-        self.dispatch(K_GEMM_CM_F16, &p, ceil_div(n, 128), ceil_div(m, 128), 1, (m * n * k) as f64);
+        if kernel != K_GEMM_CM_F16 {
+            p.push(0);
+            let sa = self.wscale(w);
+            push_addr(&mut p, sa);
+        }
+        self.dispatch(kernel, &p, ceil_div(n, 128), ceil_div(m, 128), splits as u32, (m * n * k) as f64);
+        if splits > 1 {
+            let mut r: Vec<u32> = Vec::with_capacity(12);
+            push_addr(&mut r, out_addr);
+            push_addr(&mut r, self.baddr(out));
+            r.push(p[6]);
+            r.push(p[7]);
+            r.push(m as u32);
+            r.push(n as u32);
+            r.push(splits as u32);
+            r.push(flags);
+            r.push(n as u32);
+            r.push(accumulate.to_bits());
+            self.dispatch(K_GEMM_REDUCE, &r, ceil_div(m * n, 256), 1, 1, (m * n * splits) as f64);
+        }
     }
 
     /// Run head-width-64 attention from `t` frames on on `attention_rows64`.
@@ -621,6 +699,10 @@ impl VkOps {
         let r = self.stream.dispatch(kernel, push, [gx, gy, gz], macs);
         self.keep(r);
         self.dispatches += 1;
+        if self.error.is_none() && self.max_submit_macs > 0.0 && self.stream.batch_macs() >= self.max_submit_macs {
+            let r = self.flush();
+            self.keep(r);
+        }
     }
 
     /// Fail with the kept error, if any.
@@ -834,8 +916,16 @@ impl Ops for VkOps {
             self.dispatch(K_GEMV1_F16, &p, ceil_div(w.rows, 8), 1, 1, (w.rows * w.cols) as f64);
             return;
         }
-        if self.coopmat_f16 && self.ctx.coopmat && w.dtype == DType::F16 && m >= self.big_m && w.cols.is_multiple_of(8) && self.baddr(x).is_multiple_of(16) {
-            return self.matmul_cm(x, w, bias, out, m, act, accumulate);
+        if self.coopmat_f16 && self.ctx.coopmat && m >= self.cm_m && self.baddr(x).is_multiple_of(16) {
+            let cm = match w.dtype {
+                DType::F16 if w.cols.is_multiple_of(8) => Some(K_GEMM_CM_F16),
+                DType::Q8_0 if w.cols.is_multiple_of(32) => Some(K_GEMM_CM_Q8),
+                DType::Q4K if w.cols.is_multiple_of(256) => Some(K_GEMM_CM_Q4K),
+                _ => None,
+            };
+            if let Some(k_cm) = cm.filter(|&k_cm| self.ctx.has(k_cm)) {
+                return self.matmul_cm(k_cm, x, w, bias, out, m, act, accumulate);
+            }
         }
         // GELU is a pass of its own after the product (the GEMM epilogues
         // carry two bits of activation).
@@ -1461,12 +1551,31 @@ impl Ops for VkOps {
     fn flush(&mut self) -> Result<(), EngineError> {
         self.take_error()?;
         let ns = self.stream.submit()?;
-        self.gpu_ns += ns;
+        let st = self.stream.last_submit;
+        if st.dispatches > 0 {
+            self.gpu_ns += ns;
+            self.submits += 1;
+            if st.gpu_ns > self.max_submit_gpu_ns {
+                self.max_submit_gpu_ns = st.gpu_ns;
+            }
+            if st.wall_ns > self.max_submit_wall_ns {
+                self.max_submit_wall_ns = st.wall_ns;
+                self.max_submit_dispatches = st.dispatches;
+            }
+        }
         Ok(())
     }
 
     fn take_profile(&mut self) -> String {
-        let mut s = format!("  gpu {:.2} ms over {} dispatches\n", (self.gpu_ns as f64) / 1e6, self.dispatches);
+        let mut s = format!(
+            "  gpu {:.2} ms over {} dispatches ({} submits, max submit {:.2} ms gpu / {:.2} ms wall, {} dispatches)\n",
+            (self.gpu_ns as f64) / 1e6,
+            self.dispatches,
+            self.submits,
+            (self.max_submit_gpu_ns as f64) / 1e6,
+            (self.max_submit_wall_ns as f64) / 1e6,
+            self.max_submit_dispatches,
+        );
         if let Some((ns, calls)) = self.stream.take_kernel_times() {
             for (k, name) in KERNEL_NAMES.iter().enumerate() {
                 if calls[k] > 0 {
@@ -1476,6 +1585,10 @@ impl Ops for VkOps {
         }
         self.gpu_ns = 0;
         self.dispatches = 0;
+        self.submits = 0;
+        self.max_submit_gpu_ns = 0;
+        self.max_submit_wall_ns = 0;
+        self.max_submit_dispatches = 0;
         s
     }
 }

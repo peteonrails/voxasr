@@ -237,9 +237,11 @@ impl Instance {
                 vk::PhysicalDeviceType::CPU => 4,
                 _ => 0,
             };
-            let missing = crate::caps::Caps::probe(&self._entry, &self.raw, pd).missing();
+            let caps = crate::caps::Caps::probe(&self._entry, &self.raw, pd);
+            let missing = caps.missing();
             out.push(DeviceDesc {
                 missing,
+                int_dot_accel: caps.int_dot_accel,
                 index: index as u32,
                 name,
                 kind,
@@ -339,6 +341,8 @@ pub struct DeviceDesc {
     /// Why voxasr cannot run on this device (see `caps`), if it cannot:
     /// `auto` skips it.
     pub missing: Option<String>,
+    /// Packed 4x8-bit signed integer dot products are hardware-accelerated.
+    pub int_dot_accel: bool,
 }
 
 // ---------------------------------------------------------------- faults

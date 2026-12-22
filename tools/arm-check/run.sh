@@ -100,7 +100,7 @@ fi
 } | tee "$RES/sys/identity.txt"
 SETS=$(sed -n 's/^cpu kernel sets: \(.*\) (using.*/\1/p' "$RES/sys/list-devices.txt" | tr -d ',')
 ARM_SETS=$(for s in $SETS; do [ "$s" != portable ] && echo "$s"; done)
-VK=0; grep -q '^auto -> vulkan' "$RES/sys/list-devices.txt" && VK=1
+VK=0; grep -q '"usable": true' "$RES/sys/vk-caps.json" && VK=1
 INTDOT_EXT=0; grep -q '"extension": true, "4x8BitPacked' "$RES/sys/vk-caps.json" && INTDOT_EXT=1
 echo "CPU sets to test: $ARM_SETS; usable Vulkan device: $VK; integer dot extension: $INTDOT_EXT"
 

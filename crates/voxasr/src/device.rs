@@ -68,6 +68,14 @@ fn rank(kind: u32) -> u32 {
     }
 }
 
+/// Integrated Qualcomm Adreno GPUs without hardware 4x8-bit int dot products
+/// (e.g. Adreno X1-45 on Snapdragon X, UX3480QA) measured 4-5x slower than the
+/// Oryon CPU's neon-i8mm kernels. Keep `auto` on CPU; explicit `vulkan` still
+/// selects them.
+fn skip_in_auto(d: &DeviceDesc) -> bool {
+    d.vendor == VENDOR_QUALCOMM && d.kind == 1 && !d.int_dot_accel
+}
+
 /// Pick a device from `devs` (the Vulkan devices; empty without a loader).
 pub fn select(choice: &Choice, devs: &[DeviceDesc]) -> Result<Selected, String> {
     match choice {
@@ -83,6 +91,9 @@ pub fn select(choice: &Choice, devs: &[DeviceDesc]) -> Result<Selected, String> 
             let mut best: Option<&DeviceDesc> = None;
             for d in devs {
                 if rank(d.kind) == 0 || d.missing.is_some() {
+                    continue;
+                }
+                if *choice == Choice::Auto && skip_in_auto(d) {
                     continue;
                 }
                 let better = match best {
@@ -114,6 +125,7 @@ pub use voxasr_vk::GgmlFacts;
 const VENDOR_AMD: u32 = 0x1002;
 const VENDOR_INTEL: u32 = 0x8086;
 const VENDOR_NVIDIA: u32 = 0x10de;
+const VENDOR_QUALCOMM: u32 = 0x5143;
 // VkDriverId values.
 const DRIVER_AMD_PROPRIETARY: u32 = 1;
 const DRIVER_AMD_OPEN_SOURCE: u32 = 2;
@@ -229,14 +241,30 @@ mod tests {
             index,
             name: format!("gpu{}", index),
             kind,
-            vendor: 0x5143,
+            vendor: VENDOR_AMD,
             device_id: 0,
             local_bytes: local,
             api: 0,
             driver_version: 0,
             uuid: [0; 16],
             missing: missing.map(String::from),
+            int_dot_accel: true,
         }
+    }
+
+    #[test]
+    fn adreno_without_int_dot_stays_on_cpu_in_auto_but_allows_explicit_vulkan() {
+        let mut adreno = dev(0, 1, 11 << 30, None);
+        adreno.vendor = VENDOR_QUALCOMM;
+        adreno.name = String::from("Adreno X1-45");
+        adreno.int_dot_accel = false;
+        assert!(matches!(select(&Choice::Auto, &[adreno.clone()]), Ok(Selected::Cpu)));
+        assert!(matches!(select(&Choice::Vulkan(None), &[adreno.clone()]), Ok(Selected::Vulkan(d)) if d.index == 0));
+        assert!(matches!(select(&Choice::Vulkan(Some(0)), &[adreno.clone()]), Ok(Selected::Vulkan(d)) if d.index == 0));
+
+        // With hardware int dot (e.g. future X2 / a8xx), auto may pick it.
+        adreno.int_dot_accel = true;
+        assert!(matches!(select(&Choice::Auto, &[adreno]), Ok(Selected::Vulkan(d)) if d.index == 0));
     }
 
     /// A device that lacks what voxasr needs is never picked by `auto`

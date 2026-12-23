@@ -218,6 +218,21 @@ fn tile_q8(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
     unsafe { tile_q8_k(xq.as_ptr(), xd.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
 }
 
+/// Inline `vpdpbusd` wrapper: avoids a stdarch/LLVM intrinsic signature
+/// mismatch on external-LLVM rustc toolchains (e.g. NixOS nixpkgs).
+#[inline]
+#[target_feature(enable = "avx512f,avx512vnni")]
+unsafe fn dpbusd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
+    std::arch::asm!(
+        "vpdpbusd {acc}, {a}, {b}",
+        acc = inout(zmm_reg) acc,
+        a = in(zmm_reg) a,
+        b = in(zmm_reg) b,
+        options(pure, nomem, nostack),
+    );
+    acc
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,avx2")]
 unsafe fn tile_q8_k(xq: *const u8, xd: *const f32, w: *const u8, nb: usize, y: *mut f32) {
     let mut accf = [_mm512_setzero_ps(); 8];
@@ -236,7 +251,7 @@ unsafe fn tile_q8_k(xq: *const u8, xd: *const f32, w: *const u8, nb: usize, y: *
             let wv = _mm512_loadu_si512(blk.add(128 + g * 64) as *const __m512i);
             for j in 0..8 {
                 let xb = _mm512_set1_epi32(std::ptr::read_unaligned(xq.add((b * 8 + j) * 32 + g * 4) as *const i32));
-                acc[j] = _mm512_dpbusd_epi32(acc[j], _mm512_xor_si512(xb, flip), wv);
+                acc[j] = dpbusd_epi32(acc[j], _mm512_xor_si512(xb, flip), wv);
             }
         }
         for j in 0..8 {
@@ -282,8 +297,8 @@ unsafe fn tile_q4k_k<const R: usize>(xq: *const u8, xd: *const f32, xs: *const i
                     let xr = xq.add((b * R + r) * QK_K + 32 * j + 4 * v);
                     let xl = _mm512_set1_epi32(std::ptr::read_unaligned(xr as *const i32));
                     let xh = _mm512_set1_epi32(std::ptr::read_unaligned(xr.add(16) as *const i32));
-                    dot[r] = _mm512_dpbusd_epi32(dot[r], lo, xl);
-                    dot[r] = _mm512_dpbusd_epi32(dot[r], hi, xh);
+                    dot[r] = dpbusd_epi32(dot[r], lo, xl);
+                    dot[r] = dpbusd_epi32(dot[r], hi, xh);
                 }
             }
             let sc = _mm512_cvtepu8_epi32(_mm_loadu_si128(blk.add(128 + j * 16) as *const __m128i));
@@ -328,7 +343,7 @@ unsafe fn tile_q6k_k<const R: usize>(xq: *const u8, xd: *const f32, xs: *const i
                 let wv = _mm512_loadu_si512(blk.add(320 + (j * 4 + v) * 64) as *const __m512i);
                 for r in 0..R {
                     let xr = xq.add((b * R + r) * QK_K + 16 * j + 4 * v);
-                    dot[r] = _mm512_dpbusd_epi32(dot[r], wv, _mm512_set1_epi32(std::ptr::read_unaligned(xr as *const i32)));
+                    dot[r] = dpbusd_epi32(dot[r], wv, _mm512_set1_epi32(std::ptr::read_unaligned(xr as *const i32)));
                 }
             }
             let sc = _mm512_cvtepi8_epi32(_mm_loadu_si128(blk.add(64 + j * 16) as *const __m128i));

@@ -5,11 +5,11 @@ This product includes code translated from the following third-party open-source
 
 - NVIDIA NeMo (https://github.com/NVIDIA/NeMo)
   Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-  Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
+  Licensed under the Apache License, Version 2.0 (see third_party/LICENSE-APACHE).
 
 - SpeechBrain (https://github.com/speechbrain/speechbrain)
   Copyright (c) 2021-2025 SpeechBrain contributors.
-  Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
+  Licensed under the Apache License, Version 2.0 (see third_party/LICENSE-APACHE).
 
 - GigaAM (https://github.com/salute-developers/GigaAM)
   Copyright (c) 2026 Giga.

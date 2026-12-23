@@ -91,7 +91,7 @@ their rows below; the notices are in `NOTICE` and at the end of this file.
 Two sets of files contain logic translated from Apache-2.0 projects. Both
 translations are modified (rewritten in Rust, for a batch of one, with
 deterministic tie-breaking in NeMo's case). Their notices and the
-Apache-2.0 license text ship in `NOTICE` and `LICENSE-APACHE`.
+Apache-2.0 license text ship in `NOTICE` and `third_party/LICENSE-APACHE`.
 
 **NVIDIA NeMo** (https://github.com/NVIDIA/NeMo), for `sortformer.rs`
 (`StreamState`: streaming update, cache compression, scores) and

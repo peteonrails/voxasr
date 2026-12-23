@@ -15,7 +15,9 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+# Dual-licensed under GNU AGPL-3.0-or-later OR a commercial license
+# from Narrowband Games LLC (see LICENSE and LICENSE-COMMERCIAL.md).
+license = "AGPL-3.0-or-later"
 publish = false
 
 [profile.release]

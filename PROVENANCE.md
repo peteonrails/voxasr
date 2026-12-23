@@ -9,10 +9,12 @@ corresponding voxasr code was written. The same holds for transcribe-rt's
 `stt/` and `parakeet/` directories (derived from transcribe.cpp per
 transcribe-rt's NOTICE): they were never opened.
 
-Everything here is MIT, as the repository is, except the parts translated
-from NVIDIA NeMo (Apache-2.0: the Sortformer streaming update and chunk grid)
-and from SpeechBrain (Apache-2.0: `ecapa.rs`). Both are marked in their rows
-below; the notices are at the end.
+Everything here is dual-licensed under GNU AGPL-3.0-or-later OR a
+commercial license (see `LICENSE` and `LICENSE-COMMERCIAL.md`), preserving
+the upstream notices for the parts translated from NVIDIA NeMo
+(Apache-2.0: the Sortformer streaming update and chunk grid), SpeechBrain
+(Apache-2.0: `ecapa.rs`), and the MIT/BSD-2-Clause projects marked in
+their rows below; the notices are in `NOTICE` and at the end of this file.
 
 ## voxasr-core
 
@@ -88,10 +90,8 @@ below; the notices are at the end.
 
 Two sets of files contain logic translated from Apache-2.0 projects. Both
 translations are modified (rewritten in Rust, for a batch of one, with
-deterministic tie-breaking in NeMo's case). Shipping them in an MIT crate
-means shipping these notices and the Apache-2.0 licence text with it (a
-`NOTICE` file plus `LICENSE-APACHE`); add both before the repository goes
-public.
+deterministic tie-breaking in NeMo's case). Their notices and the
+Apache-2.0 license text ship in `NOTICE` and `LICENSE-APACHE`.
 
 **NVIDIA NeMo** (https://github.com/NVIDIA/NeMo), for `sortformer.rs`
 (`StreamState`: streaming update, cache compression, scores) and

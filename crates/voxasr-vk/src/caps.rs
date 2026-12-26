@@ -157,6 +157,15 @@ pub struct Caps {
     /// `shaderFloat16` and subgroups of 32 or 64.
     pub coopmat: bool,
     pub subgroup_size: u32,
+    /// Smallest and largest subgroup sizes the driver may pick for compute
+    /// shaders (from `VK_EXT_subgroup_size_control`, or `subgroup_size` when
+    /// absent). When `subgroup_min < MIN_SUBGROUP` (e.g. Intel ANV SIMD8),
+    /// pipelines must pin `requiredSubgroupSize >= MIN_SUBGROUP` so
+    /// `subgroupClustered*(..., 16u)` stays valid.
+    pub subgroup_min: u32,
+    pub subgroup_max: u32,
+    pub max_compute_workgroup_subgroups: u32,
+    pub subgroup_size_control: bool,
     pub subgroup_compute: bool,
     pub subgroup_basic: bool,
     pub subgroup_arith: bool,
@@ -190,23 +199,32 @@ impl Caps {
             return c.overridden();
         }
         let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut sgc = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut dotp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
         let exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
         let dot_ext = has_ext(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME);
         let cm_ext = has_ext(vk::KHR_COOPERATIVE_MATRIX_NAME);
+        let sgc_ext = has_ext(vk::EXT_SUBGROUP_SIZE_CONTROL_NAME);
         {
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
+            if sgc_ext {
+                p2 = p2.push_next(&mut sgc);
+            }
             if dot_ext {
                 p2 = p2.push_next(&mut dotp);
             }
             unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
         }
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut sgcf = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut dotf = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
         let mut cmf = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+            if sgc_ext {
+                f2 = f2.push_next(&mut sgcf);
+            }
             if dot_ext {
                 f2 = f2.push_next(&mut dotf);
             }
@@ -238,6 +256,11 @@ impl Caps {
         c.int_dot = dot_ext && dotf.shader_integer_dot_product == vk::TRUE;
         c.int_dot_accel = c.int_dot && dotp.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE;
         c.subgroup_size = sg.subgroup_size;
+        c.subgroup_min = if sgc_ext && sgc.min_subgroup_size > 0 { sgc.min_subgroup_size } else { sg.subgroup_size };
+        c.subgroup_max = if sgc_ext && sgc.max_subgroup_size > 0 { sgc.max_subgroup_size } else { sg.subgroup_size };
+        c.max_compute_workgroup_subgroups = if sgc_ext { sgc.max_compute_workgroup_subgroups } else { 0 };
+        c.subgroup_size_control =
+            sgc_ext && sgcf.subgroup_size_control == vk::TRUE && sgc.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         // The kernel splits its tile between 4 or 8 subgroups.
         c.coopmat = cm_shape && cmf.cooperative_matrix == vk::TRUE && f12.shader_float16 == vk::TRUE && matches!(sg.subgroup_size, 32 | 64);
         c.subgroup_compute = sg.supported_stages.contains(vk::ShaderStageFlags::COMPUTE);
@@ -292,6 +315,11 @@ impl Caps {
         }
         if self.subgroup_size < MIN_SUBGROUP {
             m.push(format!("subgroups of at least {} (has {})", MIN_SUBGROUP, self.subgroup_size));
+        } else if self.subgroup_min > 0 && self.subgroup_min < MIN_SUBGROUP && !self.subgroup_size_control {
+            m.push(format!(
+                "subgroupSizeControl (driver minSubgroupSize {} is below {})",
+                self.subgroup_min, MIN_SUBGROUP
+            ));
         }
         if let Err(e) = self.kernels() {
             m.push(e);
@@ -301,6 +329,47 @@ impl Caps {
         } else {
             Some(format!("device lacks {}", m.join("; ")))
         }
+    }
+
+    /// Required compute subgroup size for kernel `k`, or `None` when the
+    /// device's minimum subgroup size already guarantees the kernel's minimum.
+    ///
+    /// Regular kernels use `subgroupClustered*(..., 16u)` and need at least 16;
+    /// cooperative-matrix kernels divide 8 row bands across `gl_NumSubgroups`
+    /// with 256 invocations and need 32 or 64.
+    pub fn required_subgroup_size(&self, k: usize) -> Result<Option<u32>, String> {
+        let is_coopmat = crate::ctx::COOPMAT_KERNELS.contains(&(k as u32));
+        let min_req = if is_coopmat { 32 } else { MIN_SUBGROUP };
+        let min_sg = if self.subgroup_min > 0 { self.subgroup_min } else { self.subgroup_size };
+        if min_sg >= min_req {
+            return Ok(None);
+        }
+        if !self.subgroup_size_control {
+            return Err(format!(
+                "subgroupSizeControl for kernel {} (minSubgroupSize {} < {})",
+                crate::ctx::KERNEL_NAMES[k], min_sg, min_req
+            ));
+        }
+        let n = kernel_needs()[k];
+        let inv = n.local[0].max(1) * n.local[1].max(1) * n.local[2].max(1);
+        let max_sg = self.subgroup_max.max(self.subgroup_size);
+        let mut s = min_req.next_power_of_two();
+        while s <= max_sg {
+            let valid_for_kernel = !is_coopmat || matches!(s, 32 | 64);
+            let fits_subgroups = self.max_compute_workgroup_subgroups == 0
+                || inv.div_ceil(s) <= self.max_compute_workgroup_subgroups;
+            if s >= min_sg && valid_for_kernel && fits_subgroups {
+                return Ok(Some(s));
+            }
+            match s.checked_mul(2) {
+                Some(next) => s = next,
+                None => break,
+            }
+        }
+        Err(format!(
+            "a valid requiredSubgroupSize >= {} for kernel {} (min={}, max={}, maxComputeWorkgroupSubgroups={})",
+            min_req, crate::ctx::KERNEL_NAMES[k], min_sg, max_sg, self.max_compute_workgroup_subgroups
+        ))
     }
 
     /// Which kernels this device runs (`true` per kernel), or why a kernel
@@ -318,11 +387,14 @@ impl Caps {
                 && n.local[2] <= self.max_wg_size[2];
             let int_dot_ok = self.int_dot || !crate::ctx::INT_DOT_KERNELS.contains(&(k as u32));
             let coopmat_ok = self.coopmat || !crate::ctx::COOPMAT_KERNELS.contains(&(k as u32));
+            let sg_ok = self.required_subgroup_size(k).is_ok();
             let denied = self.deny_kernels.iter().any(|d| d == name);
-            let usable = fits && int_dot_ok && coopmat_ok && !denied;
+            let usable = fits && int_dot_ok && coopmat_ok && sg_ok && !denied;
             if !usable && !OPTIONAL.contains(&name) {
                 return Err(if denied {
                     format!("kernel {} (denied, and it has no fallback)", name)
+                } else if !sg_ok {
+                    self.required_subgroup_size(k).unwrap_err()
                 } else {
                     format!("room for kernel {} ({} bytes of workgroup memory, {} invocations; the device has {} and {})", name, n.shared, inv, self.max_shared, self.max_wg_invocations)
                 });
@@ -590,5 +662,27 @@ mod tests {
         let k = c.kernels().unwrap();
         let off: Vec<&str> = crate::ctx::KERNEL_NAMES.iter().zip(&k).filter(|(_, &u)| !u).map(|(n, _)| *n).collect();
         assert_eq!(off, ["gemm_cm_f16", "gemm_cm_q8", "gemm_cm_q4k"]);
+        // Intel Iris Xe (ANV): subgroupSize=32, min=8, max=32, subgroupSizeControl=true.
+        // Regular kernels pin requiredSubgroupSize=16 (avoiding SIMD8 UB on
+        // subgroupClusteredAdd(..., 16u)); coopmat kernels pin 32.
+        let mut intel = full.clone();
+        intel.subgroup_size = 32;
+        intel.subgroup_min = 8;
+        intel.subgroup_max = 32;
+        intel.max_compute_workgroup_subgroups = 64;
+        intel.subgroup_size_control = true;
+        assert!(intel.missing().is_none());
+        let gemm_small = crate::ctx::KERNEL_NAMES.iter().position(|&n| n == "gemm_small16_q8").unwrap();
+        assert_eq!(intel.required_subgroup_size(gemm_small).unwrap(), Some(16));
+        assert_eq!(intel.required_subgroup_size(crate::ctx::COOPMAT_KERNELS[0] as usize).unwrap(), Some(32));
+        // Tight maxComputeWorkgroupSubgroups=8 on a 256-thread kernel bumps 16 -> 32.
+        let mut tight = intel.clone();
+        tight.max_compute_workgroup_subgroups = 8;
+        let big = crate::ctx::KERNEL_NAMES.iter().position(|&n| n == "gemm_f16").unwrap();
+        assert_eq!(tight.required_subgroup_size(big).unwrap(), Some(32));
+        // Without subgroupSizeControl, min=8 is refused so we fall back to CPU.
+        let mut no_sgc = intel.clone();
+        no_sgc.subgroup_size_control = false;
+        assert!(no_sgc.missing().unwrap().contains("subgroupSizeControl"));
     }
 }

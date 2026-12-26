@@ -448,11 +448,21 @@ impl DeviceCtx {
         let coopmat = caps.coopmat && COOPMAT_KERNELS.iter().all(|&k| usable[k as usize]);
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+        let wanted = |k: usize| usable[k] && (coopmat || !COOPMAT_KERNELS.contains(&(k as u32)));
+        let req_sg: Vec<Option<u32>> = (0..SPIRV.len())
+            .map(|k| if wanted(k) { caps.required_subgroup_size(k).unwrap_or(None) } else { None })
+            .collect();
+        let need_sgc = req_sg.iter().any(|s| s.is_some());
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true).shader_float16(coopmat);
+        let mut sgc_on = vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
         let mut dot_on = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default().shader_integer_dot_product(true);
         let mut cm_on = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut ext_names = Vec::new();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut f12);
+        if need_sgc {
+            ext_names.push(vk::EXT_SUBGROUP_SIZE_CONTROL_NAME.as_ptr());
+            dinfo = dinfo.push_next(&mut sgc_on);
+        }
         if int_dot {
             ext_names.push(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME.as_ptr());
             dinfo = dinfo.push_next(&mut dot_on);
@@ -476,7 +486,6 @@ impl DeviceCtx {
         // or after a driver update) one at a time takes over a second.
         // Kernels this device cannot run (and that have a fallback) are left
         // null; `has` reports them.
-        let wanted = |k: usize| usable[k] && (coopmat || !COOPMAT_KERNELS.contains(&(k as u32)));
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
         // Largest modules first (a fair proxy for compile time), so the few
         // slow ones start together instead of finishing last.
@@ -491,7 +500,7 @@ impl DeviceCtx {
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed) as usize;
                             let Some(&k) = order.get(i) else { break };
-                            mine.push((k, if wanted(k) { make_pipeline(&device, layout, SPIRV[k]) } else { Ok(vk::Pipeline::null()) }));
+                            mine.push((k, if wanted(k) { make_pipeline(&device, layout, SPIRV[k], req_sg[k]) } else { Ok(vk::Pipeline::null()) }));
                         }
                         mine
                     })
@@ -627,10 +636,20 @@ impl DeviceCtx {
     }
 }
 
-fn make_pipeline(device: &ash::Device, layout: vk::PipelineLayout, code: &[u8]) -> Result<vk::Pipeline, String> {
+fn make_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    code: &[u8],
+    required_subgroup_size: Option<u32>,
+) -> Result<vk::Pipeline, String> {
     let words = ash::util::read_spv(&mut std::io::Cursor::new(code)).map_err(|e| format!("spirv: {:?}", e))?;
     let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }.map_err(|e| format!("{:?}", e))?;
-    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    let mut req_sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+        .required_subgroup_size(required_subgroup_size.unwrap_or(0));
+    let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    if required_subgroup_size.is_some() {
+        stage = stage.push_next(&mut req_sg);
+    }
     let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
     let p = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) };
     unsafe { device.destroy_shader_module(module, None) };

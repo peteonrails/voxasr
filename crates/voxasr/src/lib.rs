@@ -8,6 +8,7 @@
 //! are in `voxasr_x86`, `voxasr_arm` and `voxasr_vk`.
 pub use voxasr_core as core;
 pub use voxasr_core::{conformer, cpu, dolphin, ecapa, gguf, gtcrn, kernels, mel, moonshine, omnilingual, ops, par, paraformer, parakeet, selftest, silero_vad, sortformer, tdt, wav, xlmr_punct};
+pub use voxasr_hexagon as hexagon;
 pub use voxasr_vk as vk;
 
 pub mod device;

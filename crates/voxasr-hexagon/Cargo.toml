@@ -1,0 +1,9 @@
+[package]
+name = "voxasr-hexagon"
+description = "Qualcomm Hexagon NPU (cDSP / FastRPC) discovery and backend scaffold for voxasr on AArch64 Linux."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -19,7 +19,7 @@
 //!                                                  see `voxasr embed --help`
 //!
 //! Options:
-//!   --device auto|cpu|vulkan|vulkan:N   compute device (env VOXASR_DEVICE, default auto)
+//!   --device auto|cpu|vulkan|vulkan:N|hexagon|npu   compute device (env VOXASR_DEVICE, default auto)
 //!   --threads N                         CPU threads (env VOXASR_THREADS, default 8)
 //!   --kernels K                         CPU kernel set: auto, portable, avx2, avx512 (x86-64),
 //!                                       neon, neon-dotprod, neon-i8mm (AArch64)
@@ -51,7 +51,7 @@ use voxasr::selftest;
 use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript};
 
 fn usage() -> ! {
-    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--words] [--fallback] [--language L] <model.gguf> <audio.wav>...");
+    eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N|hexagon|npu] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--words] [--fallback] [--language L] <model.gguf> <audio.wav>...");
     eprintln!("       voxasr --list-devices | --inspect <model> | --vram-ballast <MiB> <seconds> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
     eprintln!("       voxasr diarize [options] <model.gguf> <wav>         (speaker turns, Sortformer)");
     eprintln!("       voxasr embed <model.gguf> <wav> [--ranges S:E,...]   (see voxasr embed --help)");
@@ -93,10 +93,17 @@ fn list_devices(rt: &Runtime) {
             println!("          not used: {}", m);
         }
     }
+    if let Some(h) = rt.hexagon_device() {
+        println!("hexagon    {}  [{}]", h.name, h.status_summary());
+        if let Some(m) = &h.missing {
+            println!("          not used: {}", m);
+        }
+    }
     println!("cpu  (always available)");
     match rt.select(&Choice::Auto) {
         Ok(Selected::Cpu) => println!("auto -> cpu"),
         Ok(Selected::Vulkan(d)) => println!("auto -> vulkan:{} ({})", d.index, d.name),
+        Ok(Selected::Hexagon(h)) => println!("auto -> hexagon ({})", h.name),
         Err(e) => println!("auto -> error: {}", e),
     }
 }
@@ -765,7 +772,7 @@ fn main() {
                     let mut o = voxasr::vk::vk::VkOps::new(&ctx, l.finish().unwrap_or_else(|e| die(e))).unwrap_or_else(|e| die(e));
                     selftest::bench(&mut o, &tw, t, reps)
                 }
-                Selected::Cpu => {
+                Selected::Cpu | Selected::Hexagon(_) => {
                     std::env::set_var("VOXASR_PROFILE", "1");
                     let mut l = voxasr::cpu::CpuLoader::new(rt.parallel());
                     let tw = selftest::build_weights(&mut l, false).unwrap_or_else(|e| die(e));

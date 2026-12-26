@@ -272,6 +272,11 @@ impl Runtime {
         }
     }
 
+    /// The Qualcomm Hexagon NPU (cDSP) on `aarch64-linux`, if detected.
+    pub fn hexagon_device(&self) -> Option<device::HexagonDevice> {
+        voxasr_hexagon::detect()
+    }
+
     /// The device whisper.cpp's `gpu_device = n` uses, as a choice for this
     /// engine: `vulkan:N` for the same physical device, `cpu` when ggml would
     /// find no GPU at `n` (whisper.cpp then runs on the CPU). Reads
@@ -293,7 +298,11 @@ impl Runtime {
         if *choice == Choice::Cpu {
             return Ok(Selected::Cpu);
         }
-        device::select(choice, &self.devices()).map_err(Error::Device)
+        let hex = self.hexagon_device();
+        if *choice == Choice::Hexagon {
+            return device::select_with_hexagon(choice, &[], hex.as_ref()).map_err(Error::Device);
+        }
+        device::select_with_hexagon(choice, &self.devices(), hex.as_ref()).map_err(Error::Device)
     }
 
     /// Read a model file's header: architecture, tensors, types, sizes.
@@ -325,10 +334,10 @@ impl Runtime {
         // One Vulkan instance for the listing and the device: `devices()`
         // alone would create one and drop it, and the device open below
         // would create another (~70 ms each).
-        let _instance = if *choice != Choice::Cpu { self.instance().ok() } else { None };
+        let _instance = if !matches!(*choice, Choice::Cpu | Choice::Hexagon) { self.instance().ok() } else { None };
         let selected = self.select(choice)?;
         let (backend, def, device, info, model_id) = match selected {
-            Selected::Cpu => {
+            Selected::Cpu | Selected::Hexagon(_) => {
                 let src = MmapSource::open(path).map_err(Error::Model)?;
                 let g = gguf::read_header(&src).map_err(Error::Model)?;
                 if trace {

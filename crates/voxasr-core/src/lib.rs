@@ -42,6 +42,7 @@ pub mod gigaam;
 pub mod gtcrn;
 pub mod kernels;
 pub mod kquant;
+pub mod kyutai_stt;
 pub mod load;
 pub mod mel;
 pub mod moonshine;

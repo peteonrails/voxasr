@@ -34,6 +34,7 @@ use voxasr_core::omnilingual::{self, Omnilingual};
 use voxasr_core::sensevoice::{self, SenseVoice};
 use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
 use voxasr_core::kernels::KernelSet;
+use voxasr_core::kyutai_stt::{self, KyutaiStt};
 use voxasr_core::mel::{Frontend, MelConfig};
 use voxasr_core::moonshine::{self, Moonshine};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
@@ -215,13 +216,16 @@ impl ModelInfo {
                 | ("gigaam", "rnnt")
                 | ("sensevoice", "ctc")
                 | ("paraformer", "cif")
+                | ("omnilingual", "ctc")
                 | ("moonshine", _)
                 | ("dolphin", "ctc")
+                | ("canary", "transformer")
                 | ("qwen3_asr", "llm")
                 | ("cohere_asr", "transformer")
                 | ("cohere_v2", "transformer")
                 | ("cohere_asr_v2", "transformer")
                 | ("voxtral", "transformer")
+                | ("kyutai_stt", "delayed_streams")
         )
     }
 }
@@ -374,6 +378,7 @@ impl Runtime {
                     Arch::Moonshine => Def::Moonshine(moonshine::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Qwen3Asr => Def::Qwen3Asr(qwen3_asr::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Voxtral => Def::Voxtral(voxtral::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::KyutaiStt => Def::KyutaiStt(kyutai_stt::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -399,16 +404,18 @@ impl Runtime {
                 let reserve = ctx.buffer(arena_reserve(), false).ok();
                 let mut loader = VkLoader::new(&ctx)?;
                 let a = arch(&g)?;
-                let skip_word_emb = matches!(a, Arch::XlmrPunct);
-                let skip_voxtral_emb = matches!(a, Arch::Voxtral);
+                let skip_host_emb = |name: &str| match a {
+                    Arch::XlmrPunct => name == "emb.word.weight",
+                    Arch::Voxtral => name == "dec.embed_tokens.weight",
+                    Arch::KyutaiStt => name == "lm.text_emb.weight" || name.starts_with("lm.emb."),
+                    _ => false,
+                };
                 // F16 and Q4_K tensors are used in place (Q8_0 is repacked).
-                // Host-only lookup tables (`emb.word.weight` for XLM-R,
-                // `dec.embed_tokens.weight` for Voxtral) stay off VRAM.
+                // Host-only embedding tables stay off VRAM.
                 let f16: Vec<(usize, usize)> = g
                     .tensors
                     .iter()
-                    .filter(|t| !(skip_word_emb && t.name == "emb.word.weight"))
-                    .filter(|t| !(skip_voxtral_emb && t.name == "dec.embed_tokens.weight"))
+                    .filter(|t| !skip_host_emb(&t.name))
                     .filter(|t| t.dtype == gguf::TYPE_F16 || t.dtype == gguf::TYPE_Q4_K)
                     .map(|t| (t.start, t.nbytes))
                     .collect();
@@ -416,8 +423,7 @@ impl Runtime {
                 let q8: Vec<(usize, usize)> = g
                     .tensors
                     .iter()
-                    .filter(|t| !(skip_word_emb && t.name == "emb.word.weight"))
-                    .filter(|t| !(skip_voxtral_emb && t.name == "dec.embed_tokens.weight"))
+                    .filter(|t| !skip_host_emb(&t.name))
                     .filter(|t| t.dtype == gguf::TYPE_Q8_0)
                     .map(|t| (t.start, t.nbytes))
                     .collect();
@@ -448,6 +454,7 @@ impl Runtime {
                     Arch::Moonshine => (Def::Moonshine(moonshine::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Qwen3Asr => (Def::Qwen3Asr(qwen3_asr::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Voxtral => (Def::Voxtral(voxtral::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::KyutaiStt => (Def::KyutaiStt(kyutai_stt::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -466,7 +473,7 @@ impl Runtime {
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
                 Def::Canary(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => {}
             }
         }
         let mel = match &def {
@@ -477,7 +484,7 @@ impl Runtime {
             Def::CohereV2(c) => Some(&c.mel),
             Def::Dolphin(d) => Some(&d.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::XlmrPunct(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::XlmrPunct(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -580,7 +587,8 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
             Ok("paraformer") => String::from("cif"),
-            Ok("dolphin") => String::from("ctc"),
+            Ok("dolphin") | Ok("omnilingual") => String::from("ctc"),
+            Ok("kyutai_stt") => String::from("delayed_streams"),
             Ok("xlmr_punct") => String::from("punctuation"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
         },
@@ -611,6 +619,7 @@ enum Arch {
     Moonshine,
     Qwen3Asr,
     Voxtral,
+    KyutaiStt,
     Ecapa,
     XlmrPunct,
 }
@@ -630,6 +639,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "moonshine" => Ok(Arch::Moonshine),
         "qwen3_asr" => Ok(Arch::Qwen3Asr),
         "voxtral" => Ok(Arch::Voxtral),
+        "kyutai_stt" => Ok(Arch::KyutaiStt),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
         "xlmr_punct" => Ok(Arch::XlmrPunct),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
@@ -653,6 +663,7 @@ pub(crate) enum Def {
     Moonshine(Moonshine),
     Qwen3Asr(Qwen3Asr),
     Voxtral(Voxtral),
+    KyutaiStt(KyutaiStt),
     Ecapa(Ecapa),
     Whisper(voxasr_core::whisper::Whisper),
     XlmrPunct(XlmrPunctModel),
@@ -844,7 +855,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -857,7 +868,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -868,7 +879,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) => (None, None),
+            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -1049,6 +1060,9 @@ impl Session {
     /// with the same or a shorter length.
     pub fn prepare(&mut self, seconds: f64) -> Result<(), Error> {
         let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
+        if let Def::KyutaiStt(_) = &self.model.def {
+            return Ok(());
+        }
         if let Def::SenseVoice(sv) = &self.model.clone().def {
             return self.ensure_ctc(sv, sv.frontend.n_frames(samples));
         }
@@ -1951,6 +1965,40 @@ impl Session {
             timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) },
         })
     }
+
+    fn transcribe_kyutai_stt(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        if pcm.is_empty() {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::KyutaiStt(k) = &model.def else { unreachable!() };
+        let (pcm_24k, n_frames, n_prefix) = k.prepare_audio(pcm);
+        let mel_ms = ms(t0);
+
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            let need = ((n_frames * 2 * k.mimi.dim).max(19206 * 64) * 4) as u64;
+            v.ensure_staging(need)?;
+        }
+        model.release_reserve();
+
+        let t1 = Instant::now();
+        let codes = k.encode_mimi(self.ops.ops(), &pcm_24k, n_frames)?;
+        let encode_ms = ms(t1);
+
+        let t2 = Instant::now();
+        let frame_tokens = k.decode_lm(self.ops.ops(), &codes)?;
+        let out = k.decode_tokens(&frame_tokens, n_prefix);
+        let decode_ms = ms(t2);
+
+        Ok(Transcript {
+            text: out.text,
+            tokens: out.tokens,
+            words: out.words,
+            timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) },
+        })
+    }
+
     /// Debug hook (Cohere): run the encoder on `pcm` and return each
     /// stage's output, read back after it ran: the subsampling, every
     /// conformer layer, and the projection to the decoder width.
@@ -2093,6 +2141,9 @@ impl Session {
         }
         if let Def::Voxtral(_) = self.model.def {
             return self.transcribe_voxtral(pcm);
+        }
+        if let Def::KyutaiStt(_) = self.model.def {
+            return self.transcribe_kyutai_stt(pcm);
         }
         let model = self.model.clone();
         let cuts = self.segment_cuts(pcm)?;

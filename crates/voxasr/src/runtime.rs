@@ -831,7 +831,7 @@ impl EncPlan {
     fn arena(&self) -> voxasr_core::ops::ArenaId {
         match self {
             EncPlan::Fast(p) => p.arena,
-            EncPlan::Giga(p) => p.arena,
+            EncPlan::Giga(p) => p.arena(),
             EncPlan::Ctc(p) => p.arena,
         }
     }
@@ -839,7 +839,7 @@ impl EncPlan {
     fn cap_mel(&self) -> usize {
         match self {
             EncPlan::Fast(p) => p.cap_mel,
-            EncPlan::Giga(p) => p.cap_mel,
+            EncPlan::Giga(p) => p.cap_mel(),
             EncPlan::Ctc(p) => p.cap,
         }
     }
@@ -960,8 +960,7 @@ impl Session {
             }
             (Asr::GigaAm(g), EncPlan::Giga(gp)) => {
                 // RoPE angles for positions 0..t; a clip reads the first rows.
-                g.encoder.rope_table(gp.cap_t, &mut self.pos_table);
-                if let Err(e) = ops.write(gp.rope, &self.pos_table) {
+                if let Err(e) = g.encoder.init_plan(ops, gp, &mut self.pos_table) {
                     return Err(fail(ops, e));
                 }
             }
@@ -1322,7 +1321,7 @@ impl Session {
                     (t_out, out)
                 }
                 (Asr::GigaAm(g), EncPlan::Giga(gp)) => {
-                    ops.upload(gp.mel, &self.mel_host[..n_mel * n_mels])?;
+                    ops.upload(gp.mel(), &self.mel_host[..n_mel * n_mels])?;
                     g.encoder.run(ops, gp, n_mel)
                 }
                 _ => unreachable!("plan of another model"),

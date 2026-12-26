@@ -1,15 +1,14 @@
-//! GigaAM v3 (Salute Developers) RNN-T model definition: a log-mel
+//! GigaAM v3 & v4 (Salute Developers) RNN-T model definitions: a log-mel
 //! frontend (torchaudio's MelSpectrogram, not centered, with the window
-//! and filterbank stored in the file), a Conformer encoder with 4x
-//! subsampling by two strided 1-D convs, rotary position embeddings applied
-//! to the attention input before the query and key projections, and a
-//! LayerNorm conv module, then the RNN-T head shared with Parakeet
-//! (`tdt.rs` with a single duration of 0).
+//! and filterbank stored in the file), either a Conformer encoder (v3) or a
+//! multi-stage Zapformer encoder (v4: causal ConvNeXt frontend, gated QK/VG
+//! attention with interleaved RoPE, RMSNorm, and temporal-mean depthwise
+//! conv), then the RNN-T head shared with Parakeet (`tdt.rs` with a single
+//! duration of 0).
 //!
 //! Math from GigaAM's public reference implementation (MIT,
-//! salute-developers/GigaAM: `encoder.py`, `preprocess.py`,
-//! `decoder.py`, `decoding.py`); tensor names and shapes from the GGUF
-//! file (`stt.gigaam.*` keys).
+//! salute-developers/GigaAM / ai-sage/GigaAM-v4); tensor names and shapes
+//! from the GGUF file (`stt.gigaam.*` keys).
 
 use crate::gguf::{Gguf, TensorSource};
 use crate::load::{self, host, key_usize, mat, mat_from, vecw};
@@ -242,8 +241,8 @@ pub struct Encoder {
     pub layers: Vec<Layer>,
 }
 
-/// Activation buffers for clips up to `cap_mel` mel frames.
-pub struct Plan {
+/// Activation buffers for GigaAM v3 Conformer clips up to `cap_mel` mel frames.
+pub struct ConformerPlan {
     pub arena: ArenaId,
     pub cap_mel: usize,
     pub cap_t: usize,
@@ -263,13 +262,199 @@ pub struct Plan {
     pub rope: Buf,
 }
 
+pub struct ZapFf {
+    pub in_w: Weight,
+    pub in_b: Weight,
+    pub out_w: Weight,
+    pub out_b: Weight,
+}
+
+pub struct ZapConv {
+    pub kernel: usize,
+    pub in_w: Weight,
+    pub in_b: Weight,
+    pub dw_w: Weight,
+    pub dw_b: Weight,
+    pub weighted_mean: Weight,
+    pub out_w: Weight,
+    pub out_b: Weight,
+}
+
+pub struct ZapLayer {
+    pub ff1: ZapFf,
+    pub attn_in_norm: Weight,
+    pub attn_qk: Weight,
+    pub attn_qk_b: Weight,
+    pub attn_vg: Weight,
+    pub attn_vg_b: Weight,
+    pub attn_out: Weight,
+    pub attn_out_b: Weight,
+    pub conv: Option<ZapConv>,
+    pub ff2: Option<ZapFf>,
+    pub out_norm: Weight,
+}
+
+pub struct ZapStage {
+    pub ds: usize,
+    pub dim: usize,
+    pub heads: usize,
+    pub qdim: usize,
+    pub vdim: usize,
+    pub d_ff: usize,
+    pub input_scale: f32,
+    pub residual_scales: Vec<f32>,
+    pub proj: Weight,
+    pub proj_out: Weight,
+    pub layers: Vec<ZapLayer>,
+}
+
+pub struct Zapformer {
+    pub d_model: usize,
+    pub n_mels: usize,
+    pub causal_frontend: bool,
+    pub frontend_channels: [usize; 3],
+    pub fe_conv_w: [Weight; 3],
+    pub fe_conv_b: [Weight; 3],
+    pub fe_dw_w: Weight,
+    pub fe_dw_b: Weight,
+    pub fe_pw1_w: Weight,
+    pub fe_pw1_b: Weight,
+    pub fe_pw2_w: Weight,
+    pub fe_pw2_b: Weight,
+    pub fe_out_w: Weight,
+    pub fe_out_b: Weight,
+    pub stages: Vec<ZapStage>,
+    pub out_norm_w: Weight,
+    pub out_norm_eps_sq: f32,
+    pub rope_base: f64,
+}
+
+/// Activation buffers for GigaAM v4 Zapformer clips up to `cap_mel` mel frames.
+pub struct ZapformerPlan {
+    pub arena: ArenaId,
+    pub cap_mel: usize,
+    pub cap_t: usize,
+    pub mel: Buf,
+    pub unf: Buf,
+    pub fe1: Buf,
+    pub fe2: Buf,
+    pub fe3: Buf,
+    pub fe_tmp: Buf,
+    pub fe_pw: Buf,
+    pub enc_x: Buf,
+    pub out_x: Buf,
+    pub sx: Buf,
+    pub bypass: Buf,
+    pub lres: Buf,
+    pub h: Buf,
+    pub big: Buf,
+    pub qk: Buf,
+    pub vg: Buf,
+    pub qkv: Buf,
+    pub att: Buf,
+    pub cv: Buf,
+    /// Per-stage RoPE tables [cap_t_s][qdim].
+    pub ropes: Vec<(usize, usize, Buf)>,
+}
+
+pub enum GigaEncoder {
+    Conformer(Encoder),
+    Zapformer(Box<Zapformer>),
+}
+
+pub enum Plan {
+    Conformer(ConformerPlan),
+    Zapformer(ZapformerPlan),
+}
+
+impl Plan {
+    pub fn arena(&self) -> ArenaId {
+        match self {
+            Plan::Conformer(p) => p.arena,
+            Plan::Zapformer(p) => p.arena,
+        }
+    }
+
+    pub fn cap_mel(&self) -> usize {
+        match self {
+            Plan::Conformer(p) => p.cap_mel,
+            Plan::Zapformer(p) => p.cap_mel,
+        }
+    }
+
+    pub fn mel(&self) -> Buf {
+        match self {
+            Plan::Conformer(p) => p.mel,
+            Plan::Zapformer(p) => p.mel,
+        }
+    }
+}
+
 pub struct GigaAm {
     pub frontend: TorchMel,
-    pub encoder: Encoder,
+    pub encoder: GigaEncoder,
     pub joint_enc_w: Weight,
     pub joint_enc_b: Weight,
     pub head: TdtHead,
     pub vocab: Vec<String>,
+}
+
+impl GigaEncoder {
+    pub fn out_len(&self, n_mel: usize) -> usize {
+        match self {
+            GigaEncoder::Conformer(e) => e.out_len(n_mel),
+            GigaEncoder::Zapformer(z) => z.out_len(n_mel),
+        }
+    }
+
+    pub fn plan(&self, ops: &mut dyn Ops, cap_mel: usize) -> Result<Plan, EngineError> {
+        match self {
+            GigaEncoder::Conformer(e) => Ok(Plan::Conformer(e.plan(ops, cap_mel)?)),
+            GigaEncoder::Zapformer(z) => Ok(Plan::Zapformer(z.plan(ops, cap_mel)?)),
+        }
+    }
+
+    pub fn init_plan(&self, ops: &mut dyn Ops, plan: &Plan, scratch: &mut Vec<f32>) -> Result<(), EngineError> {
+        match (self, plan) {
+            (GigaEncoder::Conformer(e), Plan::Conformer(p)) => {
+                e.rope_table(p.cap_t, scratch);
+                ops.write(p.rope, scratch)
+            }
+            (GigaEncoder::Zapformer(z), Plan::Zapformer(p)) => {
+                for &(t_s, qdim, buf) in &p.ropes {
+                    rope_table_for(t_s, qdim, z.rope_base, scratch);
+                    ops.write(buf, scratch)?;
+                }
+                Ok(())
+            }
+            _ => Err(EngineError::Failed(String::from("gigaam: mismatched encoder plan"))),
+        }
+    }
+
+    pub fn run(&self, ops: &mut dyn Ops, plan: &Plan, n_mel: usize) -> (usize, Buf) {
+        match (self, plan) {
+            (GigaEncoder::Conformer(e), Plan::Conformer(p)) => e.run(ops, p, n_mel),
+            (GigaEncoder::Zapformer(z), Plan::Zapformer(p)) => z.run(ops, p, n_mel),
+            _ => unreachable!("gigaam: mismatched encoder plan"),
+        }
+    }
+}
+
+fn rope_table_for(t: usize, dk: usize, base: f64, out: &mut Vec<f32>) {
+    let half = dk / 2;
+    out.clear();
+    out.resize(t * dk, 0.0);
+    let mut inv = vec![0.0f32; half];
+    for (e, v) in inv.iter_mut().enumerate() {
+        *v = 1.0 / (base as f32).powf((2 * e) as f32 / dk as f32);
+    }
+    for i in 0..t {
+        for e in 0..half {
+            let a = (i as f32) * inv[e];
+            out[i * dk + e] = a.cos();
+            out[i * dk + half + e] = a.sin();
+        }
+    }
 }
 
 impl Encoder {
@@ -282,15 +467,15 @@ impl Encoder {
         self.sub_len(self.sub_len(n_mel))
     }
 
-    pub fn plan(&self, ops: &mut dyn Ops, cap_mel: usize) -> Result<Plan, EngineError> {
+    pub fn plan(&self, ops: &mut dyn Ops, cap_mel: usize) -> Result<ConformerPlan, EngineError> {
         let (d, k) = (self.d_model, self.sub_k);
         let t1 = self.sub_len(cap_mel);
         let t = self.sub_len(t1).max(1);
         let dk = d / self.heads;
         let wide = self.d_ff.max(3 * d).max(2 * d);
         let a = ops.arena_create();
-        let plan = (|| -> Result<Plan, EngineError> {
-            Ok(Plan {
+        let plan = (|| -> Result<ConformerPlan, EngineError> {
+            Ok(ConformerPlan {
                 arena: a,
                 cap_mel,
                 cap_t: t,
@@ -318,26 +503,12 @@ impl Encoder {
     /// The RoPE table for positions 0..t as [t][dk]: dk/2 cosines then dk/2
     /// sines of position * base^(-2e/dk), in f32 as GigaAM computes them.
     pub fn rope_table(&self, t: usize, out: &mut Vec<f32>) {
-        let dk = self.d_model / self.heads;
-        let half = dk / 2;
-        out.clear();
-        out.resize(t * dk, 0.0);
-        let mut inv = vec![0.0f32; half];
-        for (e, v) in inv.iter_mut().enumerate() {
-            *v = 1.0 / (self.rope_base as f32).powf((2 * e) as f32 / dk as f32);
-        }
-        for i in 0..t {
-            for e in 0..half {
-                let a = (i as f32) * inv[e];
-                out[i * dk + e] = a.cos();
-                out[i * dk + half + e] = a.sin();
-            }
-        }
+        rope_table_for(t, self.d_model / self.heads, self.rope_base, out);
     }
 
     /// Queue the encoder over the `n_mel` frames in `plan.mel` (and the RoPE
     /// table in `plan.rope`). Returns T and the buffer holding [T][d].
-    pub fn run(&self, ops: &mut dyn Ops, plan: &Plan, n_mel: usize) -> (usize, Buf) {
+    pub fn run(&self, ops: &mut dyn Ops, plan: &ConformerPlan, n_mel: usize) -> (usize, Buf) {
         let (d, k) = (self.d_model, self.sub_k);
         let pad = (k - 1) / 2;
         // Subsampling: two strided convs, each an unfold and a product, ReLU.
@@ -386,6 +557,193 @@ impl Encoder {
     }
 }
 
+impl Zapformer {
+    fn fe_f2(&self) -> usize {
+        (self.n_mels - 1) / 2
+    }
+
+    fn fe_f3(&self) -> usize {
+        (self.fe_f2() - 1) / 2
+    }
+
+    pub fn out_len(&self, n_mel: usize) -> usize {
+        let t2 = n_mel.div_ceil(2);
+        t2.div_ceil(2)
+    }
+
+    fn max_ds(&self) -> usize {
+        self.stages.iter().map(|s| s.ds).max().unwrap_or(1)
+    }
+
+    pub fn plan(&self, ops: &mut dyn Ops, cap_mel: usize) -> Result<ZapformerPlan, EngineError> {
+        let [c1, c2, c3] = self.frontend_channels;
+        let f1 = self.n_mels;
+        let f2 = self.fe_f2();
+        let f3 = self.fe_f3();
+        let t1 = cap_mel;
+        let t2 = t1.div_ceil(2);
+        let t3 = t2.div_ceil(2).max(1);
+        let max_ds = self.max_ds();
+        let cap_t_pad = t3.div_ceil(max_ds) * max_ds;
+
+        let unf_len = (t1 * f1 * 16).max(t2 * f2 * (9 * c1).div_ceil(8) * 8).max(t3 * f3 * (9 * c2).div_ceil(8) * 8);
+        let mut max_sd = 0usize;
+        let mut max_big = 0usize;
+        let mut max_qk = 0usize;
+        let mut max_vg = 0usize;
+        let mut max_qkv = 0usize;
+        let mut max_att = 0usize;
+        for s in &self.stages {
+            let t_s = cap_t_pad / s.ds;
+            let dq = s.heads * s.qdim;
+            let dv = s.heads * s.vdim;
+            max_sd = max_sd.max(t_s * s.dim);
+            max_big = max_big.max(t_s * s.d_ff.max(2 * s.dim));
+            max_qk = max_qk.max(t_s * 2 * dq);
+            max_vg = max_vg.max(t_s * 3 * dv);
+            max_qkv = max_qkv.max(t_s * 3 * dq);
+            max_att = max_att.max(t_s * dv);
+        }
+
+        let a = ops.arena_create();
+        let plan = (|| -> Result<ZapformerPlan, EngineError> {
+            let mut ropes = Vec::with_capacity(self.stages.len());
+            for s in &self.stages {
+                let t_s = cap_t_pad / s.ds;
+                ropes.push((t_s, s.qdim, ops.buffer(a, t_s * s.qdim)?));
+            }
+            Ok(ZapformerPlan {
+                arena: a,
+                cap_mel,
+                cap_t: t3,
+                mel: ops.buffer(a, cap_mel * self.n_mels)?,
+                unf: ops.buffer(a, unf_len)?,
+                fe1: ops.buffer(a, t1 * f1 * c1)?,
+                fe2: ops.buffer(a, t2 * f2 * c2)?,
+                fe3: ops.buffer(a, t3 * f3 * c3)?,
+                fe_tmp: ops.buffer(a, t3 * f3 * c3)?,
+                fe_pw: ops.buffer(a, t3 * f3 * (3 * c3))?,
+                enc_x: ops.buffer(a, cap_t_pad * self.d_model)?,
+                out_x: ops.buffer(a, t3 * self.d_model)?,
+                sx: ops.buffer(a, max_sd)?,
+                bypass: ops.buffer(a, max_sd)?,
+                lres: ops.buffer(a, max_sd)?,
+                h: ops.buffer(a, max_sd)?,
+                big: ops.buffer(a, max_big)?,
+                qk: ops.buffer(a, max_qk)?,
+                vg: ops.buffer(a, max_vg)?,
+                qkv: ops.buffer(a, max_qkv)?,
+                att: ops.buffer(a, max_att)?,
+                cv: ops.buffer(a, max_sd)?,
+                ropes,
+            })
+        })();
+        if plan.is_err() {
+            ops.arena_free(a);
+        }
+        plan
+    }
+
+    pub fn run(&self, ops: &mut dyn Ops, plan: &ZapformerPlan, n_mel: usize) -> (usize, Buf) {
+        let [c1, c2, c3] = self.frontend_channels;
+        let f1 = self.n_mels;
+        let f2 = self.fe_f2();
+        let f3 = self.fe_f3();
+        let t1 = n_mel;
+        let t2 = t1.div_ceil(2);
+        let t3 = t2.div_ceil(2);
+
+        let (pad1_t_top, pad1_t_bot) = if self.causal_frontend { (2, 0) } else { (1, 1) };
+        ops.unfold2d(plan.mel, plan.unf, t1, f1, 1, 1, pad1_t_top, pad1_t_bot, 1, 1);
+        ops.matmul(plan.unf, &self.fe_conv_w[0], Some(&self.fe_conv_b[0]), plan.fe1, t1 * f1, Act::Silu, 0.0);
+
+        ops.unfold2d(plan.fe1, plan.unf, t1, f1, c1, 2, 1, 1, 0, 0);
+        ops.matmul(plan.unf, &self.fe_conv_w[1], Some(&self.fe_conv_b[1]), plan.fe2, t2 * f2, Act::Silu, 0.0);
+
+        ops.unfold2d(plan.fe2, plan.unf, t2, f2, c2, 2, 1, 1, 0, 0);
+        ops.matmul(plan.unf, &self.fe_conv_w[2], Some(&self.fe_conv_b[2]), plan.fe3, t3 * f3, Act::Silu, 0.0);
+
+        // ConvNeXt block: residual + pw2(silu(pw1(dw(x)))).
+        ops.dwconv2d_k3(plan.fe3, plan.fe_tmp, t3, f3, c3, pad1_t_top, 1, &self.fe_dw_w, &self.fe_dw_b);
+        ops.matmul(plan.fe_tmp, &self.fe_pw1_w, Some(&self.fe_pw1_b), plan.fe_pw, t3 * f3, Act::Silu, 0.0);
+        ops.matmul(plan.fe_pw, &self.fe_pw2_w, Some(&self.fe_pw2_b), plan.fe3, t3 * f3, Act::None, 1.0);
+
+        // [t3, f3, c3] -> [t3, c3, f3] to match PyTorch's x.transpose(1, 2).flatten(2).
+        ops.transpose_last2(plan.fe3, plan.fe_tmp, t3, f3, c3);
+        ops.matmul(plan.fe_tmp, &self.fe_out_w, Some(&self.fe_out_b), plan.enc_x, t3, Act::None, 0.0);
+
+        let eps = 1e-6f32;
+        for (si, s) in self.stages.iter().enumerate() {
+            let t_s = if s.ds == 1 {
+                t3
+            } else {
+                let t_pad = t3.div_ceil(s.ds) * s.ds;
+                if t_pad > t3 {
+                    let tail = plan.enc_x.view(t3 * self.d_model);
+                    ops.scale_add(tail, tail, tail, (t_pad - t3) * self.d_model, 0.0, 0.0);
+                }
+                t_pad / s.ds
+            };
+            let n_s = t_s * s.dim;
+            let dq = s.heads * s.qdim;
+            let dv = s.heads * s.vdim;
+            let rope_buf = plan.ropes[si].2;
+
+            ops.matmul(plan.enc_x, &s.proj, None, plan.sx, t_s, Act::None, 0.0);
+            ops.scale_add(plan.sx, plan.sx, plan.bypass, n_s, s.residual_scales[0], 0.0);
+            ops.scale_add(plan.sx, plan.sx, plan.sx, n_s, s.input_scale, 0.0);
+
+            for (li, l) in s.layers.iter().enumerate() {
+                // Save layer input: qk_in_proj reads the pre-FF1 residual.
+                ops.scale_add(plan.sx, plan.sx, plan.lres, n_s, 1.0, 0.0);
+
+                // FF1.
+                ops.matmul(plan.sx, &l.ff1.in_w, Some(&l.ff1.in_b), plan.big, t_s, Act::Silu, 0.0);
+                ops.matmul(plan.big, &l.ff1.out_w, Some(&l.ff1.out_b), plan.sx, t_s, Act::None, 1.0);
+
+                // Gated self-attention with interleaved RoPE on Q and K.
+                ops.rms_norm(plan.lres, plan.h, t_s, s.dim, &l.attn_in_norm, eps);
+                ops.matmul(plan.h, &l.attn_qk, Some(&l.attn_qk_b), plan.qk, t_s, Act::None, 0.0);
+                ops.rope_interleaved(plan.qk, plan.qk, t_s, 2 * s.heads, s.qdim, rope_buf);
+                ops.matmul(plan.sx, &l.attn_vg, Some(&l.attn_vg_b), plan.vg, t_s, Act::None, 0.0);
+                ops.gated_mul(plan.vg, plan.vg, plan.att, t_s, dv, 3 * dv, 3 * dv, dv);
+                ops.copy_cols(plan.qk, plan.qkv, t_s, 2 * dq, 2 * dq, 3 * dq, 0);
+                ops.copy_cols(plan.att, plan.qkv, t_s, dv, dv, 3 * dq, 2 * dq);
+                ops.attention(plan.qkv, plan.att, t_s, s.heads, s.qdim, None);
+                ops.gated_mul(plan.att, plan.vg, plan.att, t_s, dv, dv, 3 * dv, 2 * dv);
+                ops.matmul(plan.att, &l.attn_out, Some(&l.attn_out_b), plan.sx, t_s, Act::None, 1.0);
+
+                // Optional convolution module (stages with conv_kernel > 0).
+                if let Some(conv) = &l.conv {
+                    ops.matmul(plan.sx, &conv.in_w, Some(&conv.in_b), plan.big, t_s, Act::None, 0.0);
+                    ops.copy_cols(plan.big, plan.h, t_s, s.dim, 2 * s.dim, s.dim, 0);
+                    ops.dwconv1d(plan.h, plan.cv, t_s, s.dim, &conv.dw_w, Some(&conv.dw_b), (conv.kernel - 1) / 2);
+                    ops.temporal_mean_add(plan.h, plan.cv, t_s, s.dim, &conv.weighted_mean);
+                    ops.gated_mul(plan.cv, plan.big, plan.cv, t_s, s.dim, s.dim, 2 * s.dim, s.dim);
+                    ops.activate(plan.cv, plan.h, n_s, Act::Silu);
+                    ops.matmul(plan.h, &conv.out_w, Some(&conv.out_b), plan.sx, t_s, Act::None, 1.0);
+                }
+
+                // Optional FF2.
+                if let Some(ff2) = &l.ff2 {
+                    ops.matmul(plan.sx, &ff2.in_w, Some(&ff2.in_b), plan.big, t_s, Act::Silu, 0.0);
+                    ops.matmul(plan.big, &ff2.out_w, Some(&ff2.out_b), plan.sx, t_s, Act::None, 1.0);
+                }
+
+                // norm(residual + 0.25 * (x - residual)) = norm(0.75 * residual + 0.25 * x).
+                ops.scale_add(plan.lres, plan.sx, plan.h, n_s, 0.75, 0.25);
+                ops.rms_norm(plan.h, plan.sx, t_s, s.dim, &l.out_norm, eps);
+                ops.scale_add(plan.bypass, plan.sx, plan.bypass, n_s, 1.0, s.residual_scales[li + 1]);
+            }
+
+            ops.matmul(plan.bypass, &s.proj_out, None, plan.enc_x, t_s, Act::None, 1.0);
+        }
+
+        ops.rms_norm(plan.enc_x, plan.out_x, t3, self.d_model, &self.out_norm_w, self.out_norm_eps_sq);
+        (t3, plan.out_x)
+    }
+}
+
 impl GigaAm {
     /// One encoder frame in milliseconds as (numerator, denominator):
     /// 4 x hop / sample rate (40 ms).
@@ -414,6 +772,180 @@ fn conv1d_matrix(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, nam
     ops.weight_f32(&m, c_out, k * c_in).map_err(|e| format!("{}: {}", name, e))
 }
 
+/// A 3x3 2-D conv weight (GGUF dims [3, 3, c_in, c_out], i.e. torch's
+/// [c_out][c_in][3][3]) as a matrix over 2-D unfolded input, [c_out][9 * c_in]
+/// with columns ordered ((kt * 3 + kf) * c_in + ch).
+fn conv2d_k3_matrix(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, c_in: usize, c_out: usize) -> Result<Weight, String> {
+    let w = host(g, src, name, &[3, 3, c_in as u64, c_out as u64])?;
+    let row_w = (9 * c_in).div_ceil(8) * 8;
+    let mut m = vec![0.0f32; c_out * row_w];
+    for o in 0..c_out {
+        for ch in 0..c_in {
+            for kt in 0..3 {
+                for kf in 0..3 {
+                    m[o * row_w + (kt * 3 + kf) * c_in + ch] = w[((o * c_in + ch) * 3 + kt) * 3 + kf];
+                }
+            }
+        }
+    }
+    ops.weight_f32(&m, c_out, row_w).map_err(|e| format!("{}: {}", name, e))
+}
+
+fn usize_arr(g: &Gguf, key: &str) -> Result<Vec<usize>, String> {
+    let v = g.get_ints(key)?;
+    v.into_iter().map(|x| usize::try_from(x).map_err(|_| format!("negative integer in {}", key))).collect()
+}
+
+fn load_zapformer(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, feat_in: usize, d_model: usize) -> Result<Zapformer, String> {
+    let causal_frontend = g.get_bool("stt.gigaam.encoder.causal_frontend")?;
+    let fe_ch = usize_arr(g, "stt.gigaam.encoder.frontend_channels")?;
+    if fe_ch.len() != 3 {
+        return Err(String::from("zapformer: expected 3 frontend_channels"));
+    }
+    let frontend_channels = [fe_ch[0], fe_ch[1], fe_ch[2]];
+    let [c1, c2, c3] = frontend_channels;
+    let f2 = (feat_in - 1) / 2;
+    let f3 = (f2 - 1) / 2;
+    let fe_out_in = c3 * f3;
+
+    let fe_conv_w = [
+        conv2d_k3_matrix(g, src, ops, "enc.frontend.conv.0.weight", 1, c1)?,
+        conv2d_k3_matrix(g, src, ops, "enc.frontend.conv.1.weight", c1, c2)?,
+        conv2d_k3_matrix(g, src, ops, "enc.frontend.conv.2.weight", c2, c3)?,
+    ];
+    let fe_conv_b = [
+        vecw(g, src, ops, "enc.frontend.conv.0.bias", c1)?,
+        vecw(g, src, ops, "enc.frontend.conv.1.bias", c2)?,
+        vecw(g, src, ops, "enc.frontend.conv.2.bias", c3)?,
+    ];
+    let fe_dw_w = mat(g, src, ops, "enc.frontend.convnext.conv.dw.weight", &[3, 3, 1, c3 as u64], c3, 9)?;
+    let fe_dw_b = vecw(g, src, ops, "enc.frontend.convnext.conv.dw.bias", c3)?;
+    let fe_pw1_w = mat(g, src, ops, "enc.frontend.convnext.conv.pw1.weight", &[1, 1, c3 as u64, (3 * c3) as u64], 3 * c3, c3)?;
+    let fe_pw1_b = vecw(g, src, ops, "enc.frontend.convnext.conv.pw1.bias", 3 * c3)?;
+    let fe_pw2_w = mat(g, src, ops, "enc.frontend.convnext.conv.pw2.weight", &[1, 1, (3 * c3) as u64, c3 as u64], c3, 3 * c3)?;
+    let fe_pw2_b = vecw(g, src, ops, "enc.frontend.convnext.conv.pw2.bias", c3)?;
+    let fe_out_w = mat(g, src, ops, "enc.frontend.out.weight", &[fe_out_in as u64, d_model as u64], d_model, fe_out_in)?;
+    let fe_out_b = vecw(g, src, ops, "enc.frontend.out.bias", d_model)?;
+
+    let stage_layers = usize_arr(g, "stt.gigaam.encoder.stage_layers")?;
+    let stage_dims = usize_arr(g, "stt.gigaam.encoder.stage_dims")?;
+    let stage_heads = usize_arr(g, "stt.gigaam.encoder.stage_heads")?;
+    let stage_qdim = usize_arr(g, "stt.gigaam.encoder.stage_qdim")?;
+    let stage_vdim = usize_arr(g, "stt.gigaam.encoder.stage_vdim")?;
+    let stage_ff_mult = usize_arr(g, "stt.gigaam.encoder.stage_ff_mult")?;
+    let stage_conv_k = usize_arr(g, "stt.gigaam.encoder.stage_conv_kernel")?;
+    let stage_ds = usize_arr(g, "stt.gigaam.encoder.stage_downsampling")?;
+    let stage_in_scales = g.get_floats("stt.gigaam.encoder.stage_input_scales")?;
+    let n_stages = stage_layers.len();
+    if stage_dims.len() != n_stages
+        || stage_heads.len() != n_stages
+        || stage_qdim.len() != n_stages
+        || stage_vdim.len() != n_stages
+        || stage_ff_mult.len() != n_stages
+        || stage_conv_k.len() != n_stages
+        || stage_ds.len() != n_stages
+        || stage_in_scales.len() != n_stages
+    {
+        return Err(String::from("zapformer: mismatched stage metadata lengths"));
+    }
+
+    let mut stages = Vec::with_capacity(n_stages);
+    for si in 0..n_stages {
+        let ds = stage_ds[si];
+        let dim = stage_dims[si];
+        let heads = stage_heads[si];
+        let qdim = stage_qdim[si];
+        let vdim = stage_vdim[si];
+        let d_ff = dim * stage_ff_mult[si];
+        let kconv = stage_conv_k[si];
+        let n_layers = stage_layers[si];
+        if ds == 0 || ds > 2 || heads == 0 || qdim == 0 || qdim != vdim || !qdim.is_multiple_of(2) || (kconv > 0 && kconv % 2 != 1) {
+            return Err(format!("zapformer: unsupported stage {} hyperparameters", si));
+        }
+        let residual_scales: Vec<f32> = g.get_floats(&format!("stt.gigaam.encoder.stage_{}.residual_scales", si))?.into_iter().map(|v| v as f32).collect();
+        if residual_scales.len() != n_layers + 1 {
+            return Err(format!("zapformer: stage {} residual_scales length mismatch", si));
+        }
+        let in_dim = d_model * ds;
+        let sp = format!("enc.stages.{}", si);
+        let proj = mat(g, src, ops, &format!("{}.proj.weight", sp), &[in_dim as u64, dim as u64], dim, in_dim)?;
+        let proj_out = mat(g, src, ops, &format!("{}.proj_out.weight", sp), &[dim as u64, in_dim as u64], in_dim, dim)?;
+
+        let dq = heads * qdim;
+        let dv = heads * vdim;
+        let dim64 = dim as u64;
+        let dff64 = d_ff as u64;
+        let mut layers = Vec::with_capacity(n_layers);
+        for li in 0..n_layers {
+            let lp = format!("{}.layers.{}", sp, li);
+            let n = |s: &str| format!("{}.{}", lp, s);
+            let load_ff = |ops: &mut dyn WeightSink, which: &str| -> Result<ZapFf, String> {
+                Ok(ZapFf {
+                    in_w: mat(g, src, ops, &n(&format!("{}.in.weight", which)), &[dim64, dff64], d_ff, dim)?,
+                    in_b: vecw(g, src, ops, &n(&format!("{}.in.bias", which)), d_ff)?,
+                    out_w: mat(g, src, ops, &n(&format!("{}.out.weight", which)), &[dff64, dim64], dim, d_ff)?,
+                    out_b: vecw(g, src, ops, &n(&format!("{}.out.bias", which)), dim)?,
+                })
+            };
+            let ff1 = load_ff(ops, "ff1")?;
+            let attn_in_norm = vecw(g, src, ops, &n("attn.in_norm.weight"), dim)?;
+            let attn_qk = mat(g, src, ops, &n("attn.qk_in.weight"), &[dim64, (2 * dq) as u64], 2 * dq, dim)?;
+            let attn_qk_b = vecw(g, src, ops, &n("attn.qk_in.bias"), 2 * dq)?;
+            let attn_vg = mat(g, src, ops, &n("attn.vg_in.weight"), &[dim64, (3 * dv) as u64], 3 * dv, dim)?;
+            let attn_vg_b = vecw(g, src, ops, &n("attn.vg_in.bias"), 3 * dv)?;
+            let attn_out = mat(g, src, ops, &n("attn.out.weight"), &[dv as u64, dim64], dim, dv)?;
+            let attn_out_b = vecw(g, src, ops, &n("attn.out.bias"), dim)?;
+
+            let conv = if kconv > 0 {
+                Some(ZapConv {
+                    kernel: kconv,
+                    in_w: mat(g, src, ops, &n("conv_in.weight"), &[dim64, (2 * dim) as u64], 2 * dim, dim)?,
+                    in_b: vecw(g, src, ops, &n("conv_in.bias"), 2 * dim)?,
+                    dw_w: mat(g, src, ops, &n("conv.dw.weight"), &[kconv as u64, 1, dim64], dim, kconv)?,
+                    dw_b: vecw(g, src, ops, &n("conv.dw.bias"), dim)?,
+                    weighted_mean: vecw(g, src, ops, &n("conv.weighted_mean.weight"), dim)?,
+                    out_w: mat(g, src, ops, &n("conv_out.weight"), &[dim64, dim64], dim, dim)?,
+                    out_b: vecw(g, src, ops, &n("conv_out.bias"), dim)?,
+                })
+            } else {
+                None
+            };
+            let ff2 = if kconv > 0 { Some(load_ff(ops, "ff2")?) } else { None };
+            let out_norm = vecw(g, src, ops, &n("out_norm.weight"), dim)?;
+            layers.push(ZapLayer { ff1, attn_in_norm, attn_qk, attn_qk_b, attn_vg, attn_vg_b, attn_out, attn_out_b, conv, ff2, out_norm });
+        }
+        stages.push(ZapStage { ds, dim, heads, qdim, vdim, d_ff, input_scale: stage_in_scales[si] as f32, residual_scales, proj, proj_out, layers });
+    }
+
+    let out_norm_scale = g.get_f64("stt.gigaam.encoder.out_norm.scale")? as f32;
+    let out_norm_eps = g.get_f64("stt.gigaam.encoder.out_norm.eps")? as f32;
+    let out_norm_w = ops.weight_f32(&vec![out_norm_scale; d_model], 1, d_model).map_err(|e| format!("out_norm.scale: {}", e))?;
+    let rope_base = match std::env::var("VOXASR_ROPE_BASE").ok().and_then(|v| v.parse::<f64>().ok()) {
+        Some(b) => b,
+        None => g.get_f64("stt.gigaam.encoder.rope_base")?,
+    };
+    Ok(Zapformer {
+        d_model,
+        n_mels: feat_in,
+        causal_frontend,
+        frontend_channels,
+        fe_conv_w,
+        fe_conv_b,
+        fe_dw_w,
+        fe_dw_b,
+        fe_pw1_w,
+        fe_pw1_b,
+        fe_pw2_w,
+        fe_pw2_b,
+        fe_out_w,
+        fe_out_b,
+        stages,
+        out_norm_w,
+        out_norm_eps_sq: out_norm_eps * out_norm_eps,
+        rope_base,
+    })
+}
+
 pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_head: bool, par: &dyn crate::par::Parallel) -> Result<GigaAm, String> {
     if g.get_str("general.architecture")? != "gigaam" {
         return Err(String::from("not a gigaam model"));
@@ -422,13 +954,9 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_hea
         return Err(String::from("only the GigaAM RNN-T head is supported"));
     }
     let key = |k: &str| key_usize(g, &format!("stt.gigaam.{}", k));
-    let (n_layers, d, heads, d_ff, kconv) = (key("encoder.n_layers")?, key("encoder.d_model")?, key("encoder.n_heads")?, key("encoder.d_ff")?, key("encoder.conv_kernel")?);
-    let (sub_factor, sub_k, feat_in) = (key("encoder.subsampling_factor")?, key("encoder.subs_kernel_size")?, key("encoder.feat_in")?);
-    if heads == 0 || d % heads != 0 || (d / heads) % 2 != 0 || kconv % 2 != 1 || sub_k % 2 != 1 || sub_factor != 4 {
-        return Err(String::from("bad GigaAM encoder hyperparameters"));
-    }
-    if g.get_str("stt.gigaam.encoder.self_attention_model")? != "rotary" || g.get_str("stt.gigaam.encoder.conv_norm_type")? != "layer_norm" {
-        return Err(String::from("only rotary attention with a LayerNorm conv module is supported"));
+    let (d, sub_factor, feat_in) = (key("encoder.d_model")?, key("encoder.subsampling_factor")?, key("encoder.feat_in")?);
+    if sub_factor != 4 {
+        return Err(String::from("bad GigaAM encoder subsampling_factor"));
     }
     // Frontend.
     if g.get_str("stt.frontend.type")? != "mel" || g.get_bool("stt.frontend.center")? || g.get_str("stt.frontend.normalize")? != "none" || g.get_f64("stt.frontend.pre_emphasis")? != 0.0 {
@@ -447,60 +975,74 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, host_hea
     let frontend = TorchMel::new(key_usize(g, "stt.frontend.sample_rate")?, n_fft, key_usize(g, "stt.frontend.hop_length")?, &window, filters, n_mels, clamp)?;
 
     let d64 = d as u64;
-    let sub_w = [conv1d_matrix(g, src, ops, "enc.pre_encode.conv.0.weight", sub_k, feat_in, d)?, conv1d_matrix(g, src, ops, "enc.pre_encode.conv.2.weight", sub_k, d, d)?];
-    let sub_b = [vecw(g, src, ops, "enc.pre_encode.conv.0.bias", d)?, vecw(g, src, ops, "enc.pre_encode.conv.2.bias", d)?];
-    let mut layers = Vec::with_capacity(n_layers);
-    for li in 0..n_layers {
-        let p = format!("enc.blocks.{}", li);
-        let n = |s: &str| format!("{}.{}", p, s);
-        let qi = g.expect(&n("attn.linear_q.weight"), &[d64, d64])?;
-        let ki = g.expect(&n("attn.linear_k.weight"), &[d64, d64])?;
-        let mut qk_b = host(g, src, &n("attn.linear_q.bias"), &[d64])?;
-        qk_b.extend_from_slice(&host(g, src, &n("attn.linear_k.bias"), &[d64])?);
-        let ff = |ops: &mut dyn WeightSink, which: &str| -> Result<(Weight, Weight, Weight, Weight), String> {
-            Ok((
-                mat(g, src, ops, &n(&format!("{}.linear1.weight", which)), &[d64, d_ff as u64], d_ff, d)?,
-                vecw(g, src, ops, &n(&format!("{}.linear1.bias", which)), d_ff)?,
-                mat(g, src, ops, &n(&format!("{}.linear2.weight", which)), &[d_ff as u64, d64], d, d_ff)?,
-                vecw(g, src, ops, &n(&format!("{}.linear2.bias", which)), d)?,
-            ))
-        };
-        let (ff1_up, ff1_up_b, ff1_down, ff1_down_b) = ff(ops, "ff1")?;
-        let (ff2_up, ff2_up_b, ff2_down, ff2_down_b) = ff(ops, "ff2")?;
-        layers.push(Layer {
-            norm_ff1: norm(g, src, ops, &n("norm_ff1"), d)?,
-            ff1_up,
-            ff1_up_b,
-            ff1_down,
-            ff1_down_b,
-            norm_attn: norm(g, src, ops, &n("norm_attn"), d)?,
-            qk: mat_from(g, src, ops, &n("attn.qk"), &[qi, ki], 2 * d, d)?,
-            qk_b: ops.weight_f32(&qk_b, 1, 2 * d).map_err(|e| format!("{}: {}", n("attn.qk bias"), e))?,
-            v: mat(g, src, ops, &n("attn.linear_v.weight"), &[d64, d64], d, d)?,
-            v_b: vecw(g, src, ops, &n("attn.linear_v.bias"), d)?,
-            out: mat(g, src, ops, &n("attn.linear_out.weight"), &[d64, d64], d, d)?,
-            out_b: vecw(g, src, ops, &n("attn.linear_out.bias"), d)?,
-            norm_conv: norm(g, src, ops, &n("norm_conv"), d)?,
-            pw1: mat(g, src, ops, &n("conv.pointwise1.weight"), &[1, d64, 2 * d64], 2 * d, d)?,
-            pw1_b: vecw(g, src, ops, &n("conv.pointwise1.bias"), 2 * d)?,
-            dw: mat(g, src, ops, &n("conv.depthwise.weight"), &[kconv as u64, 1, d64], d, kconv)?,
-            dw_b: vecw(g, src, ops, &n("conv.depthwise.bias"), d)?,
-            conv_ln: norm(g, src, ops, &n("conv.ln"), d)?,
-            pw2: mat(g, src, ops, &n("conv.pointwise2.weight"), &[1, d64, d64], d, d)?,
-            pw2_b: vecw(g, src, ops, &n("conv.pointwise2.bias"), d)?,
-            norm_ff2: norm(g, src, ops, &n("norm_ff2"), d)?,
-            ff2_up,
-            ff2_up_b,
-            ff2_down,
-            ff2_down_b,
-            norm_out: norm(g, src, ops, &n("norm_out"), d)?,
-        });
-    }
-    let rope_base = match std::env::var("VOXASR_ROPE_BASE").ok().and_then(|v| v.parse::<f64>().ok()) {
-        Some(b) => b,
-        None => g.get_f64("stt.gigaam.encoder.rope_base").or_else(|_| g.get_f64("stt.gigaam.encoder.pos_emb_max_len"))?,
+    let enc_type = g.get_str("stt.gigaam.encoder.type").unwrap_or("conformer");
+    let encoder = match enc_type {
+        "zapformer" => GigaEncoder::Zapformer(Box::new(load_zapformer(g, src, ops, feat_in, d)?)),
+        "conformer" => {
+            let (n_layers, heads, d_ff, kconv, sub_k) = (key("encoder.n_layers")?, key("encoder.n_heads")?, key("encoder.d_ff")?, key("encoder.conv_kernel")?, key("encoder.subs_kernel_size")?);
+            if heads == 0 || d % heads != 0 || (d / heads) % 2 != 0 || kconv % 2 != 1 || sub_k % 2 != 1 {
+                return Err(String::from("bad GigaAM encoder hyperparameters"));
+            }
+            if g.get_str("stt.gigaam.encoder.self_attention_model")? != "rotary" || g.get_str("stt.gigaam.encoder.conv_norm_type")? != "layer_norm" {
+                return Err(String::from("only rotary attention with a LayerNorm conv module is supported"));
+            }
+            let sub_w = [conv1d_matrix(g, src, ops, "enc.pre_encode.conv.0.weight", sub_k, feat_in, d)?, conv1d_matrix(g, src, ops, "enc.pre_encode.conv.2.weight", sub_k, d, d)?];
+            let sub_b = [vecw(g, src, ops, "enc.pre_encode.conv.0.bias", d)?, vecw(g, src, ops, "enc.pre_encode.conv.2.bias", d)?];
+            let mut layers = Vec::with_capacity(n_layers);
+            for li in 0..n_layers {
+                let p = format!("enc.blocks.{}", li);
+                let n = |s: &str| format!("{}.{}", p, s);
+                let qi = g.expect(&n("attn.linear_q.weight"), &[d64, d64])?;
+                let ki = g.expect(&n("attn.linear_k.weight"), &[d64, d64])?;
+                let mut qk_b = host(g, src, &n("attn.linear_q.bias"), &[d64])?;
+                qk_b.extend_from_slice(&host(g, src, &n("attn.linear_k.bias"), &[d64])?);
+                let ff = |ops: &mut dyn WeightSink, which: &str| -> Result<(Weight, Weight, Weight, Weight), String> {
+                    Ok((
+                        mat(g, src, ops, &n(&format!("{}.linear1.weight", which)), &[d64, d_ff as u64], d_ff, d)?,
+                        vecw(g, src, ops, &n(&format!("{}.linear1.bias", which)), d_ff)?,
+                        mat(g, src, ops, &n(&format!("{}.linear2.weight", which)), &[d_ff as u64, d64], d, d_ff)?,
+                        vecw(g, src, ops, &n(&format!("{}.linear2.bias", which)), d)?,
+                    ))
+                };
+                let (ff1_up, ff1_up_b, ff1_down, ff1_down_b) = ff(ops, "ff1")?;
+                let (ff2_up, ff2_up_b, ff2_down, ff2_down_b) = ff(ops, "ff2")?;
+                layers.push(Layer {
+                    norm_ff1: norm(g, src, ops, &n("norm_ff1"), d)?,
+                    ff1_up,
+                    ff1_up_b,
+                    ff1_down,
+                    ff1_down_b,
+                    norm_attn: norm(g, src, ops, &n("norm_attn"), d)?,
+                    qk: mat_from(g, src, ops, &n("attn.qk"), &[qi, ki], 2 * d, d)?,
+                    qk_b: ops.weight_f32(&qk_b, 1, 2 * d).map_err(|e| format!("{}: {}", n("attn.qk bias"), e))?,
+                    v: mat(g, src, ops, &n("attn.linear_v.weight"), &[d64, d64], d, d)?,
+                    v_b: vecw(g, src, ops, &n("attn.linear_v.bias"), d)?,
+                    out: mat(g, src, ops, &n("attn.linear_out.weight"), &[d64, d64], d, d)?,
+                    out_b: vecw(g, src, ops, &n("attn.linear_out.bias"), d)?,
+                    norm_conv: norm(g, src, ops, &n("norm_conv"), d)?,
+                    pw1: mat(g, src, ops, &n("conv.pointwise1.weight"), &[1, d64, 2 * d64], 2 * d, d)?,
+                    pw1_b: vecw(g, src, ops, &n("conv.pointwise1.bias"), 2 * d)?,
+                    dw: mat(g, src, ops, &n("conv.depthwise.weight"), &[kconv as u64, 1, d64], d, kconv)?,
+                    dw_b: vecw(g, src, ops, &n("conv.depthwise.bias"), d)?,
+                    conv_ln: norm(g, src, ops, &n("conv.ln"), d)?,
+                    pw2: mat(g, src, ops, &n("conv.pointwise2.weight"), &[1, d64, d64], d, d)?,
+                    pw2_b: vecw(g, src, ops, &n("conv.pointwise2.bias"), d)?,
+                    norm_ff2: norm(g, src, ops, &n("norm_ff2"), d)?,
+                    ff2_up,
+                    ff2_up_b,
+                    ff2_down,
+                    ff2_down_b,
+                    norm_out: norm(g, src, ops, &n("norm_out"), d)?,
+                });
+            }
+            let rope_base = match std::env::var("VOXASR_ROPE_BASE").ok().and_then(|v| v.parse::<f64>().ok()) {
+                Some(b) => b,
+                None => g.get_f64("stt.gigaam.encoder.rope_base").or_else(|_| g.get_f64("stt.gigaam.encoder.pos_emb_max_len"))?,
+            };
+            GigaEncoder::Conformer(Encoder { d_model: d, heads, d_ff, kconv, n_mels, sub_k, sub_w, sub_b, rope_base, layers })
+        }
+        other => return Err(format!("unsupported GigaAM encoder type '{}'", other)),
     };
-    let encoder = Encoder { d_model: d, heads, d_ff, kconv, n_mels, sub_k, sub_w, sub_b, rope_base, layers };
 
     // RNN-T head.
     let dims = head_dims(g)?;

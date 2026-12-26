@@ -461,6 +461,24 @@ impl Gguf {
         }
     }
 
+    pub fn get_floats(&self, key: &str) -> Result<Vec<f64>, String> {
+        match self.get(key) {
+            Some(Value::Arr(items)) => {
+                let mut out: Vec<f64> = Vec::with_capacity(items.len());
+                for it in items {
+                    match it {
+                        Value::Float(v) => out.push(*v),
+                        Value::UInt(v) => out.push(*v as f64),
+                        Value::Int(v) => out.push(*v as f64),
+                        _ => return Err(format!("key {} holds a non-number", key)),
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err(format!("missing float array {}", key)),
+        }
+    }
+
     pub fn find(&self, name: &str) -> Result<usize, String> {
         let mut i = 0;
         while i < self.tensors.len() {

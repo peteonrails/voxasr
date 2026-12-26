@@ -1457,6 +1457,310 @@ impl Ops for CpuOps {
         self.note("argmax_rows", t0);
     }
 
+    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, weight: &Weight, eps: f32) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && cols > 0 && crate::extents::fits(x.len, rows, cols) && crate::extents::fits(out.len, rows, cols), "rms_norm: shapes");
+        let weights = self.weights.clone();
+        let w = weights.rows(weight);
+        assert!(w.len() == cols, "rms_norm: weight len");
+        let par = self.par.clone();
+        let parts = self.parts(rows, rows * cols);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(cols).enumerate() {
+                    let xr = &xs[(first + r) * cols..(first + r + 1) * cols];
+                    let mut sum_sq = 0.0f32;
+                    for &v in xr {
+                        sum_sq += v * v;
+                    }
+                    let inv = 1.0 / (sum_sq / (cols as f32) + eps).sqrt();
+                    for c in 0..cols {
+                        row[c] = xr[c] * inv * w[c];
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("rms_norm", t0);
+    }
+
+    fn rope_interleaved(&mut self, x: Buf, out: Buf, rows: usize, heads: usize, dk: usize, table: Buf) {
+        let t0 = self.clock();
+        assert!(dk % 2 == 0, "rope_interleaved: odd dk");
+        let d = heads * dk;
+        assert!(crate::extents::fits(x.len, rows, d) && crate::extents::fits(out.len, rows, d) && crate::extents::fits(table.len, rows, dk), "rope_interleaved: shapes");
+        let par = self.par.clone();
+        let parts = self.parts(rows, rows * d);
+        let half = dk / 2;
+        let in_place = x.id == out.id;
+        let mut o = self.take(out);
+        {
+            let tb = &self.bufs[table.id as usize][table.off..];
+            if in_place {
+                assert!(x.off == out.off, "rope_interleaved: in-place offset mismatch");
+                rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * d], d, rows, parts, &|first, chunk| {
+                    for (r, row) in chunk.chunks_mut(d).enumerate() {
+                        let i = first + r;
+                        let (cs, sn) = (&tb[i * dk..i * dk + half], &tb[i * dk + half..(i + 1) * dk]);
+                        for h in 0..heads {
+                            let b = h * dk;
+                            for e in 0..half {
+                                let (x0, x1) = (row[b + 2 * e], row[b + 2 * e + 1]);
+                                row[b + 2 * e] = x0 * cs[e] - x1 * sn[e];
+                                row[b + 2 * e + 1] = x0 * sn[e] + x1 * cs[e];
+                            }
+                        }
+                    }
+                });
+            } else {
+                let xs = &self.bufs[x.id as usize][x.off..];
+                rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * d], d, rows, parts, &|first, chunk| {
+                    for (r, row) in chunk.chunks_mut(d).enumerate() {
+                        let i = first + r;
+                        let (cs, sn) = (&tb[i * dk..i * dk + half], &tb[i * dk + half..(i + 1) * dk]);
+                        let xr = &xs[i * d..(i + 1) * d];
+                        for h in 0..heads {
+                            let b = h * dk;
+                            for e in 0..half {
+                                let (x0, x1) = (xr[b + 2 * e], xr[b + 2 * e + 1]);
+                                row[b + 2 * e] = x0 * cs[e] - x1 * sn[e];
+                                row[b + 2 * e + 1] = x0 * sn[e] + x1 * cs[e];
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        self.give(out, o);
+        self.note("rope_interleaved", t0);
+    }
+
+    fn scale_add(&mut self, x: Buf, y: Buf, out: Buf, n: usize, alpha: f32, beta: f32) {
+        let t0 = self.clock();
+        assert!(x.len >= n && y.len >= n && out.len >= n, "scale_add: shapes");
+        let mut o = self.take(out);
+        if x.id == out.id && y.id == out.id {
+            for i in 0..n {
+                let vx = if alpha != 0.0 { alpha * o[x.off + i] } else { 0.0 };
+                let vy = if beta != 0.0 { beta * o[y.off + i] } else { 0.0 };
+                o[out.off + i] = vx + vy;
+            }
+        } else if x.id == out.id {
+            let ys = &self.bufs[y.id as usize][y.off..y.off + n];
+            for i in 0..n {
+                let vx = if alpha != 0.0 { alpha * o[x.off + i] } else { 0.0 };
+                let vy = if beta != 0.0 { beta * ys[i] } else { 0.0 };
+                o[out.off + i] = vx + vy;
+            }
+        } else if y.id == out.id {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + n];
+            for i in 0..n {
+                let vx = if alpha != 0.0 { alpha * xs[i] } else { 0.0 };
+                let vy = if beta != 0.0 { beta * o[y.off + i] } else { 0.0 };
+                o[out.off + i] = vx + vy;
+            }
+        } else {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + n];
+            let ys = &self.bufs[y.id as usize][y.off..y.off + n];
+            for i in 0..n {
+                let vx = if alpha != 0.0 { alpha * xs[i] } else { 0.0 };
+                let vy = if beta != 0.0 { beta * ys[i] } else { 0.0 };
+                o[out.off + i] = vx + vy;
+            }
+        }
+        self.give(out, o);
+        self.note("scale_add", t0);
+    }
+
+    fn gated_mul(&mut self, x: Buf, gate: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, gate_stride: usize, gate_col: usize) {
+        let t0 = self.clock();
+        assert!(
+            cols <= x_stride
+                && gate_col + cols <= gate_stride
+                && (rows == 0 || ((rows - 1) * x_stride + cols <= x.len && (rows - 1) * gate_stride + gate_col + cols <= gate.len))
+                && crate::extents::fits(out.len, rows, cols),
+            "gated_mul: shapes"
+        );
+        assert!(gate.id != out.id, "gated_mul: gate aliases out");
+        let in_place = x.id == out.id;
+        let par = self.par.clone();
+        let parts = self.parts(rows, rows * cols);
+        let mut o = self.take(out);
+        {
+            let gs = &self.bufs[gate.id as usize][gate.off..];
+            if in_place {
+                assert!(x.off == out.off && x_stride == cols, "gated_mul: in-place stride mismatch");
+                rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
+                    for (r, row) in chunk.chunks_mut(cols).enumerate() {
+                        let gr = &gs[(first + r) * gate_stride + gate_col..];
+                        for c in 0..cols {
+                            row[c] *= 1.0 / (1.0 + (-gr[c]).exp());
+                        }
+                    }
+                });
+            } else {
+                let xs = &self.bufs[x.id as usize][x.off..];
+                rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
+                    for (r, row) in chunk.chunks_mut(cols).enumerate() {
+                        let xr = &xs[(first + r) * x_stride..];
+                        let gr = &gs[(first + r) * gate_stride + gate_col..];
+                        for c in 0..cols {
+                            row[c] = xr[c] * (1.0 / (1.0 + (-gr[c]).exp()));
+                        }
+                    }
+                });
+            }
+        }
+        self.give(out, o);
+        self.note("gated_mul", t0);
+    }
+
+    fn temporal_mean_add(&mut self, x: Buf, out: Buf, t: usize, c: usize, weight: &Weight) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && crate::extents::fits(x.len, t, c) && crate::extents::fits(out.len, t, c), "temporal_mean_add: shapes");
+        if t == 0 || c == 0 {
+            return;
+        }
+        let weights = self.weights.clone();
+        let w = weights.rows(weight);
+        assert!(w.len() == c, "temporal_mean_add: weight len");
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + t * c];
+            let mut mean = vec![0.0f32; c];
+            for r in 0..t {
+                let row = &xs[r * c..(r + 1) * c];
+                for ch in 0..c {
+                    mean[ch] += row[ch];
+                }
+            }
+            let inv_t = 1.0 / (t as f32);
+            for ch in 0..c {
+                mean[ch] = mean[ch] * inv_t * w[ch];
+            }
+            let os = &mut o[out.off..out.off + t * c];
+            for r in 0..t {
+                let row = &mut os[r * c..(r + 1) * c];
+                for ch in 0..c {
+                    row[ch] += mean[ch];
+                }
+            }
+        }
+        self.give(out, o);
+        self.note("temporal_mean_add", t0);
+    }
+
+    fn unfold2d(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, stride: usize, pad_t_top: usize, pad_t_bot: usize, pad_f_left: usize, pad_f_right: usize) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && stride > 0 && t_in + pad_t_top + pad_t_bot >= 3 && f_in + pad_f_left + pad_f_right >= 3, "unfold2d: shapes");
+        let t_out = (t_in + pad_t_top + pad_t_bot - 3) / stride + 1;
+        let f_out = (f_in + pad_f_left + pad_f_right - 3) / stride + 1;
+        let inner = 9 * c;
+        let row_w = inner.div_ceil(8) * 8;
+        assert!(crate::extents::fits(x.len, t_in * f_in, c) && crate::extents::fits(out.len, t_out * f_out, row_w), "unfold2d: buffer");
+        let par = self.par.clone();
+        let parts = self.parts(t_out, t_out * f_out * row_w);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t_out * f_out * row_w], f_out * row_w, t_out, parts, &|first, chunk| {
+                for (r, t_slice) in chunk.chunks_mut(f_out * row_w).enumerate() {
+                    let to = first + r;
+                    for fo in 0..f_out {
+                        let dst = &mut t_slice[fo * row_w..(fo + 1) * row_w];
+                        for kt in 0..3 {
+                            let ti = (to * stride + kt) as isize - pad_t_top as isize;
+                            for kf in 0..3 {
+                                let fi = (fo * stride + kf) as isize - pad_f_left as isize;
+                                let cell = &mut dst[(kt * 3 + kf) * c..(kt * 3 + kf + 1) * c];
+                                if ti >= 0 && (ti as usize) < t_in && fi >= 0 && (fi as usize) < f_in {
+                                    let src = ((ti as usize) * f_in + (fi as usize)) * c;
+                                    cell.copy_from_slice(&xs[src..src + c]);
+                                } else {
+                                    cell.fill(0.0);
+                                }
+                            }
+                        }
+                        if row_w > inner {
+                            dst[inner..row_w].fill(0.0);
+                        }
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("unfold2d", t0);
+    }
+
+    fn dwconv2d_k3(&mut self, x: Buf, out: Buf, t: usize, f: usize, c: usize, pad_t_top: usize, pad_f_left: usize, w: &Weight, bias: &Weight) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && crate::extents::fits(x.len, t * f, c) && crate::extents::fits(out.len, t * f, c), "dwconv2d_k3: shapes");
+        let weights = self.weights.clone();
+        let ws = weights.rows(w);
+        let bs = weights.rows(bias);
+        assert!(ws.len() == c * 9 && bs.len() == c, "dwconv2d_k3: weight len");
+        let par = self.par.clone();
+        let parts = self.parts(t, t * f * c * 9);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t * f * c], f * c, t, parts, &|first, chunk| {
+                for (r, t_slice) in chunk.chunks_mut(f * c).enumerate() {
+                    let to = first + r;
+                    for fo in 0..f {
+                        let dst = &mut t_slice[fo * c..(fo + 1) * c];
+                        dst.copy_from_slice(bs);
+                        for kt in 0..3 {
+                            let ti = (to + kt) as isize - pad_t_top as isize;
+                            if ti < 0 || (ti as usize) >= t {
+                                continue;
+                            }
+                            for kf in 0..3 {
+                                let fi = (fo + kf) as isize - pad_f_left as isize;
+                                if fi < 0 || (fi as usize) >= f {
+                                    continue;
+                                }
+                                let src = &xs[((ti as usize) * f + (fi as usize)) * c..];
+                                let k = kt * 3 + kf;
+                                for ch in 0..c {
+                                    dst[ch] += ws[ch * 9 + k] * src[ch];
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("dwconv2d_k3", t0);
+    }
+
+    fn transpose_last2(&mut self, x: Buf, out: Buf, batch: usize, m: usize, n: usize) {
+        let t0 = self.clock();
+        let mn = m * n;
+        assert!(x.id != out.id && crate::extents::fits(x.len, batch, mn) && crate::extents::fits(out.len, batch, mn), "transpose_last2: shapes");
+        let par = self.par.clone();
+        let parts = self.parts(batch, batch * mn);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + batch * mn], mn, batch, parts, &|first, chunk| {
+                for (r, dst) in chunk.chunks_mut(mn).enumerate() {
+                    let src = &xs[(first + r) * mn..(first + r + 1) * mn];
+                    for i in 0..m {
+                        for j in 0..n {
+                            dst[j * m + i] = src[i * n + j];
+                        }
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("transpose_last2", t0);
+    }
+
     fn flush(&mut self) -> Result<(), EngineError> {
         Ok(())
     }

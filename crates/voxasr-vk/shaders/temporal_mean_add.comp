@@ -1,0 +1,16 @@
+#version 460
+#include "common.glsl"
+// For each channel ch: m = mean_r(x[r][ch]) * w[ch]; o[r][ch] += m.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uvec2 x; uvec2 o; uvec2 w; uint t; uint c; } p;
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= p.c || p.t == 0u) return;
+    FBuf X = FBuf(p.x);
+    FBuf O = FBuf(p.o);
+    FBuf W = FBuf(p.w);
+    float s = 0.0;
+    for (uint r = 0u; r < p.t; r++) s += X.v[r * p.c + ch];
+    float m = (s / float(p.t)) * W.v[ch];
+    for (uint r = 0u; r < p.t; r++) O.v[r * p.c + ch] += m;
+}

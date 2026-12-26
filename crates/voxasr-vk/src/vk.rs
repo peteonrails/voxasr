@@ -86,6 +86,7 @@ const K_UNFOLD2D: u32 = 68;
 const K_DWCONV2D_K3: u32 = 69;
 const K_TRANSPOSE_LAST2: u32 = 70;
 const K_SWIGLU: u32 = 71;
+const K_MUL: u32 = 72;
 /// Longest K the one-row F16 product takes (its shared activation row).
 const GEMV1_F16_MAX_K: usize = 5120;
 /// Most keys `mha` takes (its score array).
@@ -1637,6 +1638,22 @@ impl Ops for VkOps {
         p.push(alpha.to_bits());
         p.push(beta.to_bits());
         self.dispatch(K_SCALE_ADD, &p, ceil_div(n, 256), 1, 1, n as f64);
+    }
+
+    fn mul(&mut self, x: Buf, y: Buf, out: Buf, n: usize) {
+        if x.len < n || y.len < n || out.len < n {
+            self.keep(Err(EngineError::Failed(String::from("mul: bad shape"))));
+            return;
+        }
+        if n == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(7);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(y));
+        push_addr(&mut p, self.baddr(out));
+        p.push(n as u32);
+        self.dispatch(K_MUL, &p, ceil_div(n, 256), 1, 1, n as f64);
     }
 
     fn gated_mul(&mut self, x: Buf, gate: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, gate_stride: usize, gate_col: usize) {

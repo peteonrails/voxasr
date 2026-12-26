@@ -32,6 +32,7 @@ pub mod cohere;
 pub mod cohere_v2;
 pub mod conformer;
 pub mod diarize;
+pub mod dolphin;
 pub mod cpu;
 pub mod ecapa;
 pub mod extents;

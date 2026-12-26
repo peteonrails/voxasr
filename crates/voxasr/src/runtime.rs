@@ -31,6 +31,7 @@ use voxasr_core::gigaam::{self, GigaAm};
 use voxasr_core::sensevoice::{self, SenseVoice};
 use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
 use voxasr_core::kernels::KernelSet;
+use voxasr_core::kyutai_stt::{self, KyutaiStt};
 use voxasr_core::mel::{Frontend, MelConfig};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
@@ -199,7 +200,7 @@ impl ModelInfo {
     /// TDT head, Parakeet-architecture RNN-T models (Nemotron ASR), GigaAM
     /// RNN-T and SenseVoice (CTC). Callers route other files elsewhere.
     pub fn transcribes(&self) -> bool {
-        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc"))
+        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc") | ("kyutai_stt", "delayed_streams"))
     }
 }
 
@@ -335,6 +336,7 @@ impl Runtime {
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::CohereV2 => Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::KyutaiStt => Def::KyutaiStt(kyutai_stt::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -360,14 +362,17 @@ impl Runtime {
                 let reserve = ctx.buffer(arena_reserve(), false).ok();
                 let mut loader = VkLoader::new(&ctx)?;
                 let a = arch(&g)?;
-                let skip_word_emb = matches!(a, Arch::XlmrPunct);
+                let skip_host_emb = |name: &str| match a {
+                    Arch::XlmrPunct => name == "emb.word.weight",
+                    Arch::KyutaiStt => name == "lm.text_emb.weight" || name.starts_with("lm.emb."),
+                    _ => false,
+                };
                 // F16 and Q4_K tensors are used in place (Q8_0 is repacked).
-                // For XLM-R punctuation, `emb.word.weight` stays on the host so
-                // we don't upload 204 MB of lookup rows to VRAM.
+                // Host-only embedding tables stay off VRAM.
                 let f16: Vec<(usize, usize)> = g
                     .tensors
                     .iter()
-                    .filter(|t| !(skip_word_emb && t.name == "emb.word.weight"))
+                    .filter(|t| !skip_host_emb(&t.name))
                     .filter(|t| t.dtype == gguf::TYPE_F16 || t.dtype == gguf::TYPE_Q4_K)
                     .map(|t| (t.start, t.nbytes))
                     .collect();
@@ -375,7 +380,7 @@ impl Runtime {
                 let q8: Vec<(usize, usize)> = g
                     .tensors
                     .iter()
-                    .filter(|t| !(skip_word_emb && t.name == "emb.word.weight"))
+                    .filter(|t| !skip_host_emb(&t.name))
                     .filter(|t| t.dtype == gguf::TYPE_Q8_0)
                     .map(|t| (t.start, t.nbytes))
                     .collect();
@@ -399,6 +404,7 @@ impl Runtime {
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::CohereV2 => (Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::KyutaiStt => (Def::KyutaiStt(kyutai_stt::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -416,7 +422,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::KyutaiStt(_) => {}
             }
         }
         let mel = match &def {
@@ -425,7 +431,7 @@ impl Runtime {
             Def::Cohere(c) => Some(&c.mel),
             Def::CohereV2(c) => Some(&c.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) | Def::KyutaiStt(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -518,6 +524,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
             Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") => String::from("transformer"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
+            Ok("kyutai_stt") => String::from("delayed_streams"),
             Ok("xlmr_punct") => String::from("punctuation"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
         },
@@ -541,6 +548,7 @@ enum Arch {
     Sortformer,
     Cohere,
     CohereV2,
+    KyutaiStt,
     Ecapa,
     XlmrPunct,
 }
@@ -553,6 +561,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
+        "kyutai_stt" => Ok(Arch::KyutaiStt),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
         "xlmr_punct" => Ok(Arch::XlmrPunct),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
@@ -569,6 +578,7 @@ pub(crate) enum Def {
     Sortformer(Sortformer),
     Cohere(Cohere),
     CohereV2(CohereV2),
+    KyutaiStt(KyutaiStt),
     Ecapa(Ecapa),
     Whisper(voxasr_core::whisper::Whisper),
     XlmrPunct(XlmrPunctModel),
@@ -755,7 +765,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::KyutaiStt(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -768,7 +778,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::KyutaiStt(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -779,7 +789,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Cohere(_) | Def::CohereV2(_) => (None, None),
+            Def::Cohere(_) | Def::CohereV2(_) | Def::KyutaiStt(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -942,6 +952,9 @@ impl Session {
     /// with the same or a shorter length.
     pub fn prepare(&mut self, seconds: f64) -> Result<(), Error> {
         let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
+        if let Def::KyutaiStt(_) = &self.model.def {
+            return Ok(());
+        }
         if let Def::SenseVoice(sv) = &self.model.clone().def {
             return self.ensure_ctc(sv, sv.frontend.n_frames(samples));
         }
@@ -1299,6 +1312,39 @@ impl Session {
         Ok(Transcript { text: texts.join(" "), tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
+    fn transcribe_kyutai_stt(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        if pcm.is_empty() {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::KyutaiStt(k) = &model.def else { unreachable!() };
+        let (pcm_24k, n_frames, n_prefix) = k.prepare_audio(pcm);
+        let mel_ms = ms(t0);
+
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            let need = ((n_frames * 2 * k.mimi.dim).max(19206 * 64) * 4) as u64;
+            v.ensure_staging(need)?;
+        }
+        model.release_reserve();
+
+        let t1 = Instant::now();
+        let codes = k.encode_mimi(self.ops.ops(), &pcm_24k, n_frames)?;
+        let encode_ms = ms(t1);
+
+        let t2 = Instant::now();
+        let frame_tokens = k.decode_lm(self.ops.ops(), &codes)?;
+        let out = k.decode_tokens(&frame_tokens, n_prefix);
+        let decode_ms = ms(t2);
+
+        Ok(Transcript {
+            text: out.text,
+            tokens: out.tokens,
+            words: out.words,
+            timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) },
+        })
+    }
+
     /// Debug hook (Cohere): run the encoder on `pcm` and return each
     /// stage's output, read back after it ran: the subsampling, every
     /// conformer layer, and the projection to the decoder width.
@@ -1390,6 +1436,9 @@ impl Session {
         }
         if let Def::CohereV2(_) = self.model.def {
             return self.transcribe_cohere_v2(pcm);
+        }
+        if let Def::KyutaiStt(_) = self.model.def {
+            return self.transcribe_kyutai_stt(pcm);
         }
         let model = self.model.clone();
         let cuts = self.segment_cuts(pcm)?;

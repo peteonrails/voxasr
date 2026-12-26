@@ -34,6 +34,7 @@ use voxasr_core::kernels::KernelSet;
 use voxasr_core::mel::{Frontend, MelConfig};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
+use voxasr_core::paraformer::{self, Paraformer};
 use voxasr_core::parakeet::{self, Parakeet, Word};
 use voxasr_core::sortformer::{self, Sortformer};
 use voxasr_core::tdt::{DecodeState, TdtHead};
@@ -199,7 +200,10 @@ impl ModelInfo {
     /// TDT head, Parakeet-architecture RNN-T models (Nemotron ASR), GigaAM
     /// RNN-T and SenseVoice (CTC). Callers route other files elsewhere.
     pub fn transcribes(&self) -> bool {
-        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc"))
+        matches!(
+            (self.architecture.as_str(), self.head.as_str()),
+            ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc") | ("paraformer", "cif")
+        )
     }
 }
 
@@ -331,6 +335,7 @@ impl Runtime {
                     Arch::Parakeet => Def::Parakeet(parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
                     Arch::GigaAm => Def::GigaAm(gigaam::load(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
                     Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Paraformer => Def::Paraformer(paraformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
@@ -395,6 +400,7 @@ impl Runtime {
                         (Def::GigaAm(def), Some(dec))
                     }
                     Arch::SenseVoice => (Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Paraformer => (Def::Paraformer(paraformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
@@ -416,7 +422,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) => {}
             }
         }
         let mel = match &def {
@@ -425,7 +431,7 @@ impl Runtime {
             Def::Cohere(c) => Some(&c.mel),
             Def::CohereV2(c) => Some(&c.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::XlmrPunct(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -518,6 +524,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
             Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") => String::from("transformer"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
+            Ok("paraformer") => String::from("cif"),
             Ok("xlmr_punct") => String::from("punctuation"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
         },
@@ -538,6 +545,7 @@ enum Arch {
     Parakeet,
     GigaAm,
     SenseVoice,
+    Paraformer,
     Sortformer,
     Cohere,
     CohereV2,
@@ -550,6 +558,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "parakeet" => Ok(Arch::Parakeet),
         "gigaam" => Ok(Arch::GigaAm),
         "sensevoice" => Ok(Arch::SenseVoice),
+        "paraformer" => Ok(Arch::Paraformer),
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
@@ -566,6 +575,7 @@ pub(crate) enum Def {
     Parakeet(Parakeet),
     GigaAm(GigaAm),
     SenseVoice(SenseVoice),
+    Paraformer(Paraformer),
     Sortformer(Sortformer),
     Cohere(Cohere),
     CohereV2(CohereV2),
@@ -669,6 +679,7 @@ impl Model {
             (Def::Ecapa(e), _) => e.cfg.sample_rate,
             (Def::GigaAm(m), _) => m.frontend.sample_rate,
             (Def::SenseVoice(m), _) => m.frontend.sample_rate,
+            (Def::Paraformer(m), _) => m.frontend.sample_rate,
             (_, Some(f)) => f.cfg.sample_rate,
             (_, None) => 16000,
         }
@@ -755,7 +766,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -768,7 +779,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -779,7 +790,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Cohere(_) | Def::CohereV2(_) => (None, None),
+            Def::Paraformer(_) | Def::Cohere(_) | Def::CohereV2(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -874,6 +885,7 @@ enum EncPlan {
     Fast(Plan),
     Giga(gigaam::Plan),
     Ctc(sensevoice::Plan),
+    Paraformer(paraformer::Plan),
     CohereV2(Box<cohere_v2::Plan>),
 }
 
@@ -883,6 +895,7 @@ impl EncPlan {
             EncPlan::Fast(p) => p.arena,
             EncPlan::Giga(p) => p.arena(),
             EncPlan::Ctc(p) => p.arena,
+            EncPlan::Paraformer(p) => p.arena,
             EncPlan::CohereV2(p) => p.arena,
         }
     }
@@ -892,6 +905,7 @@ impl EncPlan {
             EncPlan::Fast(p) => p.cap_mel,
             EncPlan::Giga(p) => p.cap_mel(),
             EncPlan::Ctc(p) => p.cap,
+            EncPlan::Paraformer(p) => p.cap,
             EncPlan::CohereV2(p) => p.cap_mel,
         }
     }
@@ -944,6 +958,9 @@ impl Session {
         let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
         if let Def::SenseVoice(sv) = &self.model.clone().def {
             return self.ensure_ctc(sv, sv.frontend.n_frames(samples));
+        }
+        if let Def::Paraformer(pf) = &self.model.clone().def {
+            return self.ensure_paraformer(pf, pf.frontend.n_frames(samples));
         }
         let n_mel = match &self.model.def {
             Def::GigaAm(g) => g.frontend.n_frames(samples),
@@ -1132,6 +1149,90 @@ impl Session {
         let frame = ((sv.frontend.hop * sv.frontend.lfr_n * 1000) as i64, sv.frontend.sample_rate.max(1) as i64);
         let words = parakeet::words(&sv.vocab, &emissions, frame);
         Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) } })
+    }
+
+    /// Buffers for a Paraformer model up to `n` LFR frames.
+    fn ensure_paraformer(&mut self, pf: &Paraformer, n: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel() >= n {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let cap = n + n / 4 + 16;
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            let max_bytes = cap * pf.frontend.dim().max(pf.d_model) * 4;
+            v.ensure_staging(max_bytes as u64)?;
+        }
+        self.model.release_reserve();
+        let plan = pf.plan(self.ops.ops(), cap)?;
+        self.mel_host = vec![0.0f32; cap * pf.frontend.dim()];
+        self.proj_host = vec![0.0f32; cap * pf.d_model];
+        self.plan = Some(EncPlan::Paraformer(plan));
+        Ok(())
+    }
+
+    /// Transcribe with a Paraformer model: Kaldi fbank + LFR + CMVN, SAN-M
+    /// encoder + CIF alpha head on device, CIF integrate-and-fire on host,
+    /// SAN-M bidirectional decoder + argmax on device.
+    fn transcribe_paraformer(&mut self, pf: &Paraformer, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let n = pf.frontend.n_frames(pcm.len());
+        if n == 0 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure_paraformer(pf, n)?;
+        let dim = pf.frontend.dim();
+        let d = pf.d_model;
+        pf.frontend.compute(pcm, &mut self.mel_host[..n * dim], model.par.as_ref());
+        pf.input(&self.mel_host, n, &mut self.pos_table);
+        let mel_ms = ms(t0);
+
+        let t1 = Instant::now();
+        let Some(EncPlan::Paraformer(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let mut alphas = vec![0.0f32; n];
+        {
+            let ops = self.ops.ops();
+            ops.upload(plan.x, &self.pos_table[..n * dim])?;
+            pf.run_encoder_and_cif(ops, plan, n);
+            ops.flush()?;
+            ops.read(plan.enc, &mut self.proj_host[..n * d])?;
+            ops.read(plan.alphas, &mut alphas)?;
+        }
+        let encode_ms = ms(t1);
+
+        let t2 = Instant::now();
+        let cif = pf.cif_integrate(&self.proj_host[..n * d], &alphas, n);
+        let l = cif.fire_frames.len();
+        if l == 0 {
+            return Ok(Transcript {
+                text: String::new(),
+                tokens: Vec::new(),
+                words: Vec::new(),
+                timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) },
+            });
+        }
+        let mut best = vec![0.0f32; 2 * l];
+        {
+            let ops = self.ops.ops();
+            ops.upload(plan.dec_x, &cif.embeds[..l * d])?;
+            pf.run_decoder(ops, plan, n, l);
+            ops.flush()?;
+            ops.read(plan.best, &mut best)?;
+        }
+        let tokens: Vec<usize> = (0..l).map(|i| best[2 * i] as usize).collect();
+        let text = paraformer::detokenize(&pf.vocab, &tokens, pf.blank, pf.bos, pf.eos, pf.unk);
+        Ok(Transcript {
+            text,
+            tokens,
+            words: Vec::new(),
+            timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) },
+        })
     }
 
     /// Size the encoder and decoder buffers of a Cohere model for `n_mel` frames.
@@ -1457,6 +1558,9 @@ impl Session {
     fn transcribe_one(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
         if let Def::SenseVoice(sv) = &self.model.clone().def {
             return self.transcribe_ctc(sv, pcm);
+        }
+        if let Def::Paraformer(pf) = &self.model.clone().def {
+            return self.transcribe_paraformer(pf, pcm);
         }
         let t0 = Instant::now();
         let model = self.model.clone();

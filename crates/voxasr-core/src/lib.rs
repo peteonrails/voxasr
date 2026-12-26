@@ -44,6 +44,7 @@ pub mod load;
 pub mod mel;
 pub mod ops;
 pub mod par;
+pub mod paraformer;
 pub mod parakeet;
 pub mod segment;
 pub mod selftest;

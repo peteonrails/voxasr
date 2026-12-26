@@ -40,6 +40,7 @@ use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
 use voxasr_core::paraformer::{self, Paraformer};
 use voxasr_core::parakeet::{self, Parakeet, Word};
+use voxasr_core::qwen3_asr::{self, Qwen3Asr};
 use voxasr_core::sortformer::{self, Sortformer};
 use voxasr_core::tdt::{DecodeState, TdtHead};
 use voxasr_core::xlmr_punct::XlmrPunctModel;
@@ -207,7 +208,7 @@ impl ModelInfo {
     pub fn transcribes(&self) -> bool {
         matches!(
             (self.architecture.as_str(), self.head.as_str()),
-            ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc") | ("paraformer", "cif") | ("moonshine", _) | ("dolphin", "ctc")
+            ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc") | ("paraformer", "cif") | ("moonshine", _) | ("dolphin", "ctc") | ("qwen3_asr", "llm")
         )
     }
 }
@@ -358,6 +359,7 @@ impl Runtime {
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::CohereV2 => Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Moonshine => Def::Moonshine(moonshine::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Qwen3Asr => Def::Qwen3Asr(qwen3_asr::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -427,6 +429,7 @@ impl Runtime {
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::CohereV2 => (Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Moonshine => (Def::Moonshine(moonshine::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Qwen3Asr => (Def::Qwen3Asr(qwen3_asr::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -445,7 +448,7 @@ impl Runtime {
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
                 Def::Canary(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) => {}
             }
         }
         let mel = match &def {
@@ -456,7 +459,7 @@ impl Runtime {
             Def::CohereV2(c) => Some(&c.mel),
             Def::Dolphin(d) => Some(&d.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::XlmrPunct(_) | Def::Moonshine(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::XlmrPunct(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -555,6 +558,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
         head: match g.get_str("general.architecture") {
             Ok("sortformer") => String::from("diarizer"),
             Ok("canary") | Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") => String::from("transformer"),
+            Ok("qwen3_asr") => String::from("llm"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
             Ok("paraformer") => String::from("cif"),
@@ -587,6 +591,7 @@ enum Arch {
     Cohere,
     CohereV2,
     Moonshine,
+    Qwen3Asr,
     Ecapa,
     XlmrPunct,
 }
@@ -604,6 +609,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
         "moonshine" => Ok(Arch::Moonshine),
+        "qwen3_asr" => Ok(Arch::Qwen3Asr),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
         "xlmr_punct" => Ok(Arch::XlmrPunct),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
@@ -625,6 +631,7 @@ pub(crate) enum Def {
     Cohere(Cohere),
     CohereV2(CohereV2),
     Moonshine(Moonshine),
+    Qwen3Asr(Qwen3Asr),
     Ecapa(Ecapa),
     Whisper(voxasr_core::whisper::Whisper),
     XlmrPunct(XlmrPunctModel),
@@ -728,6 +735,7 @@ impl Model {
             (Def::Paraformer(m), _) => m.frontend.sample_rate,
             (Def::Omnilingual(m), _) => m.sample_rate,
             (Def::Moonshine(m), _) => m.sample_rate,
+            (Def::Qwen3Asr(q), _) => q.sample_rate,
             (_, Some(f)) => f.cfg.sample_rate,
             (_, None) => 16000,
         }
@@ -814,7 +822,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -827,7 +835,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -838,7 +846,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) => (None, None),
+            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -938,6 +946,7 @@ enum EncPlan {
     Dolphin(dolphin::Plan),
     CohereV2(Box<cohere_v2::Plan>),
     Moonshine(Box<moonshine::Plan>),
+    Qwen3Asr(Box<qwen3_asr::Plan>),
 }
 
 impl EncPlan {
@@ -951,6 +960,7 @@ impl EncPlan {
             EncPlan::Dolphin(p) => p.arena,
             EncPlan::CohereV2(p) => p.arena,
             EncPlan::Moonshine(p) => p.arena,
+            EncPlan::Qwen3Asr(p) => p.arena,
         }
     }
 
@@ -964,6 +974,7 @@ impl EncPlan {
             EncPlan::Dolphin(p) => p.cap_mel,
             EncPlan::CohereV2(p) => p.cap_mel,
             EncPlan::Moonshine(p) => p.cap_t1,
+            EncPlan::Qwen3Asr(p) => p.cap_mel,
         }
     }
 }
@@ -1031,6 +1042,7 @@ impl Session {
         }
         let n_mel = match &self.model.def {
             Def::GigaAm(g) => g.frontend.n_frames(samples),
+            Def::Qwen3Asr(q) => samples / q.hop_length,
             _ => self.model.frontend().n_frames(samples),
         };
         self.ensure(n_mel)
@@ -1045,6 +1057,9 @@ impl Session {
         }
         if let Def::CohereV2(_) = self.model.def {
             return self.ensure_cohere_v2(n_mel);
+        }
+        if let Def::Qwen3Asr(_) = self.model.def {
+            return self.ensure_qwen3_asr(n_mel);
         }
         if let Some(p) = &self.plan {
             if p.cap_mel() >= n_mel {
@@ -1767,6 +1782,53 @@ impl Session {
         Ok(Transcript { text: texts.join(" "), tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
+    fn ensure_qwen3_asr(&mut self, n_mel: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel() >= n_mel {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let cap = (n_mel + n_mel / 4 + 64).max(100);
+        let model = self.model.clone();
+        let Def::Qwen3Asr(q) = &model.def else { unreachable!() };
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging(q.staging_bytes() as u64)?;
+        }
+        model.release_reserve();
+        let plan = q.plan(self.ops.ops(), cap)?;
+        self.plan = Some(EncPlan::Qwen3Asr(Box::new(plan)));
+        Ok(())
+    }
+
+    fn transcribe_qwen3_asr(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::Qwen3Asr(q) = &model.def else { unreachable!() };
+        if pcm.len() < q.hop_length {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        let mel = q.compute_mel(pcm, model.par.as_ref());
+        if mel.n_len == 0 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        let mel_ms = ms(t0);
+        self.ensure_qwen3_asr(mel.n_len)?;
+        let Some(EncPlan::Qwen3Asr(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let t1 = Instant::now();
+        let ops = self.ops.ops();
+        let (t_enc, audio_emb) = q.encode(ops, plan, &mel)?;
+        let encode_ms = ms(t1);
+        let t2 = Instant::now();
+        let tokens = q.decode(ops, plan, t_enc, &audio_emb)?;
+        let text = q.detokenize(&tokens);
+        let decode_ms = ms(t2);
+        Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
     /// Debug hook (Cohere): run the encoder on `pcm` and return each
     /// stage's output, read back after it ran: the subsampling, every
     /// conformer layer, and the projection to the decoder width.
@@ -1903,6 +1965,9 @@ impl Session {
         }
         if let Def::Moonshine(_) = self.model.def {
             return self.transcribe_moonshine(pcm);
+        }
+        if let Def::Qwen3Asr(_) = self.model.def {
+            return self.transcribe_qwen3_asr(pcm);
         }
         let model = self.model.clone();
         let cuts = self.segment_cuts(pcm)?;

@@ -218,3 +218,67 @@ pub fn log_mel(samples: &[f32], filters: &[f32], n_mel: usize, n_fft: usize, t: 
     let n_len_org = if n_samples + stage_2_pad >= N_FFT { 1 + (n_samples + stage_2_pad - N_FFT) / HOP_LENGTH } else { 1 };
     Mel { n_mel, n_len, n_len_org, data }
 }
+
+/// Unpadded Whisper log-mel spectrogram matching HuggingFace
+/// `WhisperFeatureExtractor(padding=True, truncation=False)` sliced to the
+/// valid audio frames (`n_len = samples.len() / HOP_LENGTH`): reflect-padded
+/// by `N_FFT / 2` on both ends, log10 with a 1e-10 floor, clamped to `max - 8`
+/// over the valid frames only, and mapped by `(v + 4) / 4`.
+pub fn log_mel_unpadded(samples: &[f32], filters: &[f32], n_mel: usize, n_fft: usize, t: &Tables, par: &dyn Parallel) -> Mel {
+    let n_samples = samples.len();
+    let n_len = n_samples / HOP_LENGTH;
+    if n_len == 0 {
+        return Mel { n_mel, n_len: 0, n_len_org: 0, data: Vec::new() };
+    }
+    let pad = N_FFT / 2;
+    let padded_len = n_samples + 2 * pad;
+    let mut padded = vec![0.0f32; padded_len];
+    padded[pad..pad + n_samples].copy_from_slice(samples);
+    // Reflect padding on left: samples[pad], samples[pad-1], ..., samples[1]
+    for i in 0..pad {
+        let from = pad - i;
+        padded[i] = if from < n_samples { samples[from] } else { 0.0 };
+    }
+    // Reflect padding on right: samples[n-2], samples[n-3], ...
+    for i in 0..pad {
+        let from = n_samples.saturating_sub(2 + i);
+        padded[pad + n_samples + i] = if n_samples > 1 && 2 + i <= n_samples { samples[from] } else { 0.0 };
+    }
+
+    let mut by_frame = vec![(1e-10f64).log10() as f32; n_len * n_mel];
+    {
+        let per = 16usize;
+        let jobs = n_len.div_ceil(per);
+        let mut sizes = Vec::with_capacity(jobs);
+        for j in 0..jobs {
+            sizes.push((per.min(n_len - j * per)) * n_mel);
+        }
+        let slots = Slots::new(&mut by_frame, &sizes);
+        let padded = &padded;
+        par.run(jobs, &|j| {
+            let Some(out) = slots.take(j) else { return };
+            let mut sc = Scratch { fft_in: vec![0.0f32; 2 * N_FFT], fft_out: vec![0.0f32; 8 * N_FFT], power: vec![0.0f32; n_fft] };
+            for (i, col) in out.chunks_mut(n_mel).enumerate() {
+                frame(padded, padded_len, filters, n_mel, n_fft, t, j * per + i, col, &mut sc);
+            }
+        });
+    }
+
+    let mut data = vec![0.0f32; n_mel * n_len];
+    let mut max = -1e20f64;
+    for i in 0..n_len {
+        for j in 0..n_mel {
+            let v = by_frame[i * n_mel + j];
+            data[j * n_len + i] = v;
+            if v as f64 > max {
+                max = v as f64;
+            }
+        }
+    }
+    let floor = max - 8.0;
+    for v in data.iter_mut() {
+        let x = if (*v as f64) < floor { floor as f32 } else { *v };
+        *v = ((x as f64 + 4.0) / 4.0) as f32;
+    }
+    Mel { n_mel, n_len, n_len_org: n_len, data }
+}

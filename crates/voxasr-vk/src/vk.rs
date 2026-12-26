@@ -85,6 +85,7 @@ const K_TEMPORAL_MEAN_ADD: u32 = 67;
 const K_UNFOLD2D: u32 = 68;
 const K_DWCONV2D_K3: u32 = 69;
 const K_TRANSPOSE_LAST2: u32 = 70;
+const K_SWIGLU: u32 = 71;
 /// Longest K the one-row F16 product takes (its shared activation row).
 const GEMV1_F16_MAX_K: usize = 5120;
 /// Most keys `mha` takes (its score array).
@@ -772,10 +773,10 @@ impl VkOps {
 }
 
 impl VkOps {
-    /// `conv2d_s2_relu` with `lead` zero rows and columns before the input
+    /// `conv2d_s2` with `lead` zero rows and columns before the input
     /// (1: padding 1 on both sides; 2: causal, 2 before and 1 after).
     #[allow(clippy::too_many_arguments)]
-    fn conv2d_s2_relu_lead(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight, lead: usize) {
+    fn conv2d_s2_lead(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight, lead: usize, act: Act) {
         let s2 = |n: usize| if lead == 1 { s2_len(n) } else { causal_s2_len(n) };
         use voxasr_core::extents::fits;
         let c = w.rows;
@@ -783,7 +784,7 @@ impl VkOps {
             self.keep(Err(EngineError::Failed(String::from("conv2d_s2: bad shape"))));
             return;
         }
-        let mut p: Vec<u32> = Vec::with_capacity(12);
+        let mut p: Vec<u32> = Vec::with_capacity(13);
         push_addr(&mut p, self.baddr(x));
         push_addr(&mut p, self.baddr(out));
         push_addr(&mut p, self.waddr(w));
@@ -792,6 +793,7 @@ impl VkOps {
         p.push(f_in as u32);
         p.push(c as u32);
         p.push(lead as u32);
+        p.push(if act == Act::Silu { 1 } else { 0 });
         let n = s2(t_in) * s2(f_in) * c;
         self.dispatch(K_CONV2D, &p, ceil_div(n, 256), 1, 1, (n * 9) as f64);
     }
@@ -1213,6 +1215,25 @@ impl Ops for VkOps {
         self.dispatch(K_LAYERNORM, &p, rows as u32, 1, 1, (rows * cols) as f64);
     }
 
+    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, eps: f32) {
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, rows, cols) && fits(out.len, rows, cols) && gamma.rows * gamma.cols >= cols) {
+            self.keep(Err(EngineError::Failed(String::from("rms_norm: bad shape"))));
+            return;
+        }
+        if rows == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(9);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(gamma));
+        p.push(rows as u32);
+        p.push(cols as u32);
+        p.push(eps.to_bits());
+        self.dispatch(K_RMSNORM, &p, rows as u32, 1, 1, (2 * rows * cols) as f64);
+    }
+
     fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
         use voxasr_core::extents::fits;
         if !(fits(x.len, rows, 2 * cols) && fits(out.len, rows, cols)) {
@@ -1225,6 +1246,20 @@ impl Ops for VkOps {
         p.push(rows as u32);
         p.push(cols as u32);
         self.dispatch(K_GLU, &p, ceil_div(rows * cols, 256), 1, 1, (rows * cols) as f64);
+    }
+
+    fn swiglu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, rows, 2 * cols) && fits(out.len, rows, cols)) {
+            self.keep(Err(EngineError::Failed(String::from("swiglu: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(6);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(rows as u32);
+        p.push(cols as u32);
+        self.dispatch(K_SWIGLU, &p, ceil_div(rows * cols, 256), 1, 1, (rows * cols) as f64);
     }
 
     fn dwconv1d_bn_silu(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, scale: &Weight, shift: &Weight) {
@@ -1314,14 +1349,19 @@ impl Ops for VkOps {
     }
 
     fn mha(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, dk: usize, causal: Option<usize>) {
+        self.gqa(q, q_stride, k, v, kv_stride, out, rows, n_kv, heads, heads, dk, causal);
+    }
+
+    fn gqa(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, kv_heads: usize, dk: usize, causal: Option<usize>) {
         let d = heads * dk;
-        let need = |b: Buf, n: usize, stride: usize| n == 0 || b.len >= (n - 1) * stride + d;
-        if n_kv == 0 || n_kv > MHA_MAX_KEYS || dk > 256 || rows == 0 {
-            self.keep(Err(EngineError::Unsupported(format!("mha over {} keys (at most {}), head width {}", n_kv, MHA_MAX_KEYS, dk))));
+        let d_kv = kv_heads * dk;
+        let need = |b: Buf, n: usize, stride: usize, w: usize| n == 0 || b.len >= (n - 1) * stride + w;
+        if n_kv == 0 || n_kv > MHA_MAX_KEYS || dk > 256 || rows == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+            self.keep(Err(EngineError::Unsupported(format!("gqa over {} keys (at most {}), head width {}, {}/{} heads", n_kv, MHA_MAX_KEYS, dk, heads, kv_heads))));
             return;
         }
-        if !(need(q, rows, q_stride) && need(k, n_kv, kv_stride) && need(v, n_kv, kv_stride) && voxasr_core::extents::fits(out.len, rows, d) && causal.is_none_or(|p0| p0 + rows <= n_kv)) {
-            self.keep(Err(EngineError::Failed(String::from("mha: bad shape"))));
+        if !(need(q, rows, q_stride, d) && need(k, n_kv, kv_stride, d_kv) && need(v, n_kv, kv_stride, d_kv) && voxasr_core::extents::fits(out.len, rows, d) && causal.is_none_or(|p0| p0 + rows <= n_kv)) {
+            self.keep(Err(EngineError::Failed(String::from("gqa: bad shape"))));
             return;
         }
         // Split the keys so even one row keeps the GPU busy: about 8 splits
@@ -1347,7 +1387,7 @@ impl Ops for VkOps {
             }
         }
         let part = if splits > 1 { self.mhascratch.as_ref().map(|s| s.addr).unwrap_or(0) } else { 0 };
-        let mut p: Vec<u32> = Vec::with_capacity(18);
+        let mut p: Vec<u32> = Vec::with_capacity(19);
         push_addr(&mut p, self.baddr(q));
         push_addr(&mut p, self.baddr(k));
         push_addr(&mut p, self.baddr(v));
@@ -1361,6 +1401,7 @@ impl Ops for VkOps {
         p.push(causal.is_some() as u32);
         p.push(causal.unwrap_or(0) as u32);
         p.push(chunk as u32);
+        p.push(kv_heads as u32);
         self.dispatch(K_MHA, &p, rows as u32, heads as u32, splits as u32, (2 * rows * n_kv * d) as f64);
         if splits > 1 {
             let mut c: Vec<u32> = Vec::with_capacity(7);
@@ -1429,7 +1470,11 @@ impl Ops for VkOps {
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
-        self.conv2d_s2_relu_lead(x, out, t_in, f_in, w, bias, 1);
+        self.conv2d_s2_lead(x, out, t_in, f_in, w, bias, 1, Act::Relu);
+    }
+
+    fn conv2d_s2_silu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
+        self.conv2d_s2_lead(x, out, t_in, f_in, w, bias, 1, Act::Silu);
     }
 
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
@@ -1437,7 +1482,7 @@ impl Ops for VkOps {
     }
 
     fn conv2d_s2_relu_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
-        self.conv2d_s2_relu_lead(x, out, t_in, f_in, w, bias, 2);
+        self.conv2d_s2_lead(x, out, t_in, f_in, w, bias, 2, Act::Relu);
     }
 
     fn dwconv2d_s2_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
@@ -1554,25 +1599,6 @@ impl Ops for VkOps {
         p.push(cols as u32);
         p.push(0);
         self.dispatch(K_ARGMAX, &p, rows as u32, 1, 1, (rows * cols) as f64);
-    }
-
-    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, weight: &Weight, eps: f32) {
-        use voxasr_core::extents::fits;
-        if !(fits(x.len, rows, cols) && fits(out.len, rows, cols) && weight.cols == cols) {
-            self.keep(Err(EngineError::Failed(String::from("rms_norm: bad shape"))));
-            return;
-        }
-        if rows == 0 {
-            return;
-        }
-        let mut p: Vec<u32> = Vec::with_capacity(9);
-        push_addr(&mut p, self.baddr(x));
-        push_addr(&mut p, self.baddr(out));
-        push_addr(&mut p, self.waddr(weight));
-        p.push(rows as u32);
-        p.push(cols as u32);
-        p.push(eps.to_bits());
-        self.dispatch(K_RMSNORM, &p, rows as u32, 1, 1, (2 * rows * cols) as f64);
     }
 
     fn rope_interleaved(&mut self, x: Buf, out: Buf, rows: usize, heads: usize, dk: usize, table: Buf) {

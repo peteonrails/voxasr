@@ -32,10 +32,10 @@ pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
 pub const COOPMAT_KERNELS: [u32; 3] = [60, 61, 62];
 
 // The profiler keeps per-kernel sums in arrays of PROF_KERNELS.
-const PROF_KERNELS: usize = 80;
+const PROF_KERNELS: usize = 128;
 const _: () = assert!(KERNEL_NAMES.len() <= PROF_KERNELS);
 
-pub const KERNEL_NAMES: [&str; 71] = [
+pub const KERNEL_NAMES: [&str; 72] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -107,9 +107,10 @@ pub const KERNEL_NAMES: [&str; 71] = [
     "unfold2d",
     "dwconv2d_k3",
     "transpose_last2",
+    "swiglu",
 ];
 
-const SPIRV: [&[u8]; 71] = [
+const SPIRV: [&[u8]; 72] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -181,6 +182,7 @@ const SPIRV: [&[u8]; 71] = [
     include_bytes!("../spv/unfold2d.spv"),
     include_bytes!("../spv/dwconv2d_k3.spv"),
     include_bytes!("../spv/transpose_last2.spv"),
+    include_bytes!("../spv/swiglu.spv"),
 ];
 
 /// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.
@@ -1220,8 +1222,8 @@ impl Stream {
             if unsafe { d.get_query_pool_results(self.prof_pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.is_ok() {
                 for (i, k) in self.prof_kernels.iter().enumerate() {
                     let dt = (ts[i + 1].wrapping_sub(ts[i]) as f64 * self.ctx.ts_period) as u64;
-                    self.prof_ns[*k as usize & 63] += dt;
-                    self.prof_calls[*k as usize & 63] += 1;
+                    self.prof_ns[*k as usize & 127] += dt;
+                    self.prof_calls[*k as usize & 127] += 1;
                 }
             }
         }

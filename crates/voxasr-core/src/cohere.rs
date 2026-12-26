@@ -58,6 +58,16 @@ pub struct HostRows {
 }
 
 impl HostRows {
+    /// Load a `[rows][cols]` tensor's raw bytes from GGUF for host embedding lookups.
+    pub fn from_gguf(g: &Gguf, src: &dyn TensorSource, name: &str, rows: usize, cols: usize) -> Result<Self, String> {
+        let i = g.expect(name, &[cols as u64, rows as u64])?;
+        let dtype = g.tensors[i].dtype;
+        if !matches!(dtype, gguf::TYPE_F32 | gguf::TYPE_F16 | gguf::TYPE_Q8_0 | gguf::TYPE_Q4_K | gguf::TYPE_Q6_K) {
+            return Err(format!("{}: unsupported type", name));
+        }
+        Ok(HostRows { bytes: g.tensor_vec(src, i)?, dtype, cols })
+    }
+
     /// Row `r`, dequantized as `gguf::to_f32` would.
     pub fn row(&self, r: usize, out: &mut [f32]) {
         let c = self.cols;

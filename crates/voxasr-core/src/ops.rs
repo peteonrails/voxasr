@@ -164,8 +164,12 @@ pub trait Ops {
 
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32);
     fn layer_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, beta: &Weight, eps: f32);
+    /// RMSNorm per row: out[r][c] = x[r][c] / sqrt(mean(x[r]^2) + eps) * gamma[c].
+    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, eps: f32);
     /// out[r][c] = x[r][c] * sigmoid(x[r][c + cols]); x has 2*cols columns.
     fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize);
+    /// out[r][c] = silu(x[r][c]) * x[r][c + cols]; x has 2*cols columns.
+    fn swiglu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize);
     /// Depthwise conv over time (kernel `w.cols`, centered, zero padded), then
     /// `* scale + shift` per channel, then SiLU. x and out are [t][c].
     fn dwconv1d_bn_silu(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, scale: &Weight, shift: &Weight);
@@ -191,11 +195,17 @@ pub trait Ops {
     /// With `causal = Some(p0)`, query r sits at position p0 + r and attends
     /// keys j <= p0 + r; with `None`, every key.
     fn mha(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, dk: usize, causal: Option<usize>);
+    /// Grouped-query attention: as `mha`, with `kv_heads` key/value heads
+    /// shared evenly across `heads` query heads (`heads % kv_heads == 0`).
+    #[allow(clippy::too_many_arguments)]
+    fn gqa(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, kv_heads: usize, dk: usize, causal: Option<usize>);
     /// out[i] = act(x[i]) for the first `n` values.
     fn activate(&mut self, x: Buf, out: Buf, n: usize, act: Act);
     /// 3x3, stride 2, padding 1 conv from one input channel to `c` channels,
     /// plus bias and ReLU. x is [t_in][f_in]; out is [t_out][f_out][c].
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight);
+    /// As `conv2d_s2_relu` with SiLU instead of ReLU.
+    fn conv2d_s2_silu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight);
     /// Depthwise 3x3, stride 2, padding 1 conv plus bias. x is
     /// [t_in][f_in][c]; out is [t_out][f_out][c].
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight);
@@ -263,8 +273,6 @@ pub trait Ops {
 
     // Ops for GigaAM-v4 Zapformer.
 
-    /// out[r][c] = x[r][c] * rsqrt(mean_c(x[r][c]^2) + eps) * weight[c].
-    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, weight: &Weight, eps: f32);
     /// Interleaved rotary position embedding per head of `dk` values
     /// (adjacent pairs 2e and 2e+1): out[2e] = x[2e]*cos - x[2e+1]*sin,
     /// out[2e+1] = x[2e]*sin + x[2e+1]*cos. `table` is [rows][dk] (dk/2

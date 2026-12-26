@@ -830,10 +830,10 @@ fn matvec_by(ks: &KernelSet, par: &dyn Parallel, k: usize, np: usize, bias: Opti
 }
 
 impl CpuOps {
-    /// `conv2d_s2_relu` with `lead` zero rows and columns before the input
+    /// `conv2d_s2` with `lead` zero rows and columns before the input
     /// (1: padding 1 on both sides; 2: causal, 2 before and 1 after).
     #[allow(clippy::too_many_arguments)]
-    pub fn conv2d_s2_relu_lead(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight, lead: usize) {
+    pub fn conv2d_s2_lead(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight, lead: usize, act: Act) {
         let t0 = self.clock();
         let c = w.rows;
         let t_out = if lead == 1 { s2_len(t_in) } else { causal_s2_len(t_in) };
@@ -876,9 +876,18 @@ impl CpuOps {
                                 (ks.axpy)(xv, wb, dst);
                             }
                         }
-                        for v in dst.iter_mut() {
-                            if *v < 0.0 {
-                                *v = 0.0;
+                        match act {
+                            Act::Silu => {
+                                for v in dst.iter_mut() {
+                                    *v = kernels::silu(*v);
+                                }
+                            }
+                            _ => {
+                                for v in dst.iter_mut() {
+                                    if *v < 0.0 {
+                                        *v = 0.0;
+                                    }
+                                }
                             }
                         }
                     }
@@ -886,7 +895,7 @@ impl CpuOps {
             });
         }
         self.give(out, o);
-        self.note("conv2d_s2_relu", t0);
+        self.note("conv2d_s2", t0);
     }
 
     /// `dwconv2d_s2` with `lead` zero rows and columns before the input (see `conv2d_s2_relu_lead`).
@@ -1078,6 +1087,35 @@ impl Ops for CpuOps {
         self.note("layer_norm", t0);
     }
 
+    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, eps: f32) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && cols > 0 && crate::extents::fits(x.len, rows, cols) && crate::extents::fits(out.len, rows, cols), "rms_norm: shapes");
+        let weights = self.weights.clone();
+        let g = weights.rows(gamma);
+        assert!(g.len() >= cols, "rms_norm: weight len");
+        let par = self.par.clone();
+        let parts = self.parts(rows, rows * cols);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
+                for (i, row) in chunk.chunks_mut(cols).enumerate() {
+                    let src = &xs[(first + i) * cols..(first + i + 1) * cols];
+                    let mut sum = 0.0f32;
+                    for &v in src {
+                        sum += v * v;
+                    }
+                    let inv = 1.0 / (sum / cols as f32 + eps).sqrt();
+                    for c in 0..cols {
+                        row[c] = src[c] * inv * g[c];
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("rms_norm", t0);
+    }
+
     fn glu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
         let t0 = self.clock();
         assert!(x.id != out.id && crate::extents::fits(x.len, rows, 2 * cols) && crate::extents::fits(out.len, rows, cols), "glu: shapes");
@@ -1096,6 +1134,27 @@ impl Ops for CpuOps {
         }
         self.give(out, o);
         self.note("glu", t0);
+    }
+
+    fn swiglu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
+        let t0 = self.clock();
+        assert!(x.id != out.id && crate::extents::fits(x.len, rows, 2 * cols) && crate::extents::fits(out.len, rows, cols), "swiglu: shapes");
+        let par = self.par.clone();
+        let parts = self.parts(rows, rows * cols);
+        let mut o = self.take(out);
+        {
+            let xs = &self.bufs[x.id as usize][x.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(cols).enumerate() {
+                    let src = &xs[(first + r) * 2 * cols..(first + r + 1) * 2 * cols];
+                    for c in 0..cols {
+                        row[c] = kernels::silu(src[c]) * src[cols + c];
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("swiglu", t0);
     }
 
     fn dwconv1d_bn_silu(&mut self, x: Buf, out: Buf, t: usize, c: usize, w: &Weight, scale: &Weight, shift: &Weight) {
@@ -1158,12 +1217,19 @@ impl Ops for CpuOps {
     }
 
     fn mha(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, dk: usize, causal: Option<usize>) {
+        self.gqa(q, q_stride, k, v, kv_stride, out, rows, n_kv, heads, heads, dk, causal);
+    }
+
+    fn gqa(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, kv_heads: usize, dk: usize, causal: Option<usize>) {
         let t0 = self.clock();
         let d = heads * dk;
-        let need = |b: Buf, n: usize, stride: usize| n == 0 || b.len >= (n - 1) * stride + d;
-        assert!(out.id != q.id && out.id != k.id && out.id != v.id, "mha: in place");
-        assert!(need(q, rows, q_stride) && need(k, n_kv, kv_stride) && need(v, n_kv, kv_stride) && crate::extents::fits(out.len, rows, d), "mha: shapes");
-        assert!(causal.is_none_or(|p0| p0 + rows <= n_kv), "mha: causal rows past the keys");
+        let d_kv = kv_heads * dk;
+        let need = |b: Buf, n: usize, stride: usize, w: usize| n == 0 || b.len >= (n - 1) * stride + w;
+        assert!(kv_heads > 0 && heads % kv_heads == 0, "gqa: heads");
+        assert!(out.id != q.id && out.id != k.id && out.id != v.id, "gqa: in place");
+        assert!(need(q, rows, q_stride, d) && need(k, n_kv, kv_stride, d_kv) && need(v, n_kv, kv_stride, d_kv) && crate::extents::fits(out.len, rows, d), "gqa: shapes");
+        assert!(causal.is_none_or(|p0| p0 + rows <= n_kv), "gqa: causal rows past the keys");
+        let group = heads / kv_heads;
         let ks = self.ks;
         let par = self.par.clone();
         let mut o = self.take(out);
@@ -1176,11 +1242,12 @@ impl Ops for CpuOps {
             let one = |u: usize| {
                 let Some(dst) = slots.take(u) else { return };
                 let (r, h) = (u / heads, u % heads);
+                let kvh = h / group;
                 let hi = match causal {
                     Some(p0) => p0 + r + 1,
                     None => n_kv,
                 };
-                mha_row(ks, &qs[r * q_stride + h * dk..r * q_stride + (h + 1) * dk], kb, vb, kv_stride, h * dk, hi, dst);
+                mha_row(ks, &qs[r * q_stride + h * dk..r * q_stride + (h + 1) * dk], kb, vb, kv_stride, kvh * dk, hi, dst);
             };
             // Small (a decoder step): a pool round costs more than the work.
             if units * n_kv * dk < (1 << 16) || par.threads() == 1 {
@@ -1278,7 +1345,11 @@ impl Ops for CpuOps {
     }
 
     fn conv2d_s2_relu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
-        self.conv2d_s2_relu_lead(x, out, t_in, f_in, w, bias, 1);
+        self.conv2d_s2_lead(x, out, t_in, f_in, w, bias, 1, Act::Relu);
+    }
+
+    fn conv2d_s2_silu(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
+        self.conv2d_s2_lead(x, out, t_in, f_in, w, bias, 1, Act::Silu);
     }
 
     fn dwconv2d_s2(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
@@ -1286,7 +1357,7 @@ impl Ops for CpuOps {
     }
 
     fn conv2d_s2_relu_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, w: &Weight, bias: &Weight) {
-        self.conv2d_s2_relu_lead(x, out, t_in, f_in, w, bias, 2);
+        self.conv2d_s2_lead(x, out, t_in, f_in, w, bias, 2, Act::Relu);
     }
 
     fn dwconv2d_s2_causal(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, w: &Weight, bias: &Weight) {
@@ -1455,35 +1526,6 @@ impl Ops for CpuOps {
         }
         self.give(out, o);
         self.note("argmax_rows", t0);
-    }
-
-    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, weight: &Weight, eps: f32) {
-        let t0 = self.clock();
-        assert!(x.id != out.id && cols > 0 && crate::extents::fits(x.len, rows, cols) && crate::extents::fits(out.len, rows, cols), "rms_norm: shapes");
-        let weights = self.weights.clone();
-        let w = weights.rows(weight);
-        assert!(w.len() == cols, "rms_norm: weight len");
-        let par = self.par.clone();
-        let parts = self.parts(rows, rows * cols);
-        let mut o = self.take(out);
-        {
-            let xs = &self.bufs[x.id as usize][x.off..];
-            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
-                for (r, row) in chunk.chunks_mut(cols).enumerate() {
-                    let xr = &xs[(first + r) * cols..(first + r + 1) * cols];
-                    let mut sum_sq = 0.0f32;
-                    for &v in xr {
-                        sum_sq += v * v;
-                    }
-                    let inv = 1.0 / (sum_sq / (cols as f32) + eps).sqrt();
-                    for c in 0..cols {
-                        row[c] = xr[c] * inv * w[c];
-                    }
-                }
-            });
-        }
-        self.give(out, o);
-        self.note("rms_norm", t0);
     }
 
     fn rope_interleaved(&mut self, x: Buf, out: Buf, rows: usize, heads: usize, dk: usize, table: Buf) {

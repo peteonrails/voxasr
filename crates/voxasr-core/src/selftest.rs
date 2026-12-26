@@ -573,6 +573,48 @@ fn run_variants(ops: &mut dyn Ops, w: &[Weight], rng: &mut Rng, out: &mut Vec<(S
     ));
     let x = rng.fill(17 * 15 * 64, 1.0);
     out.push((String::from("transpose_last2"), case(ops, &x, 17 * 15 * 64, &mut |o, i, r| o.transpose_last2(i, r, 17, 15, 64))?, 0.0));
+    for &(rows, cols) in [(37usize, D), (64, 96), (64, 128)].iter() {
+        let x = rng.fill(rows * cols, 2.0);
+        out.push((format!("rms_norm rows={} cols={}", rows, cols), case(ops, &x, rows * cols, &mut |o, i, r| o.rms_norm(i, r, rows, cols, &w[5], 2.441_406_2e-10))?, 1e-5));
+    }
+    {
+        let x = rng.fill(37 * 2 * D, 2.0);
+        out.push((String::from("swiglu"), case(ops, &x, 37 * D, &mut |o, i, r| o.swiglu(i, r, 37, D))?, 1e-5));
+    }
+    for &t in [41usize, 1].iter() {
+        let x = rng.fill(t * 128, 1.0);
+        let n_out = s2_len(t) * s2_len(128) * 256;
+        out.push((format!("conv2d_s2_silu t={}", t), case(ops, &x, n_out, &mut |o, i, r| o.conv2d_s2_silu(i, r, t, 128, &w[12], &w[13]))?, 1e-5));
+    }
+    for &(rows, n_kv, heads, kv_heads, dk, causal) in [
+        (6usize, 6usize, 8usize, 4usize, 128usize, Some(0usize)),
+        (1, 40, 8, 4, 128, Some(39)),
+        (1, 376, 8, 4, 128, None),
+        (37, 37, 8, 8, 96, None),
+        (37, 37, 8, 8, 160, None),
+    ]
+    .iter()
+    {
+        let d = heads * dk;
+        let d_kv = kv_heads * dk;
+        let qv = rng.fill(rows * d, 1.5);
+        let kv = rng.fill(n_kv * 2 * d_kv, 1.5);
+        let a = ops.arena_create();
+        let r = (|| {
+            let q = ops.buffer(a, rows * d)?;
+            let c = ops.buffer(a, n_kv * 2 * d_kv)?;
+            let o = ops.buffer(a, rows * d)?;
+            ops.write(q, &qv)?;
+            ops.write(c, &kv)?;
+            ops.gqa(q, d, c, c.view(d_kv), 2 * d_kv, o, rows, n_kv, heads, kv_heads, dk, causal);
+            ops.flush()?;
+            let mut r = vec![0.0f32; rows * d];
+            ops.read(o, &mut r)?;
+            Ok(r)
+        })();
+        ops.arena_free(a);
+        out.push((format!("gqa rows={} keys={} h={}/{} dk={} causal={:?}", rows, n_kv, heads, kv_heads, dk, causal), r?, 1e-3));
+    }
     Ok(())
 }
 

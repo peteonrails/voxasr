@@ -45,6 +45,7 @@ pub mod mel;
 pub mod ops;
 pub mod par;
 pub mod parakeet;
+pub mod qwen3_asr;
 pub mod segment;
 pub mod selftest;
 pub mod sensevoice;

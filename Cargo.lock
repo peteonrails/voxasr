@@ -33,6 +33,7 @@ version = "0.1.0"
 dependencies = [
  "voxasr-arm",
  "voxasr-core",
+ "voxasr-hexagon",
  "voxasr-vk",
  "voxasr-x86",
 ]
@@ -53,6 +54,10 @@ dependencies = [
 
 [[package]]
 name = "voxasr-core"
+version = "0.1.0"
+
+[[package]]
+name = "voxasr-hexagon"
 version = "0.1.0"
 
 [[package]]

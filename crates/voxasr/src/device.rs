@@ -6,6 +6,7 @@
 //! broken by device-local memory; no usable GPU (or no Vulkan loader) means
 //! the CPU.
 
+pub use voxasr_hexagon::{HexagonCaps, HexagonDevice};
 pub use voxasr_vk::DeviceDesc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,12 +14,14 @@ pub enum Choice {
     Auto,
     Cpu,
     Vulkan(Option<u32>),
+    Hexagon,
 }
 
 #[derive(Clone, Debug)]
 pub enum Selected {
     Cpu,
     Vulkan(DeviceDesc),
+    Hexagon(HexagonDevice),
 }
 
 pub fn parse_choice(s: &str) -> Result<Choice, String> {
@@ -26,6 +29,7 @@ pub fn parse_choice(s: &str) -> Result<Choice, String> {
         "auto" => return Ok(Choice::Auto),
         "cpu" => return Ok(Choice::Cpu),
         "vulkan" | "gpu" => return Ok(Choice::Vulkan(None)),
+        "hexagon" | "npu" => return Ok(Choice::Hexagon),
         _ => {}
     }
     if let Some(rest) = s.strip_prefix("vulkan:") {
@@ -34,7 +38,7 @@ pub fn parse_choice(s: &str) -> Result<Choice, String> {
             Err(_) => Err(format!("bad device index in '{}'", s)),
         };
     }
-    Err(format!("unknown device '{}' (use auto, cpu, vulkan or vulkan:N)", s))
+    Err(format!("unknown device '{}' (use auto, cpu, vulkan, vulkan:N, or hexagon/npu)", s))
 }
 
 pub fn kind_name(kind: u32) -> &'static str {
@@ -78,8 +82,21 @@ fn skip_in_auto(d: &DeviceDesc) -> bool {
 
 /// Pick a device from `devs` (the Vulkan devices; empty without a loader).
 pub fn select(choice: &Choice, devs: &[DeviceDesc]) -> Result<Selected, String> {
+    select_with_hexagon(choice, devs, None)
+}
+
+/// Pick a device from Vulkan devices `devs` and an optional Qualcomm Hexagon
+/// NPU `hexagon`.
+pub fn select_with_hexagon(choice: &Choice, devs: &[DeviceDesc], hexagon: Option<&HexagonDevice>) -> Result<Selected, String> {
     match choice {
         Choice::Cpu => Ok(Selected::Cpu),
+        Choice::Hexagon => match hexagon {
+            Some(h) => match &h.missing {
+                Some(m) => Err(format!("hexagon ({}): {}", h.name, m)),
+                None => Ok(Selected::Hexagon(h.clone())),
+            },
+            None => Err(String::from("no Qualcomm Hexagon NPU found")),
+        },
         Choice::Vulkan(Some(i)) => match devs.iter().find(|d| d.index == *i) {
             Some(d) => match &d.missing {
                 Some(m) => Err(format!("vulkan:{} ({}): {}", i, d.name, m)),
@@ -106,7 +123,12 @@ pub fn select(choice: &Choice, devs: &[DeviceDesc]) -> Result<Selected, String> 
             }
             match best {
                 Some(b) => Ok(Selected::Vulkan(b.clone())),
-                None if *choice == Choice::Auto => Ok(Selected::Cpu),
+                None if *choice == Choice::Auto => {
+                    if let Some(h) = hexagon.filter(|h| h.missing.is_none()) {
+                        return Ok(Selected::Hexagon(h.clone()));
+                    }
+                    Ok(Selected::Cpu)
+                }
                 None => Err(String::from("no Vulkan GPU found")),
             }
         }
@@ -265,6 +287,34 @@ mod tests {
         // With hardware int dot (e.g. future X2 / a8xx), auto may pick it.
         adreno.int_dot_accel = true;
         assert!(matches!(select(&Choice::Auto, &[adreno]), Ok(Selected::Vulkan(d)) if d.index == 0));
+    }
+
+    #[test]
+    fn hexagon_choice_and_auto_fallback() {
+        assert_eq!(parse_choice("hexagon"), Ok(Choice::Hexagon));
+        assert_eq!(parse_choice("npu"), Ok(Choice::Hexagon));
+
+        // No Hexagon present: explicit fails, auto falls back to CPU.
+        assert!(select_with_hexagon(&Choice::Hexagon, &[], None).is_err());
+        assert!(matches!(select_with_hexagon(&Choice::Auto, &[], None), Ok(Selected::Cpu)));
+
+        // Present but unready (scaffold without HVX/HTP kernels): auto falls back to CPU,
+        // explicit reports the missing reason.
+        let unready = HexagonDevice {
+            name: String::from("Qualcomm Hexagon NPU (Snapdragon X Elite (X1E80100))"),
+            soc: Some(String::from("Snapdragon X Elite (X1E80100)")),
+            caps: HexagonCaps::default(),
+            missing: Some(String::from("Hexagon HVX/HTP kernels not yet implemented; falling back to CPU (neon-i8mm)")),
+        };
+        assert!(matches!(select_with_hexagon(&Choice::Auto, &[], Some(&unready)), Ok(Selected::Cpu)));
+        let err = select_with_hexagon(&Choice::Hexagon, &[], Some(&unready)).unwrap_err();
+        assert!(err.contains("neon-i8mm"), "{}", err);
+
+        // Once usable (missing == None), both explicit and auto (when no usable GPU) pick it.
+        let mut ready = unready;
+        ready.missing = None;
+        assert!(matches!(select_with_hexagon(&Choice::Hexagon, &[], Some(&ready)), Ok(Selected::Hexagon(_))));
+        assert!(matches!(select_with_hexagon(&Choice::Auto, &[], Some(&ready)), Ok(Selected::Hexagon(_))));
     }
 
     /// A device that lacks what voxasr needs is never picked by `auto`

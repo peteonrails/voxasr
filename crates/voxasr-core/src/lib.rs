@@ -42,6 +42,7 @@ pub mod kernels;
 pub mod kquant;
 pub mod load;
 pub mod mel;
+pub mod omnilingual;
 pub mod ops;
 pub mod par;
 pub mod parakeet;

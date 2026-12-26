@@ -37,6 +37,8 @@ use voxasr_core::par::Parallel;
 use voxasr_core::parakeet::{self, Parakeet, Word};
 use voxasr_core::sortformer::{self, Sortformer};
 use voxasr_core::tdt::{DecodeState, TdtHead};
+use voxasr_core::voxtral::{self, Voxtral};
+use voxasr_core::whisper_mel;
 use voxasr_core::xlmr_punct::XlmrPunctModel;
 use voxasr_vk::ctx::{DeviceCtx, Instance};
 use voxasr_vk::vk::{VkLoader, VkOps, VkWeights};
@@ -199,7 +201,7 @@ impl ModelInfo {
     /// TDT head, Parakeet-architecture RNN-T models (Nemotron ASR), GigaAM
     /// RNN-T and SenseVoice (CTC). Callers route other files elsewhere.
     pub fn transcribes(&self) -> bool {
-        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc"))
+        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc") | ("cohere_asr", "transformer") | ("cohere_v2", "transformer") | ("cohere_asr_v2", "transformer") | ("voxtral", "transformer"))
     }
 }
 
@@ -335,6 +337,7 @@ impl Runtime {
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::CohereV2 => Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Voxtral => Def::Voxtral(voxtral::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -361,13 +364,15 @@ impl Runtime {
                 let mut loader = VkLoader::new(&ctx)?;
                 let a = arch(&g)?;
                 let skip_word_emb = matches!(a, Arch::XlmrPunct);
+                let skip_voxtral_emb = matches!(a, Arch::Voxtral);
                 // F16 and Q4_K tensors are used in place (Q8_0 is repacked).
-                // For XLM-R punctuation, `emb.word.weight` stays on the host so
-                // we don't upload 204 MB of lookup rows to VRAM.
+                // Host-only lookup tables (`emb.word.weight` for XLM-R,
+                // `dec.embed_tokens.weight` for Voxtral) stay off VRAM.
                 let f16: Vec<(usize, usize)> = g
                     .tensors
                     .iter()
                     .filter(|t| !(skip_word_emb && t.name == "emb.word.weight"))
+                    .filter(|t| !(skip_voxtral_emb && t.name == "dec.embed_tokens.weight"))
                     .filter(|t| t.dtype == gguf::TYPE_F16 || t.dtype == gguf::TYPE_Q4_K)
                     .map(|t| (t.start, t.nbytes))
                     .collect();
@@ -376,6 +381,7 @@ impl Runtime {
                     .tensors
                     .iter()
                     .filter(|t| !(skip_word_emb && t.name == "emb.word.weight"))
+                    .filter(|t| !(skip_voxtral_emb && t.name == "dec.embed_tokens.weight"))
                     .filter(|t| t.dtype == gguf::TYPE_Q8_0)
                     .map(|t| (t.start, t.nbytes))
                     .collect();
@@ -399,6 +405,7 @@ impl Runtime {
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::CohereV2 => (Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Voxtral => (Def::Voxtral(voxtral::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -416,7 +423,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Voxtral(_) => {}
             }
         }
         let mel = match &def {
@@ -425,7 +432,7 @@ impl Runtime {
             Def::Cohere(c) => Some(&c.mel),
             Def::CohereV2(c) => Some(&c.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) | Def::Voxtral(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -515,7 +522,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
         architecture: g.get_str("general.architecture").unwrap_or("?").to_string(),
         head: match g.get_str("general.architecture") {
             Ok("sortformer") => String::from("diarizer"),
-            Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") => String::from("transformer"),
+            Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") | Ok("voxtral") => String::from("transformer"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
             Ok("xlmr_punct") => String::from("punctuation"),
@@ -541,6 +548,7 @@ enum Arch {
     Sortformer,
     Cohere,
     CohereV2,
+    Voxtral,
     Ecapa,
     XlmrPunct,
 }
@@ -553,6 +561,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
+        "voxtral" => Ok(Arch::Voxtral),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
         "xlmr_punct" => Ok(Arch::XlmrPunct),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
@@ -569,6 +578,7 @@ pub(crate) enum Def {
     Sortformer(Sortformer),
     Cohere(Cohere),
     CohereV2(CohereV2),
+    Voxtral(Voxtral),
     Ecapa(Ecapa),
     Whisper(voxasr_core::whisper::Whisper),
     XlmrPunct(XlmrPunctModel),
@@ -669,6 +679,7 @@ impl Model {
             (Def::Ecapa(e), _) => e.cfg.sample_rate,
             (Def::GigaAm(m), _) => m.frontend.sample_rate,
             (Def::SenseVoice(m), _) => m.frontend.sample_rate,
+            (Def::Voxtral(v), _) => v.sample_rate,
             (_, Some(f)) => f.cfg.sample_rate,
             (_, None) => 16000,
         }
@@ -708,7 +719,7 @@ impl Model {
 
     /// Whether the model takes a language prompt (`Session::set_language`).
     pub fn has_language_prompt(&self) -> bool {
-        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Cohere(_) | Def::CohereV2(_))
+        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Cohere(_) | Def::CohereV2(_) | Def::Voxtral(_))
     }
 
     /// The mel frontend of a Parakeet or Sortformer model.
@@ -755,7 +766,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Voxtral(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -768,7 +779,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Voxtral(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -779,7 +790,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Cohere(_) | Def::CohereV2(_) => (None, None),
+            Def::Cohere(_) | Def::CohereV2(_) | Def::Voxtral(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -875,6 +886,7 @@ enum EncPlan {
     Giga(gigaam::Plan),
     Ctc(sensevoice::Plan),
     CohereV2(Box<cohere_v2::Plan>),
+    Voxtral(Box<voxtral::Plan>),
 }
 
 impl EncPlan {
@@ -884,6 +896,7 @@ impl EncPlan {
             EncPlan::Giga(p) => p.arena(),
             EncPlan::Ctc(p) => p.arena,
             EncPlan::CohereV2(p) => p.arena,
+            EncPlan::Voxtral(p) => p.arena,
         }
     }
 
@@ -893,6 +906,7 @@ impl EncPlan {
             EncPlan::Giga(p) => p.cap_mel(),
             EncPlan::Ctc(p) => p.cap,
             EncPlan::CohereV2(p) => p.cap_mel,
+            EncPlan::Voxtral(p) => p.cap_chunks,
         }
     }
 }
@@ -944,6 +958,10 @@ impl Session {
         let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
         if let Def::SenseVoice(sv) = &self.model.clone().def {
             return self.ensure_ctc(sv, sv.frontend.n_frames(samples));
+        }
+        if let Def::Voxtral(v) = &self.model.clone().def {
+            let chunks = samples.div_ceil(v.chunk_samples()).max(1).min(v.max_chunks_per_pass());
+            return self.ensure_voxtral(chunks);
         }
         let n_mel = match &self.model.def {
             Def::GigaAm(g) => g.frontend.n_frames(samples),
@@ -1057,6 +1075,10 @@ impl Session {
             Def::CohereV2(c) => {
                 let p = c.prompt_for(language).map_err(Error::Model)?;
                 self.lang_prompt = Some(p);
+            }
+            Def::Voxtral(v) => {
+                let s = v.suffix_tokens(language).map_err(Error::Model)?;
+                self.lang_prompt = Some(s);
             }
             _ => {}
         }
@@ -1299,6 +1321,95 @@ impl Session {
         Ok(Transcript { text: texts.join(" "), tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
+    fn ensure_voxtral(&mut self, n_chunks: usize) -> Result<(), Error> {
+        let model = self.model.clone();
+        let Def::Voxtral(v) = &model.def else { unreachable!() };
+        let cap_chunks = n_chunks.max(1).min(v.max_chunks_per_pass());
+        if let Some(EncPlan::Voxtral(p)) = &self.plan {
+            if p.cap_chunks >= cap_chunks {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let n_audio = cap_chunks * v.chunk_audio_tokens();
+        let cap_seq = (n_audio + 1024).min(v.max_seq);
+        if let SessionOps::Vk(vk, _) = &mut self.ops {
+            let col1_bytes = (2 * v.max_source_positions * v.n_mels * 3 * 4) as u64;
+            let rope_bytes = (cap_seq * v.dk * 4) as u64;
+            vk.ensure_staging(col1_bytes.max(rope_bytes))?;
+        }
+        model.release_reserve();
+        let plan = v.plan(self.ops.ops(), cap_chunks, cap_seq)?;
+        self.plan = Some(EncPlan::Voxtral(Box::new(plan)));
+        Ok(())
+    }
+
+    fn transcribe_voxtral(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        if pcm.is_empty() {
+            return Err(Error::Audio(String::from("audio is empty")));
+        }
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::Voxtral(v) = &model.def else { unreachable!() };
+        let chunk_samples = v.chunk_samples();
+        let max_chunks = v.max_chunks_per_pass();
+        let total_chunks = pcm.len().div_ceil(chunk_samples).max(1);
+        let tables = whisper_mel::Tables::new();
+        let default_suffix = v.suffix_tokens(None).map_err(Error::Model)?;
+        let suffix: Vec<usize> = self.lang_prompt.clone().unwrap_or(default_suffix);
+        let mut texts = Vec::new();
+        let mut all_tokens = Vec::new();
+        let mut mel_ms = 0.0;
+        let mut encode_ms = 0.0;
+        let mut decode_ms = 0.0;
+        let mut col1_host = Vec::new();
+        let mut host = Vec::new();
+
+        let mut chunk_start = 0;
+        while chunk_start < total_chunks {
+            let n_chunks = (total_chunks - chunk_start).min(max_chunks);
+            self.ensure_voxtral(n_chunks)?;
+            let Some(EncPlan::Voxtral(plan)) = &self.plan else {
+                return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+            };
+            let ops = self.ops.ops();
+            for ci in 0..n_chunks {
+                let sample_a = (chunk_start + ci) * chunk_samples;
+                let sample_b = (sample_a + chunk_samples).min(pcm.len());
+                let tm = Instant::now();
+                let mel = whisper_mel::log_mel(&pcm[sample_a..sample_b], &v.filters, v.n_mels, v.n_fft / 2 + 1, &tables, model.par.as_ref());
+                v.conv1_input(&mel, &mut col1_host);
+                mel_ms += ms(tm);
+                let te = Instant::now();
+                ops.upload(plan.col1, &col1_host)?;
+                v.queue_encoder_chunk(ops, plan, ci);
+                encode_ms += ms(te);
+            }
+            let te_flush = Instant::now();
+            ops.flush()?;
+            encode_ms += ms(te_flush);
+
+            let td = Instant::now();
+            let n_audio = n_chunks * v.chunk_audio_tokens();
+            let tokens = v.greedy(ops, plan, n_audio, &suffix, &mut host)?;
+            decode_ms += ms(td);
+            let text = v.detokenize(&tokens);
+            if !text.is_empty() {
+                texts.push(text);
+            }
+            all_tokens.extend(tokens);
+            chunk_start += n_chunks;
+        }
+        Ok(Transcript {
+            text: texts.join(" "),
+            tokens: all_tokens,
+            words: Vec::new(),
+            timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) },
+        })
+    }
+
     /// Debug hook (Cohere): run the encoder on `pcm` and return each
     /// stage's output, read back after it ran: the subsampling, every
     /// conformer layer, and the projection to the decoder width.
@@ -1390,6 +1501,9 @@ impl Session {
         }
         if let Def::CohereV2(_) = self.model.def {
             return self.transcribe_cohere_v2(pcm);
+        }
+        if let Def::Voxtral(_) = self.model.def {
+            return self.transcribe_voxtral(pcm);
         }
         let model = self.model.clone();
         let cuts = self.segment_cuts(pcm)?;

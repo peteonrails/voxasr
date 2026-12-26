@@ -7,7 +7,7 @@
 //! The portable core is `voxasr_core` (re-exported as `core`); the kernels
 //! are in `voxasr_x86`, `voxasr_arm` and `voxasr_vk`.
 pub use voxasr_core as core;
-pub use voxasr_core::{conformer, cpu, ecapa, gguf, gtcrn, kernels, mel, ops, par, parakeet, selftest, silero_vad, sortformer, tdt, wav, xlmr_punct};
+pub use voxasr_core::{conformer, cpu, ecapa, gguf, gtcrn, kernels, mel, ops, par, parakeet, selftest, silero_vad, sortformer, tdt, voxtral, wav, xlmr_punct};
 pub use voxasr_vk as vk;
 
 pub mod device;

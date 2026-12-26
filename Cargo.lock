@@ -56,6 +56,13 @@ name = "voxasr-core"
 version = "0.1.0"
 
 [[package]]
+name = "voxasr-quantize"
+version = "0.1.0"
+dependencies = [
+ "voxasr-core",
+]
+
+[[package]]
 name = "voxasr-vk"
 version = "0.1.0"
 dependencies = [

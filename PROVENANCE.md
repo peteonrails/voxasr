@@ -82,6 +82,7 @@ their rows below; the notices are in `NOTICE` and at the end of this file.
 | Module | Sources |
 |---|---|
 | `cli` | Original. |
+| `quantize` | Original. Uses `voxasr-core`'s own `gguf.rs`, `kernels.rs` (`f32_to_f16`), and `kquant.rs` (`dequant_q4k`, `dequant_q6k`) for GGUF v3 parsing/dequantization and block layout compatibility. |
 | `convert/ecapa_spkrec_to_gguf.py` | Original. Reads SpeechBrain's `embedding_model.ckpt` (state-dict names from `ECAPA_TDNN.py`) and `hyperparams.yaml`; mel filterbank formula as SpeechBrain's `Filterbank` computes it (in float32, so the matrix equals the ONNX export's bit for bit); BatchNorm eval-mode folding (standard); Q8_0 through gguf-py's `quants` (ggml's reference rounding). Key and tensor naming as for `ecapa.rs`. |
 | `whisperref` | Uses whisper-rs 0.16.0's public API (MIT/Unlicense) with voxtype's parameters, to produce reference Whisper transcripts and timings. Not part of the engine. `bench/whisper/glslc-wrap/glslc` works around a glslc/whisper.cpp shader incompatibility when building it. |
 | `reftool` | Uses the `transcribe-cpp` 0.5.2 public Rust API only, to produce reference transcripts and timings. Not part of the engine. |

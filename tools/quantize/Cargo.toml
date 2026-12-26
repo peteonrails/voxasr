@@ -1,0 +1,13 @@
+[package]
+name = "voxasr-quantize"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "voxasr-quantize"
+path = "src/main.rs"
+
+[dependencies]
+voxasr-core = { path = "../../crates/voxasr-core" }

@@ -58,6 +58,7 @@ pub mod silero_vad;
 pub mod sortformer;
 pub mod tdt;
 pub mod v8;
+pub mod voxtral;
 pub mod wav;
 pub mod whisper;
 pub mod whisper_decode;

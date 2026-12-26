@@ -400,10 +400,28 @@ impl TdtHead {
 
     /// Greedy TDT decoding over `t` frames of `enc_proj` ([t][joint_hidden]).
     pub fn decode(&self, s: &mut DecodeState, enc_proj: &[f32], t: usize, ks: &KernelSet, par: &dyn Parallel) -> Vec<Emission> {
+        self.decode_continue(s, enc_proj, 0, t, true, ks, par).0
+    }
+
+    /// Streaming greedy TDT/RNNT decoding over `enc_proj` (`t` frames, starting
+    /// at `start_t`). When `init` is true the predictor LSTM state is reset and
+    /// primed with the blank start symbol; when false it continues from `s`.
+    /// Returns `(emissions, frame_carry)` where `frame_carry` is how many
+    /// frames past `t` the last duration step advanced.
+    pub fn decode_continue(
+        &self,
+        s: &mut DecodeState,
+        enc_proj: &[f32],
+        start_t: usize,
+        t: usize,
+        init: bool,
+        ks: &KernelSet,
+        par: &dyn Parallel,
+    ) -> (Vec<Emission>, usize) {
         let trace = std::env::var("VOXASR_TRACE_DECODE").map(|v| v == "1").unwrap_or(false);
         let window = std::env::var("VOXASR_DECODE_WINDOW").map(|v| v != "0").unwrap_or(true);
         let mut src = CpuJoint { head: self, s, enc_proj, t_len: t, ks, par, trace: trace || !window, ws: 0, wl: 0, fresh: true };
-        greedy(&mut src, t, self.blank, &self.durations, self.max_symbols)
+        greedy_continue(&mut src, start_t, t, self.blank, &self.durations, self.max_symbols, init)
     }
 }
 
@@ -435,16 +453,36 @@ pub struct Emission {
 
 /// Greedy TDT decoding (NeMo's GreedyTDTInfer loop semantics).
 pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[usize], max_symbols: usize) -> Vec<Emission> {
+    greedy_continue(src, 0, t, blank, durations, max_symbols, true).0
+}
+
+/// Stateful greedy TDT/RNNT decoding over `[start_t, t)`.
+///
+/// When `init` is true, `src.start(0)` resets and primes the predictor. When
+/// `init` is false, decoding resumes from the predictor's live state. Returns
+/// `(emissions, frame_carry)` where `frame_carry = time.saturating_sub(t)` is
+/// the starting frame offset for the next chunk.
+pub fn greedy_continue(
+    src: &mut dyn JointSource,
+    start_t: usize,
+    t: usize,
+    blank: usize,
+    durations: &[usize],
+    max_symbols: usize,
+    init: bool,
+) -> (Vec<Emission>, usize) {
     let mut out: Vec<Emission> = Vec::new();
-    src.start(0);
-    let mut time = 0;
+    if init {
+        src.start(0);
+    }
+    let mut time = start_t;
     while time < t {
         let mut symbols = 0;
         let mut need_loop = true;
         while need_loop && symbols < max_symbols {
             let (best, bd) = src.query(time);
             if src.failed() || bd >= durations.len() {
-                return out;
+                return (out, 0);
             }
             let mut skip = durations[bd];
             if best == blank {
@@ -463,7 +501,7 @@ pub fn greedy(src: &mut dyn JointSource, t: usize, blank: usize, durations: &[us
             time += 1;
         }
     }
-    out
+    (out, time.saturating_sub(t))
 }
 
 /// The CPU joint source: the predictor and joint run on demand, one frame

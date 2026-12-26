@@ -7,7 +7,7 @@
 //! The portable core is `voxasr_core` (re-exported as `core`); the kernels
 //! are in `voxasr_x86`, `voxasr_arm` and `voxasr_vk`.
 pub use voxasr_core as core;
-pub use voxasr_core::{conformer, cpu, ecapa, gguf, kernels, mel, ops, par, parakeet, selftest, sortformer, tdt, wav};
+pub use voxasr_core::{conformer, cpu, ecapa, gguf, kernels, mel, ops, par, parakeet, selftest, silero_vad, sortformer, tdt, wav};
 pub use voxasr_vk as vk;
 
 pub mod device;
@@ -18,7 +18,7 @@ pub mod source;
 pub mod whisper;
 
 pub use diarize::{DiarUpdate, DiarizeMode, DiarizeParams, DiarizeStream, Preset, Turn};
-pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Embedder, Error, InstanceHold, KernelChoice, Model, ModelInfo, Runtime, RuntimeOptions, Session, Timings, Transcript};
+pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Embedder, Error, InstanceHold, KernelChoice, Model, ModelInfo, ParakeetStream, ParakeetStreamConfig, Runtime, RuntimeOptions, Session, Timings, Transcript};
 pub use voxasr_core::ops::EngineError;
 pub use voxasr_core::parakeet::Word;
 pub use voxasr_arm::{detect as arm_cpu_features, Features as ArmCpuFeatures};

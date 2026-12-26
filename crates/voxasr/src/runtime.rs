@@ -78,6 +78,7 @@ impl Error {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Timings {
     pub mel_ms: f64,
     pub encode_ms: f64,
@@ -689,6 +690,18 @@ impl Model {
             return Err(Error::Model(String::from("not a speaker-embedding model")));
         };
         Ok(Embedder { ops: CpuOps::new(w.clone(), self.ks, self.par.clone()), model: self.clone(), scratch: ecapa::Scratch::default(), normalize: true })
+    }
+
+    /// A streaming Parakeet/Nemotron transcription session that keeps the
+    /// transducer LSTM state across chunks while rolling a configurable
+    /// `[left_context + chunk + right_context]` encoder window on CPU or GPU.
+    pub fn parakeet_stream(self: &Arc<Self>, config: ParakeetStreamConfig) -> Result<ParakeetStream, Error> {
+        if !matches!(self.def, Def::Parakeet(_)) {
+            return Err(Error::Model(String::from("parakeet_stream requires a Parakeet or Nemotron model")));
+        }
+        let config = config.validate().map_err(Error::Model)?;
+        let session = self.session()?;
+        Ok(ParakeetStream::new(session, config))
     }
 
     /// A new transcription session on this model.
@@ -1416,6 +1429,313 @@ impl Session {
             SessionOps::Cpu(_) => 0,
         }
     }
+
+    /// Encode `pcm` and run the stateful transducer decoder only over encoder
+    /// frames `[slice_start, slice_end)`, continuing from the live LSTM state
+    /// when `init` is false. Returns `(emissions, frame_carry, timings)`.
+    fn encode_and_decode_slice(
+        &mut self,
+        pcm: &[f32],
+        slice_start: usize,
+        slice_end: usize,
+        frame_carry: usize,
+        init: bool,
+    ) -> Result<(Vec<voxasr_core::tdt::Emission>, usize, Timings), Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let m = model.asr();
+        let n_mel = model.frontend().n_frames(pcm.len());
+        if n_mel < 9 {
+            return Ok((Vec::new(), frame_carry, Timings::default()));
+        }
+        self.ensure(n_mel)?;
+        let n_mels = m.n_mels();
+        model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        let mel_ms = ms(t0);
+
+        let t1 = Instant::now();
+        let t = m.out_len(n_mel);
+        let jh = m.head().joint_hidden;
+        let (plan, enc_proj) = match (&self.plan, self.enc_proj) {
+            (Some(p), Some(e)) => (p, e),
+            _ => return Err(Error::Engine(EngineError::Failed(String::from("no plan")))),
+        };
+        let gpu_decode = matches!(self.ops, SessionOps::Vk(..)) && !self.cpu_decode;
+        if self.cpu_decode && !model.host_decoder && model.on_gpu() {
+            return Err(Error::Engine(EngineError::Unsupported(String::from("CPU decoding needs a model loaded with host_decoder"))));
+        }
+        let s0 = slice_start.min(t);
+        let s1 = slice_end.min(t);
+        if s0 >= s1 {
+            return Ok((Vec::new(), frame_carry, Timings { mel_ms, encode_ms: 0.0, decode_ms: 0.0, total_ms: ms(t0) }));
+        }
+        let slice_len = s1 - s0;
+        {
+            let ops = self.ops.ops();
+            let (t_out, out) = match (m, plan) {
+                (Asr::Parakeet(p), EncPlan::Fast(fp)) => {
+                    let d = p.encoder.d_model;
+                    let cap_t = (self.pos_table.len() / d).div_ceil(2);
+                    let pos = fp.pos_in.view((cap_t - t) * d);
+                    ops.upload(fp.mel, &self.mel_host[..n_mel * n_mels])?;
+                    let (t_out, mut out) = p.encoder.run(ops, fp, pos, n_mel);
+                    if let (Some(pr), Some((hid, pout)), Some(idx)) = (&p.prompt, self.prompt_bufs, self.prompt) {
+                        ops.matmul(out, &pr.up_w, Some(&pr.up_b[idx]), hid, t_out, Act::Relu, 0.0);
+                        ops.matmul(hid, &pr.down_w, Some(&pr.down_b), pout, t_out, Act::None, 0.0);
+                        out = pout;
+                    }
+                    (t_out, out)
+                }
+                _ => return Err(Error::Model(String::from("streaming slice requires a Parakeet model"))),
+            };
+            let (jw, jb) = m.joint_enc();
+            ops.matmul(out, jw, Some(jb), enc_proj, t_out, Act::None, 0.0);
+            if !gpu_decode {
+                ops.flush()?;
+                ops.read(enc_proj, &mut self.proj_host[..t * jh])?;
+            }
+        }
+        let encode_ms = ms(t1);
+
+        let t2 = Instant::now();
+        let h = m.head();
+        let (emissions, next_carry) = if gpu_decode {
+            match (&mut self.ops, &model.backend) {
+                (SessionOps::Vk(v, Some(st)), Backend::Vk { dec: Some(dec), .. }) => {
+                    let mut src = st.source(dec, v, enc_proj.view(s0 * jh), slice_len);
+                    let (tokens, carry) = voxasr_core::tdt::greedy_continue(
+                        &mut src,
+                        frame_carry,
+                        slice_len,
+                        h.blank,
+                        &h.durations,
+                        h.max_symbols,
+                        init,
+                    );
+                    if let Some(e) = src.error.take() {
+                        return Err(e.into());
+                    }
+                    (tokens, carry)
+                }
+                _ => (Vec::new(), 0),
+            }
+        } else {
+            match self.state.as_mut() {
+                Some(state) => h.decode_continue(
+                    state,
+                    &self.proj_host[s0 * jh..s1 * jh],
+                    frame_carry,
+                    slice_len,
+                    init,
+                    model.ks,
+                    model.par.as_ref(),
+                ),
+                None => return Err(Error::Engine(EngineError::Failed(String::from("no decoder state")))),
+            }
+        };
+        let decode_ms = ms(t2);
+        Ok((emissions, next_carry, Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) }))
+    }
+}
+
+/// Configuration for [`ParakeetStream`].
+#[derive(Clone, Copy, Debug)]
+pub struct ParakeetStreamConfig {
+    /// New audio committed per streaming step, in seconds (default 2.0).
+    pub chunk_secs: f32,
+    /// Historical audio kept to the left of each chunk for encoder context (default 10.0).
+    pub left_context_secs: f32,
+    /// Lookahead audio to the right of each chunk before committing it (default 2.0).
+    pub right_context_secs: f32,
+}
+
+impl Default for ParakeetStreamConfig {
+    fn default() -> Self {
+        Self {
+            chunk_secs: 2.0,
+            left_context_secs: 10.0,
+            right_context_secs: 2.0,
+        }
+    }
+}
+
+impl ParakeetStreamConfig {
+    pub fn validate(self) -> Result<Self, String> {
+        if !self.chunk_secs.is_finite() || self.chunk_secs <= 0.0 {
+            return Err(format!("chunk_secs must be positive (got {})", self.chunk_secs));
+        }
+        if !self.left_context_secs.is_finite() || self.left_context_secs < 0.0 {
+            return Err(format!("left_context_secs must be non-negative (got {})", self.left_context_secs));
+        }
+        if !self.right_context_secs.is_finite() || self.right_context_secs < 0.0 {
+            return Err(format!("right_context_secs must be non-negative (got {})", self.right_context_secs));
+        }
+        Ok(self)
+    }
+}
+
+/// Incremental streaming transcriber for Parakeet TDT and Nemotron RNNT models.
+///
+/// Feeds 16 kHz mono audio chunks through a rolling `[left_context + chunk +
+/// right_context]` encoder window while keeping the transducer prediction
+/// network's LSTM state alive across chunks (on both CPU and Vulkan).
+pub struct ParakeetStream {
+    session: Session,
+    chunk_samples: usize,
+    left_context_samples: usize,
+    right_context_samples: usize,
+    samples_per_frame: usize,
+    /// Rolling PCM buffer: `[left_context .. pending_chunk .. right_context]`.
+    buf: Vec<f32>,
+    /// Index in `buf` where the next unemitted chunk begins.
+    emit_pos: usize,
+    /// Cumulative encoder frames emitted so far (for word timestamps).
+    emitted_frames: usize,
+    /// TDT duration carry-over into the next chunk.
+    frame_carry: usize,
+    /// Whether the transducer predictor has been initialized for this utterance.
+    initialized: bool,
+    emissions: Vec<voxasr_core::tdt::Emission>,
+    timings: Timings,
+}
+
+impl ParakeetStream {
+    fn new(session: Session, cfg: ParakeetStreamConfig) -> Self {
+        let sr = session.model.sample_rate() as f32;
+        let samples_per_frame = match &session.model.def {
+            Def::Parakeet(p) => 8 * p.mel.hop,
+            _ => 1280,
+        };
+        let snap = |secs: f32| -> usize {
+            let raw = (secs * sr).round() as usize;
+            (raw / samples_per_frame) * samples_per_frame
+        };
+        let chunk_samples = snap(cfg.chunk_secs).max(samples_per_frame);
+        let left_context_samples = snap(cfg.left_context_secs);
+        let right_context_samples = snap(cfg.right_context_secs);
+        Self {
+            session,
+            chunk_samples,
+            left_context_samples,
+            right_context_samples,
+            samples_per_frame,
+            buf: Vec::new(),
+            emit_pos: 0,
+            emitted_frames: 0,
+            frame_carry: 0,
+            initialized: false,
+            emissions: Vec::new(),
+            timings: Timings::default(),
+        }
+    }
+
+    pub fn set_language(&mut self, language: Option<&str>) -> Result<(), Error> {
+        self.session.set_language(language)
+    }
+
+    /// Reset stream state for a new utterance without reallocating the session.
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.emit_pos = 0;
+        self.emitted_frames = 0;
+        self.frame_carry = 0;
+        self.initialized = false;
+        self.emissions.clear();
+        self.timings = Timings::default();
+    }
+
+    /// Feed new 16 kHz mono audio samples. Returns `Ok(Some(cumulative_text))`
+    /// whenever one or more chunks were committed, or `Ok(None)` if still
+    /// buffering toward the next chunk.
+    pub fn feed(&mut self, pcm: &[f32]) -> Result<Option<String>, Error> {
+        if pcm.is_empty() {
+            return Ok(None);
+        }
+        self.buf.extend_from_slice(pcm);
+        let mut emitted_any = false;
+        while self.buf.len().saturating_sub(self.emit_pos) >= self.chunk_samples + self.right_context_samples {
+            let window_end = (self.emit_pos + self.chunk_samples + self.right_context_samples).min(self.buf.len());
+            let slice_start = self.emit_pos / self.samples_per_frame;
+            let slice_end = (self.emit_pos + self.chunk_samples) / self.samples_per_frame;
+            let (mut step_em, carry, t) = self.session.encode_and_decode_slice(
+                &self.buf[..window_end],
+                slice_start,
+                slice_end,
+                self.frame_carry,
+                !self.initialized,
+            )?;
+            self.initialized = true;
+            self.frame_carry = carry;
+            for e in &mut step_em {
+                e.frame += self.emitted_frames;
+            }
+            self.emissions.extend(step_em);
+            self.emitted_frames += slice_end - slice_start;
+            self.timings.mel_ms += t.mel_ms;
+            self.timings.encode_ms += t.encode_ms;
+            self.timings.decode_ms += t.decode_ms;
+            self.timings.total_ms += t.total_ms;
+
+            self.emit_pos += self.chunk_samples;
+            if self.emit_pos > self.left_context_samples {
+                let drop_n = self.emit_pos - self.left_context_samples;
+                self.buf.drain(..drop_n);
+                self.emit_pos -= drop_n;
+            }
+            emitted_any = true;
+        }
+        if emitted_any {
+            Ok(Some(self.current_text()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Current cumulative transcript text.
+    pub fn current_text(&self) -> String {
+        let tokens: Vec<usize> = self.emissions.iter().map(|e| e.token).collect();
+        parakeet::detokenize(self.session.model.asr().vocab(), &tokens)
+    }
+
+    /// Flush all remaining buffered audio, finalize the transcript, and reset
+    /// the stream for the next utterance.
+    pub fn flush(&mut self) -> Result<Transcript, Error> {
+        if self.buf.len() > self.emit_pos {
+            let n_mel = self.session.model.frontend().n_frames(self.buf.len());
+            if n_mel >= 9 {
+                let total_frames = self.session.model.asr().out_len(n_mel);
+                let slice_start = (self.emit_pos / self.samples_per_frame).min(total_frames);
+                if slice_start < total_frames {
+                    let (mut step_em, carry, t) = self.session.encode_and_decode_slice(
+                        &self.buf,
+                        slice_start,
+                        total_frames,
+                        self.frame_carry,
+                        !self.initialized,
+                    )?;
+                    self.initialized = true;
+                    self.frame_carry = carry;
+                    for e in &mut step_em {
+                        e.frame += self.emitted_frames;
+                    }
+                    self.emissions.extend(step_em);
+                    self.emitted_frames += total_frames - slice_start;
+                    self.timings.mel_ms += t.mel_ms;
+                    self.timings.encode_ms += t.encode_ms;
+                    self.timings.decode_ms += t.decode_ms;
+                    self.timings.total_ms += t.total_ms;
+                }
+            }
+        }
+        let tokens: Vec<usize> = self.emissions.iter().map(|e| e.token).collect();
+        let m = self.session.model.asr();
+        let vocab = m.vocab();
+        let text = parakeet::detokenize(vocab, &tokens);
+        let words = parakeet::words(vocab, &self.emissions, m.frame_ms());
+        let timings = self.timings;
+        self.reset();
+        Ok(Transcript { text, tokens, words, timings })
+    }
 }
 
 /// Speaker embeddings from an ECAPA-TDNN model (`Model::embedder`), on the
@@ -1496,5 +1816,57 @@ impl Embedder {
     pub fn take_profile(&mut self) -> String {
         use voxasr_core::ops::Ops;
         self.ops.take_profile()
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    #[test]
+    fn stream_config_validation() {
+        assert!(ParakeetStreamConfig::default().validate().is_ok());
+        assert!(ParakeetStreamConfig { chunk_secs: 0.0, ..Default::default() }.validate().is_err());
+        assert!(ParakeetStreamConfig { left_context_secs: -1.0, ..Default::default() }.validate().is_err());
+        assert!(ParakeetStreamConfig { right_context_secs: f32::NAN, ..Default::default() }.validate().is_err());
+    }
+
+    #[test]
+    fn live_parakeet_stream_emits_partials_and_final() {
+        let (Ok(model_path), Ok(wav_path)) = (
+            std::env::var("VOXASR_TEST_STREAM_MODEL"),
+            std::env::var("VOXASR_TEST_WAV"),
+        ) else {
+            return;
+        };
+        let rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let model = rt.load(&model_path, &crate::device::Choice::Auto).unwrap();
+        let pcm = voxasr_core::wav::parse(&std::fs::read(&wav_path).unwrap()).unwrap();
+        let mut batch = model.session().unwrap();
+        let batch_tr = batch.transcribe(&pcm).unwrap();
+
+        let mut stream = model
+            .parakeet_stream(ParakeetStreamConfig {
+                chunk_secs: 1.5,
+                left_context_secs: 6.0,
+                right_context_secs: 1.0,
+            })
+            .unwrap();
+        let mut partials = Vec::new();
+        for chunk in pcm.chunks(4000) {
+            if let Some(p) = stream.feed(chunk).unwrap() {
+                partials.push(p);
+            }
+        }
+        let final_tr = stream.flush().unwrap();
+        eprintln!(
+            "stream (gpu={}): {} partials, batch={:?}, stream={:?}",
+            model.on_gpu(),
+            partials.len(),
+            batch_tr.text,
+            final_tr.text
+        );
+        assert!(!partials.is_empty(), "expected streaming partials");
+        assert!(!final_tr.text.trim().is_empty(), "expected non-empty final transcript");
     }
 }

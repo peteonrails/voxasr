@@ -46,6 +46,7 @@ pub mod parakeet;
 pub mod segment;
 pub mod selftest;
 pub mod sensevoice;
+pub mod silero_vad;
 pub mod sortformer;
 pub mod tdt;
 pub mod v8;

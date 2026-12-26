@@ -526,6 +526,53 @@ fn run_variants(ops: &mut dyn Ops, w: &[Weight], rng: &mut Rng, out: &mut Vec<(S
         x[cols / 2] = 9.0;
         out.push((format!("argmax_rows rows={} cols={}", rows, cols), case(ops, &x, 2 * rows, &mut |o, i, r| o.argmax_rows(i, r, rows, cols))?, 0.0));
     }
+    let x = rng.fill(29 * D, 1.0);
+    out.push((String::from("rms_norm"), case(ops, &x, 29 * D, &mut |o, i, r| o.rms_norm(i, r, 29, D, &w[5], 1e-6))?, 1e-5));
+    for &(rows, heads, dk) in [(1usize, 12usize, 32usize), (37, 16, 32), (65, 24, 32)].iter() {
+        let x = rng.fill(rows * heads * dk, 1.0);
+        let table = rng.fill(rows * dk, 1.0);
+        out.push((
+            format!("rope_interleaved rows={} heads={} dk={}", rows, heads, dk),
+            case2(ops, &x, &table, rows * heads * dk, &mut |o, a, b, r| o.rope_interleaved(a, r, rows, heads, dk, b))?,
+            1e-6,
+        ));
+    }
+    let (a, b) = (rng.fill(4099, 1.0), rng.fill(4099, 1.0));
+    out.push((String::from("scale_add n=4099"), case2(ops, &a, &b, 4099, &mut |o, x, y, r| o.scale_add(x, y, r, 4099, 0.75, 0.25))?, 1e-6));
+    let x = rng.fill(29 * 1152, 1.0);
+    out.push((
+        String::from("gated_mul strided"),
+        case(ops, &x, 29 * 384, &mut |o, i, r| o.gated_mul(i, i, r, 29, 384, 1152, 1152, 384))?,
+        1e-6,
+    ));
+    let (a, b) = (rng.fill(29 * D, 1.0), rng.fill(29 * D, 1.0));
+    out.push((
+        String::from("temporal_mean_add"),
+        case2(ops, &a, &b, 29 * D, &mut |o, x, y, r| {
+            o.copy_cols(y, r, 29, D, D, D, 0);
+            o.temporal_mean_add(x, r, 29, D, &w[5]);
+        })?,
+        1e-5,
+    ));
+    for &(t_in, f_in, c, stride, pt, pb, pl, pr) in [(25usize, 64usize, 1usize, 1usize, 2usize, 0usize, 1usize, 1usize), (25, 64, 16, 2, 1, 1, 0, 0)].iter() {
+        let x = rng.fill(t_in * f_in * c, 1.0);
+        let t_out = (t_in + pt + pb - 3) / stride + 1;
+        let f_out = (f_in + pl + pr - 3) / stride + 1;
+        let row_w = (9 * c).div_ceil(8) * 8;
+        out.push((
+            format!("unfold2d t={} f={} c={} s={}", t_in, f_in, c, stride),
+            case(ops, &x, t_out * f_out * row_w, &mut |o, i, r| o.unfold2d(i, r, t_in, f_in, c, stride, pt, pb, pl, pr))?,
+            0.0,
+        ));
+    }
+    let x = rng.fill(17 * 15 * 256, 1.0);
+    out.push((
+        String::from("dwconv2d_k3 causal"),
+        case(ops, &x, 17 * 15 * 256, &mut |o, i, r| o.dwconv2d_k3(i, r, 17, 15, 256, 2, 1, &w[12], &w[13]))?,
+        1e-5,
+    ));
+    let x = rng.fill(17 * 15 * 64, 1.0);
+    out.push((String::from("transpose_last2"), case(ops, &x, 17 * 15 * 64, &mut |o, i, r| o.transpose_last2(i, r, 17, 15, 64))?, 0.0));
     Ok(())
 }
 

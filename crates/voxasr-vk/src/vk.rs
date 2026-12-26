@@ -77,6 +77,14 @@ const K_GEMV1_F16: u32 = 59;
 const K_GEMM_CM_F16: u32 = 60;
 const K_GEMM_CM_Q8: u32 = 61;
 const K_GEMM_CM_Q4K: u32 = 62;
+const K_RMSNORM: u32 = 63;
+const K_ROPE_INTERLEAVED: u32 = 64;
+const K_SCALE_ADD: u32 = 65;
+const K_GATED_MUL: u32 = 66;
+const K_TEMPORAL_MEAN_ADD: u32 = 67;
+const K_UNFOLD2D: u32 = 68;
+const K_DWCONV2D_K3: u32 = 69;
+const K_TRANSPOSE_LAST2: u32 = 70;
 /// Longest K the one-row F16 product takes (its shared activation row).
 const GEMV1_F16_MAX_K: usize = 5120;
 /// Most keys `mha` takes (its score array).
@@ -1546,6 +1554,176 @@ impl Ops for VkOps {
         p.push(cols as u32);
         p.push(0);
         self.dispatch(K_ARGMAX, &p, rows as u32, 1, 1, (rows * cols) as f64);
+    }
+
+    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, weight: &Weight, eps: f32) {
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, rows, cols) && fits(out.len, rows, cols) && weight.cols == cols) {
+            self.keep(Err(EngineError::Failed(String::from("rms_norm: bad shape"))));
+            return;
+        }
+        if rows == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(9);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(weight));
+        p.push(rows as u32);
+        p.push(cols as u32);
+        p.push(eps.to_bits());
+        self.dispatch(K_RMSNORM, &p, rows as u32, 1, 1, (2 * rows * cols) as f64);
+    }
+
+    fn rope_interleaved(&mut self, x: Buf, out: Buf, rows: usize, heads: usize, dk: usize, table: Buf) {
+        use voxasr_core::extents::fits;
+        let d = heads * dk;
+        if !(dk.is_multiple_of(2) && fits(x.len, rows, d) && fits(out.len, rows, d) && fits(table.len, rows, dk)) {
+            self.keep(Err(EngineError::Failed(String::from("rope_interleaved: bad shape"))));
+            return;
+        }
+        if rows == 0 || d == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(9);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.baddr(table));
+        p.push(rows as u32);
+        p.push(heads as u32);
+        p.push(dk as u32);
+        self.dispatch(K_ROPE_INTERLEAVED, &p, ceil_div(rows * d / 2, 256), 1, 1, (rows * d) as f64);
+    }
+
+    fn scale_add(&mut self, x: Buf, y: Buf, out: Buf, n: usize, alpha: f32, beta: f32) {
+        if x.len < n || y.len < n || out.len < n {
+            self.keep(Err(EngineError::Failed(String::from("scale_add: bad shape"))));
+            return;
+        }
+        if n == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(9);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(y));
+        push_addr(&mut p, self.baddr(out));
+        p.push(n as u32);
+        p.push(alpha.to_bits());
+        p.push(beta.to_bits());
+        self.dispatch(K_SCALE_ADD, &p, ceil_div(n, 256), 1, 1, n as f64);
+    }
+
+    fn gated_mul(&mut self, x: Buf, gate: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, gate_stride: usize, gate_col: usize) {
+        use voxasr_core::extents::fits;
+        if !(cols <= x_stride
+            && gate_col + cols <= gate_stride
+            && (rows == 0 || ((rows - 1) * x_stride + cols <= x.len && (rows - 1) * gate_stride + gate_col + cols <= gate.len))
+            && fits(out.len, rows, cols))
+        {
+            self.keep(Err(EngineError::Failed(String::from("gated_mul: bad shape"))));
+            return;
+        }
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(11);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(gate));
+        push_addr(&mut p, self.baddr(out));
+        p.push(rows as u32);
+        p.push(cols as u32);
+        p.push(x_stride as u32);
+        p.push(gate_stride as u32);
+        p.push(gate_col as u32);
+        self.dispatch(K_GATED_MUL, &p, ceil_div(rows * cols, 256), 1, 1, (rows * cols) as f64);
+    }
+
+    fn temporal_mean_add(&mut self, x: Buf, out: Buf, t: usize, c: usize, weight: &Weight) {
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, t, c) && fits(out.len, t, c) && weight.cols == c) {
+            self.keep(Err(EngineError::Failed(String::from("temporal_mean_add: bad shape"))));
+            return;
+        }
+        if t == 0 || c == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(8);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(weight));
+        p.push(t as u32);
+        p.push(c as u32);
+        self.dispatch(K_TEMPORAL_MEAN_ADD, &p, ceil_div(c, 256), 1, 1, (2 * t * c) as f64);
+    }
+
+    fn unfold2d(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, stride: usize, pad_t_top: usize, pad_t_bot: usize, pad_f_left: usize, pad_f_right: usize) {
+        use voxasr_core::extents::fits;
+        if stride == 0 || t_in + pad_t_top + pad_t_bot < 3 || f_in + pad_f_left + pad_f_right < 3 {
+            self.keep(Err(EngineError::Failed(String::from("unfold2d: bad shape"))));
+            return;
+        }
+        let t_out = (t_in + pad_t_top + pad_t_bot - 3) / stride + 1;
+        let f_out = (f_in + pad_f_left + pad_f_right - 3) / stride + 1;
+        let row_w = (9 * c).div_ceil(8) * 8;
+        let n = t_out * f_out * row_w;
+        if !(fits(x.len, t_in * f_in, c) && out.len >= n) {
+            self.keep(Err(EngineError::Failed(String::from("unfold2d: buffer too small"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(12);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(t_in as u32);
+        p.push(f_in as u32);
+        p.push(c as u32);
+        p.push(stride as u32);
+        p.push(pad_t_top as u32);
+        p.push(pad_f_left as u32);
+        p.push(t_out as u32);
+        p.push(f_out as u32);
+        self.dispatch(K_UNFOLD2D, &p, ceil_div(n, 256), 1, 1, n as f64);
+    }
+
+    fn dwconv2d_k3(&mut self, x: Buf, out: Buf, t: usize, f: usize, c: usize, pad_t_top: usize, pad_f_left: usize, w: &Weight, bias: &Weight) {
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, t * f, c) && fits(out.len, t * f, c) && w.rows == c && w.cols == 9 && bias.cols == c) {
+            self.keep(Err(EngineError::Failed(String::from("dwconv2d_k3: bad shape"))));
+            return;
+        }
+        let n = t * f * c;
+        if n == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(13);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        push_addr(&mut p, self.waddr(w));
+        push_addr(&mut p, self.waddr(bias));
+        p.push(t as u32);
+        p.push(f as u32);
+        p.push(c as u32);
+        p.push(pad_t_top as u32);
+        p.push(pad_f_left as u32);
+        self.dispatch(K_DWCONV2D_K3, &p, ceil_div(n, 256), 1, 1, (9 * n) as f64);
+    }
+
+    fn transpose_last2(&mut self, x: Buf, out: Buf, batch: usize, m: usize, n: usize) {
+        use voxasr_core::extents::fits;
+        if !(fits(x.len, batch, m * n) && fits(out.len, batch, m * n)) {
+            self.keep(Err(EngineError::Failed(String::from("transpose_last2: bad shape"))));
+            return;
+        }
+        let total = batch * m * n;
+        if total == 0 {
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(7);
+        push_addr(&mut p, self.baddr(x));
+        push_addr(&mut p, self.baddr(out));
+        p.push(batch as u32);
+        p.push(m as u32);
+        p.push(n as u32);
+        self.dispatch(K_TRANSPOSE_LAST2, &p, ceil_div(total, 256), 1, 1, total as f64);
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {

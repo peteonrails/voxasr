@@ -1,0 +1,33 @@
+#version 460
+#include "common.glsl"
+// 3x3 2-D im2col: x is [t_in][f_in][c], o is [t_out * f_out][row_w] where
+// row_w = ((9 * c + 7) / 8) * 8 (zero-padded past 9 * c for GEMM alignment).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 x; uvec2 o;
+    uint t_in; uint f_in; uint c; uint stride; uint pad_t; uint pad_f; uint t_out; uint f_out;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint inner = 9u * p.c;
+    uint row = ((inner + 7u) / 8u) * 8u;
+    if (i >= p.t_out * p.f_out * row) return;
+    uint pos = i / row;
+    uint r = i - pos * row;
+    if (r >= inner) {
+        FBuf(p.o).v[i] = 0.0;
+        return;
+    }
+    uint to = pos / p.f_out;
+    uint fo = pos - to * p.f_out;
+    uint k = r / p.c;
+    uint ch = r - k * p.c;
+    uint kt = k / 3u;
+    uint kf = k - kt * 3u;
+    int ti = int(to * p.stride + kt) - int(p.pad_t);
+    int fi = int(fo * p.stride + kf) - int(p.pad_f);
+    float v = (ti >= 0 && ti < int(p.t_in) && fi >= 0 && fi < int(p.f_in))
+        ? FBuf(p.x).v[(uint(ti) * p.f_in + uint(fi)) * p.c + ch]
+        : 0.0;
+    FBuf(p.o).v[i] = v;
+}

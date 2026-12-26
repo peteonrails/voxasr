@@ -261,6 +261,35 @@ pub trait Ops {
     /// as PyTorch's [out][c][3] is then an ordinary [out][c * 3] matrix.
     fn im2col_k3(&mut self, x: Buf, out: Buf, t_in: usize, c: usize, stride: usize);
 
+    // Ops for GigaAM-v4 Zapformer.
+
+    /// out[r][c] = x[r][c] * rsqrt(mean_c(x[r][c]^2) + eps) * weight[c].
+    fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, weight: &Weight, eps: f32);
+    /// Interleaved rotary position embedding per head of `dk` values
+    /// (adjacent pairs 2e and 2e+1): out[2e] = x[2e]*cos - x[2e+1]*sin,
+    /// out[2e+1] = x[2e]*sin + x[2e+1]*cos. `table` is [rows][dk] (dk/2
+    /// cosines then dk/2 sines). May run in place (`x.id == out.id`).
+    fn rope_interleaved(&mut self, x: Buf, out: Buf, rows: usize, heads: usize, dk: usize, table: Buf);
+    /// out[i] = alpha * x[i] + beta * y[i] for the first `n` values. May
+    /// alias `out` with `x` and/or `y`.
+    fn scale_add(&mut self, x: Buf, y: Buf, out: Buf, n: usize, alpha: f32, beta: f32);
+    /// out[r][c] = x[r * x_stride + c] * sigmoid(gate[r * gate_stride + gate_col + c]).
+    #[allow(clippy::too_many_arguments)]
+    fn gated_mul(&mut self, x: Buf, gate: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, gate_stride: usize, gate_col: usize);
+    /// For each channel ch < c: m = mean_{r < t}(x[r][ch]) * weight[ch];
+    /// out[r][ch] += m. x and out are [t][c].
+    fn temporal_mean_add(&mut self, x: Buf, out: Buf, t: usize, c: usize, weight: &Weight);
+    /// 3x3 2-D im2col: x is [t_in][f_in][c]; out is [t_out * f_out][9 * c]
+    /// with columns ordered ((kt * 3 + kf) * c + ch).
+    #[allow(clippy::too_many_arguments)]
+    fn unfold2d(&mut self, x: Buf, out: Buf, t_in: usize, f_in: usize, c: usize, stride: usize, pad_t_top: usize, pad_t_bot: usize, pad_f_left: usize, pad_f_right: usize);
+    /// Depthwise 3x3 stride-1 conv plus bias, channels last: x and out are
+    /// [t][f][c]; w is [c][9]; bias is [c].
+    #[allow(clippy::too_many_arguments)]
+    fn dwconv2d_k3(&mut self, x: Buf, out: Buf, t: usize, f: usize, c: usize, pad_t_top: usize, pad_f_left: usize, w: &Weight, bias: &Weight);
+    /// Transpose each [m][n] slice of [batch][m][n] into [batch][n][m].
+    fn transpose_last2(&mut self, x: Buf, out: Buf, batch: usize, m: usize, n: usize);
+
     /// Per-op time since the last call, if the backend measures it.
     fn take_profile(&mut self) -> String {
         String::new()

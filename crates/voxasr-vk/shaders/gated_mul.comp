@@ -1,0 +1,18 @@
+#version 460
+#include "common.glsl"
+// o[r][c] = x[r * x_stride + c] * sigmoid(gate[r * gate_stride + gate_col + c]).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 x; uvec2 gate; uvec2 o;
+    uint rows; uint cols; uint x_stride; uint gate_stride; uint gate_col;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.rows * p.cols) return;
+    uint r = i / p.cols;
+    uint c = i - r * p.cols;
+    FBuf X = FBuf(p.x);
+    FBuf G = FBuf(p.gate);
+    FBuf O = FBuf(p.o);
+    O.v[i] = X.v[r * p.x_stride + c] * sigm(G.v[r * p.gate_stride + p.gate_col + c]);
+}

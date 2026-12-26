@@ -653,8 +653,8 @@ mod tests {
         // Sensitive heads stay F32.
         assert_eq!(by_name("enc.blocks.0.attn.pos_bias_u"), TYPE_F32);
         assert_eq!(by_name("vad.conv0.weight"), TYPE_F32);
-        // Depthwise conv stays F16; pointwise [1, 512, 1024] quantizes to Q4_K.
-        assert_eq!(by_name("enc.blocks.0.conv.depthwise.weight"), TYPE_F16);
+        // Depthwise conv stays F32; pointwise [1, 512, 1024] quantizes to Q4_K.
+        assert_eq!(by_name("enc.blocks.0.conv.depthwise.weight"), TYPE_F32);
         assert_eq!(by_name("enc.blocks.0.conv.pointwise1.weight"), TYPE_Q4_K);
         // Embeddings -> Q6_K.
         assert_eq!(by_name("dec.embed.weight"), TYPE_Q6_K);
@@ -758,7 +758,7 @@ mod tests {
         ];
         let plan_e = plan_tensors(Preset::Q4KM, "ecapa_tdnn", &ecapa);
         assert_eq!(plan_e[0].target_dtype, TYPE_F32);
-        assert_eq!(plan_e[1].target_dtype, TYPE_F16);
+        assert_eq!(plan_e[1].target_dtype, TYPE_F32);
         assert_eq!(plan_e[2].target_dtype, TYPE_Q8_0);
         assert_eq!(plan_e[3].target_dtype, TYPE_F16);
 

@@ -58,7 +58,12 @@ fn is_quantizable_pointwise(t: &TensorInfo) -> bool {
 }
 
 fn is_sensitive_head(arch: &str, name: &str) -> bool {
-    if name.starts_with("vad.") || name.contains("pos_bias_") {
+    if name.starts_with("vad.")
+        || name.contains("pos_bias_")
+        || name.contains("pos_enc")
+        || name.contains("pos_emb")
+        || name.contains("mel_filter")
+    {
         return true;
     }
     if arch == "ecapa_tdnn" && (name == "fc.weight" || name.ends_with(".fc.weight")) {
@@ -115,13 +120,14 @@ pub fn choose_tensor_dtype(preset: Preset, arch: &str, t: &TensorInfo) -> u32 {
         return keep_unquantized_dtype;
     }
 
-    // Convolutions: keep F16 (or F32 if tiny), except `[1, cols, rows]`
-    // pointwise convs with `cols % 256 == 0`.
+    // Convolutions: keep unquantized (F32/F16) so 3D/4D conv loaders keep
+    // exact expected dtypes, except `[1, cols, rows]` pointwise convs with
+    // `cols % 256 == 0`.
     let pointwise_ok = is_quantizable_pointwise(t);
     if !pointwise_ok
         && (t.dims.len() >= 3 || t.name.contains("conv") || t.name.contains("fsmn"))
     {
-        return TYPE_F16;
+        return keep_unquantized_dtype;
     }
 
     let k = if pointwise_ok { t.dims[1] } else { t.dims[0] };

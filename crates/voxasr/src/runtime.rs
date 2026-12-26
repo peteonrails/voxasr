@@ -23,6 +23,7 @@ use crate::source::MmapSource;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use voxasr_core::cohere::{self, Cohere, DecPlan};
+use voxasr_core::cohere_v2::{self, CohereV2};
 use voxasr_core::conformer::{encoder_len, rel_positions, Plan, Positions};
 use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
 use voxasr_core::ecapa::{self, Ecapa};
@@ -331,6 +332,7 @@ impl Runtime {
                     Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::CohereV2 => Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -377,6 +379,7 @@ impl Runtime {
                     Arch::SenseVoice => (Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::CohereV2 => (Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -394,13 +397,14 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::CohereV2(_) => {}
             }
         }
         let mel = match &def {
             Def::Parakeet(p) => Some(&p.mel),
             Def::Sortformer(s) => Some(&s.mel),
             Def::Cohere(c) => Some(&c.mel),
+            Def::CohereV2(c) => Some(&c.mel),
             // GigaAM's frontend is part of its definition.
             Def::GigaAm(_) | Def::SenseVoice(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
@@ -426,6 +430,10 @@ impl Runtime {
             c.prompt = p.split(',').filter_map(|t| t.trim().parse().ok()).collect();
         }
         if let (Def::Cohere(c), Some(frontend)) = (&def, frontend.as_mut()) {
+            frontend.pad_frame = true;
+            frontend.set_tables(c.mel_filters.as_deref(), c.mel_window.as_deref()).map_err(Error::Model)?;
+        }
+        if let (Def::CohereV2(c), Some(frontend)) = (&def, frontend.as_mut()) {
             frontend.pad_frame = true;
             frontend.set_tables(c.mel_filters.as_deref(), c.mel_window.as_deref()).map_err(Error::Model)?;
         }
@@ -488,7 +496,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
         architecture: g.get_str("general.architecture").unwrap_or("?").to_string(),
         head: match g.get_str("general.architecture") {
             Ok("sortformer") => String::from("diarizer"),
-            Ok("cohere_asr") => String::from("transformer"),
+            Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") => String::from("transformer"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
@@ -512,6 +520,7 @@ enum Arch {
     SenseVoice,
     Sortformer,
     Cohere,
+    CohereV2,
     Ecapa,
 }
 
@@ -522,6 +531,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "sensevoice" => Ok(Arch::SenseVoice),
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
+        "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
     }
@@ -536,6 +546,7 @@ pub(crate) enum Def {
     SenseVoice(SenseVoice),
     Sortformer(Sortformer),
     Cohere(Cohere),
+    CohereV2(CohereV2),
     Ecapa(Ecapa),
     Whisper(voxasr_core::whisper::Whisper),
 }
@@ -658,6 +669,7 @@ impl Model {
     pub fn self_segments(&self) -> Option<f64> {
         match &self.def {
             Def::Parakeet(p) => p.seg.as_ref().map(|s| s.cfg.max_segment_s),
+            Def::CohereV2(c) if c.max_audio_clip_s > 0.0 => Some(c.max_audio_clip_s as f64),
             _ => None,
         }
     }
@@ -673,7 +685,7 @@ impl Model {
 
     /// Whether the model takes a language prompt (`Session::set_language`).
     pub fn has_language_prompt(&self) -> bool {
-        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Cohere(_))
+        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Cohere(_) | Def::CohereV2(_))
     }
 
     /// The mel frontend of a Parakeet or Sortformer model.
@@ -707,7 +719,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -719,7 +731,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Cohere(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -730,7 +742,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Cohere(_) => (None, None),
+            Def::Cohere(_) | Def::CohereV2(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -825,6 +837,7 @@ enum EncPlan {
     Fast(Plan),
     Giga(gigaam::Plan),
     Ctc(sensevoice::Plan),
+    CohereV2(Box<cohere_v2::Plan>),
 }
 
 impl EncPlan {
@@ -833,6 +846,7 @@ impl EncPlan {
             EncPlan::Fast(p) => p.arena,
             EncPlan::Giga(p) => p.arena,
             EncPlan::Ctc(p) => p.arena,
+            EncPlan::CohereV2(p) => p.arena,
         }
     }
 
@@ -841,6 +855,7 @@ impl EncPlan {
             EncPlan::Fast(p) => p.cap_mel,
             EncPlan::Giga(p) => p.cap_mel,
             EncPlan::Ctc(p) => p.cap,
+            EncPlan::CohereV2(p) => p.cap_mel,
         }
     }
 }
@@ -903,6 +918,9 @@ impl Session {
     fn ensure(&mut self, n_mel: usize) -> Result<(), Error> {
         if let Def::Cohere(_) = self.model.def {
             return self.ensure_cohere(n_mel);
+        }
+        if let Def::CohereV2(_) = self.model.def {
+            return self.ensure_cohere_v2(n_mel);
         }
         if let Some(p) = &self.plan {
             if p.cap_mel() >= n_mel {
@@ -998,6 +1016,10 @@ impl Session {
                 if let Some(co) = self.co.as_mut() {
                     co.prompt = p.clone();
                 }
+                self.lang_prompt = Some(p);
+            }
+            Def::CohereV2(c) => {
+                let p = c.prompt_for(language).map_err(Error::Model)?;
                 self.lang_prompt = Some(p);
             }
             _ => {}
@@ -1154,11 +1176,133 @@ impl Session {
         Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
+    fn ensure_cohere_v2(&mut self, n_mel: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel() >= n_mel {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let cap = n_mel + n_mel / 4 + 64;
+        let model = self.model.clone();
+        let Def::CohereV2(c) = &model.def else { unreachable!() };
+        let n_mels = c.mel.n_mels;
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging((cap * n_mels * 4) as u64)?;
+        }
+        model.release_reserve();
+        let plan = c.plan(self.ops.ops(), cap, c.prompt.len())?;
+        self.mel_host = vec![0.0f32; cap * n_mels];
+        self.plan = Some(EncPlan::CohereV2(Box::new(plan)));
+        Ok(())
+    }
+
+    fn transcribe_cohere_v2_piece(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::CohereV2(c) = &model.def else { unreachable!() };
+        let n_mel = model.frontend().n_frames(pcm.len());
+        if n_mel < 9 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure(n_mel)?;
+        let n_mels = c.mel.n_mels;
+        model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        let mel_ms = ms(t0);
+        let t1 = Instant::now();
+        let Some(EncPlan::CohereV2(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let prompt = self.lang_prompt.as_deref().unwrap_or(&c.prompt);
+        let save_proj = self.cpu_decode || matches!(self.ops, SessionOps::Cpu(_));
+        let ops = self.ops.ops();
+        ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
+        let (t_out, out) = c.run_encoder(ops, plan, n_mel);
+        c.queue_cross(ops, plan, out, t_out);
+        if save_proj {
+            self.proj_host.resize(t_out * c.d, 0.0);
+            ops.read(plan.enc, &mut self.proj_host[..t_out * c.d])?;
+        } else {
+            ops.flush()?;
+        }
+        let encode_ms = ms(t1);
+        let t2 = Instant::now();
+        let mut host = Vec::new();
+        let tokens = c.greedy(ops, plan, prompt, t_out, &mut host)?;
+        let text = cohere::detokenize(&c.vocab, &tokens);
+        let decode_ms = ms(t2);
+        Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
+
+    fn transcribe_cohere_v2(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let model = self.model.clone();
+        let Def::CohereV2(c) = &model.def else { unreachable!() };
+        let chunks = c.split_chunks(pcm);
+        if chunks.len() == 1 {
+            return self.transcribe_cohere_v2_piece(pcm);
+        }
+        let t0 = Instant::now();
+        let mut texts = Vec::new();
+        let mut tokens = Vec::new();
+        let (mut mel_ms, mut encode_ms, mut decode_ms) = (0.0, 0.0, 0.0);
+        for &(a, b) in &chunks {
+            if b - a < 320 {
+                continue;
+            }
+            let r = self.transcribe_cohere_v2_piece(&pcm[a..b])?;
+            mel_ms += r.timings.mel_ms;
+            encode_ms += r.timings.encode_ms;
+            decode_ms += r.timings.decode_ms;
+            if !r.text.is_empty() {
+                texts.push(r.text);
+            }
+            tokens.extend(r.tokens);
+        }
+        Ok(Transcript { text: texts.join(" "), tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
+
     /// Debug hook (Cohere): run the encoder on `pcm` and return each
     /// stage's output, read back after it ran: the subsampling, every
     /// conformer layer, and the projection to the decoder width.
     pub fn trace_encoder(&mut self, pcm: &[f32]) -> Result<Vec<(String, Vec<f32>)>, Error> {
         let model = self.model.clone();
+        if let Def::CohereV2(c) = &model.def {
+            let n_mel = model.frontend().n_frames(pcm.len());
+            if n_mel < 9 {
+                return Err(Error::Audio(String::from("audio too short")));
+            }
+            self.ensure(n_mel)?;
+            let n_mels = c.mel.n_mels;
+            model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+            let Some(EncPlan::CohereV2(plan)) = &self.plan else {
+                return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+            };
+            let ops = self.ops.ops();
+            ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
+            let t_out = c.subsample(ops, plan, n_mel);
+            let mut out: Vec<(String, Vec<f32>)> = Vec::new();
+            let mut v = vec![0.0f32; t_out * c.enc_d];
+            ops.read(plan.x, &mut v)?;
+            out.push((String::from("subsampling"), v));
+            let mut err: Option<EngineError> = None;
+            let last = c.encode_layers_each(ops, plan, t_out, &mut |ops, li, b| {
+                let mut v = vec![0.0f32; t_out * c.enc_d];
+                if let Err(e) = ops.read(b, &mut v) {
+                    err.get_or_insert(e);
+                }
+                out.push((format!("layer {}", li), v));
+            });
+            if let Some(e) = err {
+                return Err(e.into());
+            }
+            c.queue_cross(ops, plan, last, t_out);
+            let mut v = vec![0.0f32; t_out * c.d];
+            ops.read(plan.enc, &mut v)?;
+            out.push((String::from("projection"), v));
+            return Ok(out);
+        }
         let Def::Cohere(c) = &model.def else {
             return Err(Error::Model(String::from("trace_encoder: Cohere models only")));
         };
@@ -1207,6 +1351,9 @@ impl Session {
     pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
         if let Def::Cohere(_) = self.model.def {
             return self.transcribe_cohere(pcm);
+        }
+        if let Def::CohereV2(_) = self.model.def {
+            return self.transcribe_cohere_v2(pcm);
         }
         let model = self.model.clone();
         let cuts = self.segment_cuts(pcm)?;

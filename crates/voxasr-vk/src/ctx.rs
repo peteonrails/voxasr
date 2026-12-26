@@ -31,10 +31,10 @@ pub const INT_DOT_KERNELS: [u32; 2] = [49, 50];
 /// scope; built only when the device has them).
 pub const COOPMAT_KERNELS: [u32; 3] = [60, 61, 62];
 
-// The profiler keeps per-kernel sums in arrays of 64.
-const _: () = assert!(KERNEL_NAMES.len() <= 64);
+// The profiler keeps per-kernel sums in arrays of 128.
+const _: () = assert!(KERNEL_NAMES.len() <= 128);
 
-pub const KERNEL_NAMES: [&str; 63] = [
+pub const KERNEL_NAMES: [&str; 65] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -98,9 +98,11 @@ pub const KERNEL_NAMES: [&str; 63] = [
     "gemm_cm_f16",
     "gemm_cm_q8",
     "gemm_cm_q4k",
+    "rmsnorm",
+    "swiglu",
 ];
 
-const SPIRV: [&[u8]; 63] = [
+const SPIRV: [&[u8]; 65] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -164,6 +166,8 @@ const SPIRV: [&[u8]; 63] = [
     include_bytes!("../spv/gemm_cm_f16.spv"),
     include_bytes!("../spv/gemm_cm_q8.spv"),
     include_bytes!("../spv/gemm_cm_q4k.spv"),
+    include_bytes!("../spv/rmsnorm.spv"),
+    include_bytes!("../spv/swiglu.spv"),
 ];
 
 /// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.
@@ -795,8 +799,8 @@ pub struct Stream {
     queries: vk::QueryPool,
     prof_pool: vk::QueryPool,
     prof_kernels: Vec<u32>,
-    prof_ns: [u64; 64],
-    prof_calls: [u64; 64],
+    prof_ns: [u64; 128],
+    prof_calls: [u64; 128],
     recording: bool,
     /// Work recorded in the open batch, for the fence timeout.
     batch_macs: f64,
@@ -839,8 +843,8 @@ impl Stream {
             queries: vk::QueryPool::null(),
             prof_pool: vk::QueryPool::null(),
             prof_kernels: Vec::new(),
-            prof_ns: [0; 64],
-            prof_calls: [0; 64],
+            prof_ns: [0; 128],
+            prof_calls: [0; 128],
             recording: false,
             batch_macs: 0.0,
             batch_dispatches: 0,
@@ -1203,8 +1207,8 @@ impl Stream {
             if unsafe { d.get_query_pool_results(self.prof_pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.is_ok() {
                 for (i, k) in self.prof_kernels.iter().enumerate() {
                     let dt = (ts[i + 1].wrapping_sub(ts[i]) as f64 * self.ctx.ts_period) as u64;
-                    self.prof_ns[*k as usize & 63] += dt;
-                    self.prof_calls[*k as usize & 63] += 1;
+                    self.prof_ns[*k as usize & 127] += dt;
+                    self.prof_calls[*k as usize & 127] += 1;
                 }
             }
         }
@@ -1299,13 +1303,13 @@ impl Stream {
     }
 
     /// Per-kernel GPU ns and calls since the last call (VOXVK_PROFILE=1).
-    pub fn take_kernel_times(&mut self) -> Option<([u64; 64], [u64; 64])> {
+    pub fn take_kernel_times(&mut self) -> Option<([u64; 128], [u64; 128])> {
         if !self.profiling() {
             return None;
         }
         let r = (self.prof_ns, self.prof_calls);
-        self.prof_ns = [0; 64];
-        self.prof_calls = [0; 64];
+        self.prof_ns = [0; 128];
+        self.prof_calls = [0; 128];
         Some(r)
     }
 }

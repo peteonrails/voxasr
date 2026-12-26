@@ -3,7 +3,7 @@
 // 3x3 stride-2 conv (padding 1, or causal 2/1 by `lead`) from one input channel, plus bias and ReLU.
 // x: [t_in][f_in]; y: [t_out][f_out][c] (channels last); w: [c][9].
 layout(local_size_x = 256) in;
-layout(push_constant) uniform P { uvec2 x; uvec2 y; uvec2 w; uvec2 bias; uint t_in; uint f_in; uint c; uint lead; } p;
+layout(push_constant) uniform P { uvec2 x; uvec2 y; uvec2 w; uvec2 bias; uint t_in; uint f_in; uint c; uint lead; uint act; } p;
 void main() {
     // lead 1: padding 1 on both sides; lead 2: causal (2 before, 1 after).
     uint t_out = p.lead == 1u ? (p.t_in + 1u) / 2u : p.t_in / 2u + 1u;
@@ -26,5 +26,5 @@ void main() {
             acc = fma(W.v[ch * 9u + kh * 3u + kw], X.v[uint(ti) * p.f_in + uint(fi)], acc);
         }
     }
-    FBuf(p.y).v[i] = max(acc, 0.0);
+    FBuf(p.y).v[i] = p.act == 1u ? silu(acc) : max(acc, 0.0);
 }

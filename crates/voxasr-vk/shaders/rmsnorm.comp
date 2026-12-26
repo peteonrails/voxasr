@@ -1,0 +1,36 @@
+#version 460
+#include "common.glsl"
+// One workgroup per row: y = x / sqrt(mean(x^2) + eps) * gamma.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 x; uvec2 y; uvec2 gamma;
+    uint rows; uint cols; float eps;
+} p;
+shared float red[256];
+
+float reduce_sum(float v) {
+    uint tid = gl_LocalInvocationID.x;
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    FBuf X = FBuf(p.x);
+    FBuf Y = FBuf(p.y);
+    FBuf G = FBuf(p.gamma);
+    uint base = row * p.cols;
+    float q = 0.0;
+    for (uint c = tid; c < p.cols; c += 256u) { float v = X.v[base + c]; q += v * v; }
+    float var = reduce_sum(q) / float(p.cols);
+    float inv = inversesqrt(var + p.eps);
+    for (uint c = tid; c < p.cols; c += 256u) Y.v[base + c] = X.v[base + c] * inv * G.v[c];
+}

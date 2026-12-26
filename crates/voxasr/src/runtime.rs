@@ -22,6 +22,7 @@ use crate::pool::Pool;
 use crate::source::MmapSource;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+use voxasr_core::canary::{self, Canary};
 use voxasr_core::cohere::{self, Cohere, DecPlan};
 use voxasr_core::cohere_v2::{self, CohereV2};
 use voxasr_core::conformer::{encoder_len, rel_positions, Plan, Positions};
@@ -332,6 +333,7 @@ impl Runtime {
                     Arch::GigaAm => Def::GigaAm(gigaam::load(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
                     Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Canary => Def::Canary(canary::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::CohereV2 => Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?),
@@ -396,6 +398,7 @@ impl Runtime {
                     }
                     Arch::SenseVoice => (Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Canary => (Def::Canary(canary::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::CohereV2 => (Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
@@ -416,6 +419,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
+                Def::Canary(c) => c.encoder.att_window = w,
                 Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) => {}
             }
         }
@@ -423,6 +427,7 @@ impl Runtime {
             Def::Parakeet(p) => Some(&p.mel),
             Def::Sortformer(s) => Some(&s.mel),
             Def::Cohere(c) => Some(&c.mel),
+            Def::Canary(c) => Some(&c.mel),
             Def::CohereV2(c) => Some(&c.mel),
             // GigaAM's frontend is part of its definition.
             Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) => None,
@@ -448,7 +453,15 @@ impl Runtime {
         if let (Def::Cohere(c), Ok(p)) = (&mut def, std::env::var("VOXASR_COHERE_PROMPT")) {
             c.prompt = p.split(',').filter_map(|t| t.trim().parse().ok()).collect();
         }
+        // VOXASR_CANARY_PROMPT=id,id,...: another decoder prompt (experiments).
+        if let (Def::Canary(c), Ok(p)) = (&mut def, std::env::var("VOXASR_CANARY_PROMPT")) {
+            c.prompt = p.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        }
         if let (Def::Cohere(c), Some(frontend)) = (&def, frontend.as_mut()) {
+            frontend.pad_frame = true;
+            frontend.set_tables(c.mel_filters.as_deref(), c.mel_window.as_deref()).map_err(Error::Model)?;
+        }
+        if let (Def::Canary(c), Some(frontend)) = (&def, frontend.as_mut()) {
             frontend.pad_frame = true;
             frontend.set_tables(c.mel_filters.as_deref(), c.mel_window.as_deref()).map_err(Error::Model)?;
         }
@@ -515,7 +528,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
         architecture: g.get_str("general.architecture").unwrap_or("?").to_string(),
         head: match g.get_str("general.architecture") {
             Ok("sortformer") => String::from("diarizer"),
-            Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") => String::from("transformer"),
+            Ok("canary") | Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") => String::from("transformer"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
             Ok("xlmr_punct") => String::from("punctuation"),
@@ -539,6 +552,7 @@ enum Arch {
     GigaAm,
     SenseVoice,
     Sortformer,
+    Canary,
     Cohere,
     CohereV2,
     Ecapa,
@@ -551,6 +565,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "gigaam" => Ok(Arch::GigaAm),
         "sensevoice" => Ok(Arch::SenseVoice),
         "sortformer" => Ok(Arch::Sortformer),
+        "canary" => Ok(Arch::Canary),
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
@@ -567,6 +582,7 @@ pub(crate) enum Def {
     GigaAm(GigaAm),
     SenseVoice(SenseVoice),
     Sortformer(Sortformer),
+    Canary(Canary),
     Cohere(Cohere),
     CohereV2(CohereV2),
     Ecapa(Ecapa),
@@ -708,7 +724,7 @@ impl Model {
 
     /// Whether the model takes a language prompt (`Session::set_language`).
     pub fn has_language_prompt(&self) -> bool {
-        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Cohere(_) | Def::CohereV2(_))
+        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_))
     }
 
     /// The mel frontend of a Parakeet or Sortformer model.
@@ -755,7 +771,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -768,7 +784,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -779,7 +795,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Cohere(_) | Def::CohereV2(_) => (None, None),
+            Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -953,6 +969,9 @@ impl Session {
     }
 
     fn ensure(&mut self, n_mel: usize) -> Result<(), Error> {
+        if let Def::Canary(_) = self.model.def {
+            return self.ensure_canary(n_mel);
+        }
         if let Def::Cohere(_) = self.model.def {
             return self.ensure_cohere(n_mel);
         }
@@ -1041,6 +1060,16 @@ impl Session {
                 self.prompt = Some(p.index(lang).map_err(Error::Model)?);
             }
             Def::SenseVoice(sv) => self.prompt = Some(sv.language(language).map_err(Error::Model)?),
+            Def::Canary(c) => {
+                let p = c.prompt_for(language).map_err(Error::Model)?;
+                if p.len() != c.prompt.len() {
+                    return Err(Error::Model(String::from("canary language prompt has an unexpected length")));
+                }
+                if let Some(co) = self.co.as_mut() {
+                    co.prompt = p.clone();
+                }
+                self.lang_prompt = Some(p);
+            }
             Def::Cohere(c) => {
                 let p = match language.filter(|l| !l.is_empty() && *l != "auto") {
                     Some(lang) => cohere::prompt(&c.vocab, lang).map_err(Error::Model)?,
@@ -1132,6 +1161,100 @@ impl Session {
         let frame = ((sv.frontend.hop * sv.frontend.lfr_n * 1000) as i64, sv.frontend.sample_rate.max(1) as i64);
         let words = parakeet::words(&sv.vocab, &emissions, frame);
         Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) } })
+    }
+
+    /// Configure Canary-1B-v2 prompt options (source/target language,
+    /// punctuation/casing, ITN, timestamps, diarization). Other models ignore it.
+    pub fn set_canary_prompt(&mut self, opts: &canary::PromptOptions) -> Result<(), Error> {
+        if let Def::Canary(c) = &self.model.def {
+            let p = c.build_prompt(opts).map_err(Error::Model)?;
+            if p.len() != c.prompt.len() {
+                return Err(Error::Model(String::from("canary prompt has an unexpected length")));
+            }
+            if let Some(co) = self.co.as_mut() {
+                co.prompt = p.clone();
+            }
+            self.lang_prompt = Some(p);
+        }
+        Ok(())
+    }
+
+    /// Size the encoder and decoder buffers of a Canary model for `n_mel` frames.
+    fn ensure_canary(&mut self, n_mel: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel() >= n_mel {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+            self.co = None;
+        }
+        let cap = n_mel + n_mel / 4 + 64;
+        let model = self.model.clone();
+        let Def::Canary(c) = &model.def else { unreachable!() };
+        let t = encoder_len(cap);
+        let n_mels = c.mel.n_mels;
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging((cap * n_mels * 4) as u64)?;
+        }
+        model.release_reserve();
+        let ops = self.ops.ops();
+        let plan = c.encoder.plan(ops, cap)?;
+        let d = c.encoder.d_model;
+        self.pos_table = vec![0.0f32; (2 * t - 1) * d];
+        rel_positions(t, d, &mut self.pos_table);
+        let r = (|| -> Result<DecPlan, EngineError> {
+            ops.write(plan.pos_in, &self.pos_table)?;
+            c.plan_decoder(ops, plan.arena, t, c.prompt.len())
+        })();
+        let dec = match r {
+            Ok(dec) => dec,
+            Err(e) => {
+                ops.arena_free(plan.arena);
+                return Err(e.into());
+            }
+        };
+        self.mel_host = vec![0.0f32; cap * n_mels];
+        let prompt = match self.co.take() {
+            Some(old) => old.prompt,
+            None => self.lang_prompt.clone().unwrap_or_else(|| c.prompt.clone()),
+        };
+        self.co = Some(CohereState { dec, prompt, logits: Vec::new(), host: Vec::new() });
+        self.plan = Some(EncPlan::Fast(plan));
+        Ok(())
+    }
+
+    fn transcribe_canary(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::Canary(c) = &model.def else { unreachable!() };
+        let n_mel = model.frontend().n_frames(pcm.len());
+        if n_mel < 9 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure(n_mel)?;
+        let n_mels = c.mel.n_mels;
+        model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        let mel_ms = ms(t0);
+        let t1 = Instant::now();
+        let d = c.encoder.d_model;
+        let t = encoder_len(n_mel);
+        let cap_t = (self.pos_table.len() / d).div_ceil(2);
+        let (Some(EncPlan::Fast(plan)), Some(co)) = (&self.plan, &mut self.co) else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let ops = self.ops.ops();
+        ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
+        let (t_out, out) = c.encoder.run(ops, plan, plan.pos_in.view((cap_t - t) * d), n_mel);
+        c.queue_cross(ops, &co.dec, out, t_out);
+        ops.flush()?;
+        let encode_ms = ms(t1);
+        let t2 = Instant::now();
+        let tokens = c.greedy(ops, &co.dec, &co.prompt, t_out, &mut co.logits, &mut co.host)?;
+        let text = canary::detokenize(&c.vocab, &tokens);
+        let decode_ms = ms(t2);
+        Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
     /// Size the encoder and decoder buffers of a Cohere model for `n_mel` frames.
@@ -1339,6 +1462,45 @@ impl Session {
             out.push((String::from("projection"), v));
             return Ok(out);
         }
+        if let Def::Canary(c) = &model.def {
+            let n_mel = model.frontend().n_frames(pcm.len());
+            if n_mel < 9 {
+                return Err(Error::Audio(String::from("audio too short")));
+            }
+            self.ensure(n_mel)?;
+            let n_mels = c.mel.n_mels;
+            model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+            let d = c.encoder.d_model;
+            let t = encoder_len(n_mel);
+            let cap_t = (self.pos_table.len() / d).div_ceil(2);
+            let (Some(EncPlan::Fast(plan)), Some(co)) = (&self.plan, &mut self.co) else {
+                return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+            };
+            let ops = self.ops.ops();
+            ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
+            let t_out = c.encoder.subsample(ops, plan, n_mel);
+            let mut out: Vec<(String, Vec<f32>)> = Vec::new();
+            let mut v = vec![0.0f32; t_out * d];
+            ops.read(plan.x, &mut v)?;
+            out.push((String::from("subsampling"), v));
+            let mut err: Option<EngineError> = None;
+            let pos = Positions::Table(plan.pos_in.view((cap_t - t) * d));
+            let last = c.encoder.layers_each(ops, plan, pos, t_out, &mut |ops, li, b| {
+                let mut v = vec![0.0f32; t_out * d];
+                if let Err(e) = ops.read(b, &mut v) {
+                    err.get_or_insert(e);
+                }
+                out.push((format!("layer {}", li), v));
+            });
+            if let Some(e) = err {
+                return Err(e.into());
+            }
+            c.queue_cross(ops, &co.dec, last, t_out);
+            let mut v = vec![0.0f32; t_out * c.d];
+            ops.read(if c.proj.is_some() { co.dec.enc } else { last }, &mut v)?;
+            out.push((String::from("projection"), v));
+            return Ok(out);
+        }
         let Def::Cohere(c) = &model.def else {
             return Err(Error::Model(String::from("trace_encoder: Cohere models only")));
         };
@@ -1385,6 +1547,9 @@ impl Session {
     /// A model with its own segmenter (Parakeet Ultra) cuts audio longer
     /// than its longest segment at pauses and transcribes each piece.
     pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        if let Def::Canary(_) = self.model.def {
+            return self.transcribe_canary(pcm);
+        }
         if let Def::Cohere(_) = self.model.def {
             return self.transcribe_cohere(pcm);
         }

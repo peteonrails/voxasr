@@ -28,6 +28,7 @@ use voxasr_core::conformer::{encoder_len, rel_positions, Plan, Positions};
 use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
 use voxasr_core::ecapa::{self, Ecapa};
 use voxasr_core::gigaam::{self, GigaAm};
+use voxasr_core::omnilingual::{self, Omnilingual};
 use voxasr_core::sensevoice::{self, SenseVoice};
 use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
 use voxasr_core::kernels::KernelSet;
@@ -336,6 +337,7 @@ impl Runtime {
                     Arch::GigaAm => Def::GigaAm(gigaam::load(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
                     Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Paraformer => Def::Paraformer(paraformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Omnilingual => Def::Omnilingual(omnilingual::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
@@ -401,6 +403,7 @@ impl Runtime {
                     }
                     Arch::SenseVoice => (Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Paraformer => (Def::Paraformer(paraformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Omnilingual => (Def::Omnilingual(omnilingual::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
@@ -422,7 +425,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) => {}
             }
         }
         let mel = match &def {
@@ -431,7 +434,7 @@ impl Runtime {
             Def::Cohere(c) => Some(&c.mel),
             Def::CohereV2(c) => Some(&c.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::XlmrPunct(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::XlmrPunct(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -546,6 +549,7 @@ enum Arch {
     GigaAm,
     SenseVoice,
     Paraformer,
+    Omnilingual,
     Sortformer,
     Cohere,
     CohereV2,
@@ -559,6 +563,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "gigaam" => Ok(Arch::GigaAm),
         "sensevoice" => Ok(Arch::SenseVoice),
         "paraformer" => Ok(Arch::Paraformer),
+        "omnilingual" => Ok(Arch::Omnilingual),
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
@@ -576,6 +581,7 @@ pub(crate) enum Def {
     GigaAm(GigaAm),
     SenseVoice(SenseVoice),
     Paraformer(Paraformer),
+    Omnilingual(Omnilingual),
     Sortformer(Sortformer),
     Cohere(Cohere),
     CohereV2(CohereV2),
@@ -680,6 +686,7 @@ impl Model {
             (Def::GigaAm(m), _) => m.frontend.sample_rate,
             (Def::SenseVoice(m), _) => m.frontend.sample_rate,
             (Def::Paraformer(m), _) => m.frontend.sample_rate,
+            (Def::Omnilingual(m), _) => m.sample_rate,
             (_, Some(f)) => f.cfg.sample_rate,
             (_, None) => 16000,
         }
@@ -766,7 +773,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -779,7 +786,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -790,7 +797,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Paraformer(_) | Def::Cohere(_) | Def::CohereV2(_) => (None, None),
+            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Cohere(_) | Def::CohereV2(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -886,6 +893,7 @@ enum EncPlan {
     Giga(gigaam::Plan),
     Ctc(sensevoice::Plan),
     Paraformer(paraformer::Plan),
+    Omnilingual(omnilingual::Plan),
     CohereV2(Box<cohere_v2::Plan>),
 }
 
@@ -896,6 +904,7 @@ impl EncPlan {
             EncPlan::Giga(p) => p.arena(),
             EncPlan::Ctc(p) => p.arena,
             EncPlan::Paraformer(p) => p.arena,
+            EncPlan::Omnilingual(p) => p.arena,
             EncPlan::CohereV2(p) => p.arena,
         }
     }
@@ -906,6 +915,7 @@ impl EncPlan {
             EncPlan::Giga(p) => p.cap_mel(),
             EncPlan::Ctc(p) => p.cap,
             EncPlan::Paraformer(p) => p.cap,
+            EncPlan::Omnilingual(p) => p.cap_samples,
             EncPlan::CohereV2(p) => p.cap_mel,
         }
     }
@@ -961,6 +971,9 @@ impl Session {
         }
         if let Def::Paraformer(pf) = &self.model.clone().def {
             return self.ensure_paraformer(pf, pf.frontend.n_frames(samples));
+        }
+        if let Def::Omnilingual(om) = &self.model.clone().def {
+            return self.ensure_omnilingual(om, samples);
         }
         let n_mel = match &self.model.def {
             Def::GigaAm(g) => g.frontend.n_frames(samples),
@@ -1233,6 +1246,58 @@ impl Session {
             words: Vec::new(),
             timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) },
         })
+    }
+
+    /// Buffers for an Omnilingual CTC model up to `n_samples` PCM samples.
+    fn ensure_omnilingual(&mut self, om: &Omnilingual, n_samples: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel() >= n_samples {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let cap = (n_samples + n_samples / 8 + 1600).max(om.total_stride() * 2);
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging((cap * 4) as u64)?;
+        }
+        self.model.release_reserve();
+        let plan = om.plan(self.ops.ops(), cap)?;
+        self.mel_host = vec![0.0f32; cap];
+        self.proj_host = vec![0.0f32; 2 * plan.cap_frames];
+        self.plan = Some(EncPlan::Omnilingual(plan));
+        Ok(())
+    }
+
+    /// Transcribe with Omnilingual: per-utterance mean-variance normalization,
+    /// wav2vec 2.0 feature extractor + Transformer encoder + CTC argmax on the
+    /// device, greedy CTC collapse on the host.
+    fn transcribe_omnilingual(&mut self, om: &Omnilingual, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let n_frames = om.n_frames(pcm.len());
+        if n_frames == 0 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure_omnilingual(om, pcm.len())?;
+        omnilingual::normalize_audio(pcm, &mut self.mel_host[..pcm.len()]);
+        let mel_ms = ms(t0);
+        let t1 = Instant::now();
+        let Some(EncPlan::Omnilingual(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let t = {
+            let ops = self.ops.ops();
+            ops.upload(plan.audio, &self.mel_host[..pcm.len()])?;
+            let t = om.run(ops, plan, pcm.len());
+            ops.flush()?;
+            ops.read(plan.best, &mut self.proj_host[..2 * t])?;
+            t
+        };
+        let encode_ms = ms(t1);
+        let t2 = Instant::now();
+        let (text, tokens, words) = om.decode_best(&self.proj_host, t);
+        Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) } })
     }
 
     /// Size the encoder and decoder buffers of a Cohere model for `n_mel` frames.
@@ -1561,6 +1626,9 @@ impl Session {
         }
         if let Def::Paraformer(pf) = &self.model.clone().def {
             return self.transcribe_paraformer(pf, pcm);
+        }
+        if let Def::Omnilingual(om) = &self.model.clone().def {
+            return self.transcribe_omnilingual(om, pcm);
         }
         let t0 = Instant::now();
         let model = self.model.clone();

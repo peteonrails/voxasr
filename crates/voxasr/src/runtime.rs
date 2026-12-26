@@ -26,6 +26,7 @@ use voxasr_core::cohere::{self, Cohere, DecPlan};
 use voxasr_core::cohere_v2::{self, CohereV2};
 use voxasr_core::conformer::{encoder_len, rel_positions, Plan, Positions};
 use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
+use voxasr_core::dolphin::{self, Dolphin};
 use voxasr_core::ecapa::{self, Ecapa};
 use voxasr_core::gigaam::{self, GigaAm};
 use voxasr_core::omnilingual::{self, Omnilingual};
@@ -200,11 +201,12 @@ pub struct ModelInfo {
 impl ModelInfo {
     /// Whether `Model::session` transcribes with this file: Parakeet with a
     /// TDT head, Parakeet-architecture RNN-T models (Nemotron ASR), GigaAM
-    /// RNN-T and SenseVoice (CTC). Callers route other files elsewhere.
+    /// RNN-T, SenseVoice (CTC) and Dolphin (CTC). Callers route other files
+    /// elsewhere.
     pub fn transcribes(&self) -> bool {
         matches!(
             (self.architecture.as_str(), self.head.as_str()),
-            ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc") | ("paraformer", "cif") | ("moonshine", _)
+            ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc") | ("paraformer", "cif") | ("moonshine", _) | ("dolphin", "ctc")
         )
     }
 }
@@ -339,6 +341,7 @@ impl Runtime {
                     Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Paraformer => Def::Paraformer(paraformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Omnilingual => Def::Omnilingual(omnilingual::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Dolphin => Def::Dolphin(dolphin::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
@@ -406,6 +409,7 @@ impl Runtime {
                     Arch::SenseVoice => (Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Paraformer => (Def::Paraformer(paraformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Omnilingual => (Def::Omnilingual(omnilingual::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Dolphin => (Def::Dolphin(dolphin::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
@@ -428,7 +432,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) => {}
             }
         }
         let mel = match &def {
@@ -436,6 +440,7 @@ impl Runtime {
             Def::Sortformer(s) => Some(&s.mel),
             Def::Cohere(c) => Some(&c.mel),
             Def::CohereV2(c) => Some(&c.mel),
+            Def::Dolphin(d) => Some(&d.mel),
             // GigaAM's frontend is part of its definition.
             Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::XlmrPunct(_) | Def::Moonshine(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
@@ -531,6 +536,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
             Ok("paraformer") => String::from("cif"),
+            Ok("dolphin") => String::from("ctc"),
             Ok("xlmr_punct") => String::from("punctuation"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
         },
@@ -553,6 +559,7 @@ enum Arch {
     SenseVoice,
     Paraformer,
     Omnilingual,
+    Dolphin,
     Sortformer,
     Cohere,
     CohereV2,
@@ -568,6 +575,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "sensevoice" => Ok(Arch::SenseVoice),
         "paraformer" => Ok(Arch::Paraformer),
         "omnilingual" => Ok(Arch::Omnilingual),
+        "dolphin" => Ok(Arch::Dolphin),
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
@@ -587,6 +595,7 @@ pub(crate) enum Def {
     SenseVoice(SenseVoice),
     Paraformer(Paraformer),
     Omnilingual(Omnilingual),
+    Dolphin(Dolphin),
     Sortformer(Sortformer),
     Cohere(Cohere),
     CohereV2(CohereV2),
@@ -780,7 +789,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -793,7 +802,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -804,7 +813,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) => (None, None),
+            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -901,6 +910,7 @@ enum EncPlan {
     Ctc(sensevoice::Plan),
     Paraformer(paraformer::Plan),
     Omnilingual(omnilingual::Plan),
+    Dolphin(dolphin::Plan),
     CohereV2(Box<cohere_v2::Plan>),
     Moonshine(Box<moonshine::Plan>),
 }
@@ -913,6 +923,7 @@ impl EncPlan {
             EncPlan::Ctc(p) => p.arena,
             EncPlan::Paraformer(p) => p.arena,
             EncPlan::Omnilingual(p) => p.arena,
+            EncPlan::Dolphin(p) => p.arena,
             EncPlan::CohereV2(p) => p.arena,
             EncPlan::Moonshine(p) => p.arena,
         }
@@ -925,6 +936,7 @@ impl EncPlan {
             EncPlan::Ctc(p) => p.cap,
             EncPlan::Paraformer(p) => p.cap,
             EncPlan::Omnilingual(p) => p.cap_samples,
+            EncPlan::Dolphin(p) => p.cap_mel,
             EncPlan::CohereV2(p) => p.cap_mel,
             EncPlan::Moonshine(p) => p.cap_t1,
         }
@@ -984,6 +996,9 @@ impl Session {
         }
         if let Def::Omnilingual(om) = &self.model.clone().def {
             return self.ensure_omnilingual(om, samples);
+        }
+        if let Def::Dolphin(dol) = &self.model.clone().def {
+            return self.ensure_dolphin(dol, self.model.frontend().n_frames(samples));
         }
         if let Def::Moonshine(_) = &self.model.def {
             let (t1, _, _) = moonshine::frontend_lens(samples);
@@ -1311,6 +1326,70 @@ impl Session {
         let encode_ms = ms(t1);
         let t2 = Instant::now();
         let (text, tokens, words) = om.decode_best(&self.proj_host, t);
+        Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) } })
+    }
+
+    /// Buffers for Dolphin up to `n_mel` mel frames.
+    fn ensure_dolphin(&mut self, dol: &Dolphin, n_mel: usize) -> Result<(), Error> {
+        if let Some(p) = &self.plan {
+            if p.cap_mel() >= n_mel {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let cap = n_mel + n_mel / 4 + 64;
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging((cap * dol.mel.n_mels * 4) as u64)?;
+        }
+        self.model.release_reserve();
+        let ops = self.ops.ops();
+        let plan = dol.plan(ops, cap)?;
+        if let Err(e) = dol.init_plan(ops, &plan, &mut self.pos_table) {
+            ops.arena_free(plan.arena);
+            return Err(e.into());
+        }
+        self.mel_host = vec![0.0f32; cap * dol.mel.n_mels];
+        self.proj_host = vec![0.0f32; 2 * plan.cap_t];
+        self.plan = Some(EncPlan::Dolphin(plan));
+        Ok(())
+    }
+
+    /// Transcribe with Dolphin (E-Branchformer CTC): mel + global CMVN,
+    /// encoder + CTC head argmax on the device, greedy collapse on the host.
+    fn transcribe_dolphin(&mut self, dol: &Dolphin, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let n_mel = model.frontend().n_frames(pcm.len());
+        if dolphin::out_len(n_mel) == 0 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure_dolphin(dol, n_mel)?;
+        let n_mels = dol.mel.n_mels;
+        model.frontend().compute(pcm, &mut self.mel_host[..n_mel * n_mels], model.par.as_ref());
+        dol.apply_cmvn(&mut self.mel_host, n_mel);
+        let mel_ms = ms(t0);
+        let t1 = Instant::now();
+        let Some(EncPlan::Dolphin(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let t = {
+            let ops = self.ops.ops();
+            ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
+            let t = dol.run(ops, plan, n_mel);
+            ops.flush()?;
+            ops.read(plan.best, &mut self.proj_host[..2 * t])?;
+            t
+        };
+        let encode_ms = ms(t1);
+        let t2 = Instant::now();
+        let runs = sensevoice::ctc_collapse(&self.proj_host, t, dol.blank);
+        let tokens: Vec<usize> = runs.iter().map(|r| r.0).collect();
+        let text = parakeet::detokenize(&dol.vocab, &tokens);
+        let emissions: Vec<voxasr_core::tdt::Emission> =
+            runs.iter().map(|r| voxasr_core::tdt::Emission { token: r.0, frame: r.1, duration: r.2 }).collect();
+        let words = parakeet::words(&dol.vocab, &emissions, dol.frame_ms());
         Ok(Transcript { text, tokens, words, timings: Timings { mel_ms, encode_ms, decode_ms: ms(t2), total_ms: ms(t0) } })
     }
 
@@ -1723,6 +1802,9 @@ impl Session {
         }
         if let Def::Omnilingual(om) = &self.model.clone().def {
             return self.transcribe_omnilingual(om, pcm);
+        }
+        if let Def::Dolphin(dol) = &self.model.clone().def {
+            return self.transcribe_dolphin(dol, pcm);
         }
         let t0 = Instant::now();
         let model = self.model.clone();

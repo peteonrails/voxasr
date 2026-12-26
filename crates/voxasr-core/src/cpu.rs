@@ -1616,6 +1616,35 @@ impl Ops for CpuOps {
         self.note("scale_add", t0);
     }
 
+    fn mul(&mut self, x: Buf, y: Buf, out: Buf, n: usize) {
+        let t0 = self.clock();
+        assert!(x.len >= n && y.len >= n && out.len >= n, "mul: shapes");
+        let mut o = self.take(out);
+        if x.id == out.id && y.id == out.id {
+            for i in 0..n {
+                o[out.off + i] = o[x.off + i] * o[y.off + i];
+            }
+        } else if x.id == out.id {
+            let ys = &self.bufs[y.id as usize][y.off..y.off + n];
+            for i in 0..n {
+                o[out.off + i] = o[x.off + i] * ys[i];
+            }
+        } else if y.id == out.id {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + n];
+            for i in 0..n {
+                o[out.off + i] = xs[i] * o[y.off + i];
+            }
+        } else {
+            let xs = &self.bufs[x.id as usize][x.off..x.off + n];
+            let ys = &self.bufs[y.id as usize][y.off..y.off + n];
+            for i in 0..n {
+                o[out.off + i] = xs[i] * ys[i];
+            }
+        }
+        self.give(out, o);
+        self.note("mul", t0);
+    }
+
     fn gated_mul(&mut self, x: Buf, gate: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, gate_stride: usize, gate_col: usize) {
         let t0 = self.clock();
         assert!(

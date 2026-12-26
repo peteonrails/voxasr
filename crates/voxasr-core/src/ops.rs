@@ -281,6 +281,9 @@ pub trait Ops {
     /// out[i] = alpha * x[i] + beta * y[i] for the first `n` values. May
     /// alias `out` with `x` and/or `y`.
     fn scale_add(&mut self, x: Buf, y: Buf, out: Buf, n: usize, alpha: f32, beta: f32);
+    /// out[i] = x[i] * y[i] for the first `n` values. May alias `out` with
+    /// `x` and/or `y`.
+    fn mul(&mut self, x: Buf, y: Buf, out: Buf, n: usize);
     /// out[r][c] = x[r * x_stride + c] * sigmoid(gate[r * gate_stride + gate_col + c]).
     #[allow(clippy::too_many_arguments)]
     fn gated_mul(&mut self, x: Buf, gate: Buf, out: Buf, rows: usize, cols: usize, x_stride: usize, gate_stride: usize, gate_col: usize);

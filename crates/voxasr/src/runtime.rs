@@ -32,6 +32,7 @@ use voxasr_core::sensevoice::{self, SenseVoice};
 use voxasr_core::gguf::{self, FileSource, Gguf, TensorSource};
 use voxasr_core::kernels::KernelSet;
 use voxasr_core::mel::{Frontend, MelConfig};
+use voxasr_core::moonshine::{self, Moonshine};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
 use voxasr_core::parakeet::{self, Parakeet, Word};
@@ -199,7 +200,7 @@ impl ModelInfo {
     /// TDT head, Parakeet-architecture RNN-T models (Nemotron ASR), GigaAM
     /// RNN-T and SenseVoice (CTC). Callers route other files elsewhere.
     pub fn transcribes(&self) -> bool {
-        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc"))
+        matches!((self.architecture.as_str(), self.head.as_str()), ("parakeet", "tdt") | ("parakeet", "rnnt") | ("gigaam", "rnnt") | ("sensevoice", "ctc") | ("moonshine", _))
     }
 }
 
@@ -335,6 +336,7 @@ impl Runtime {
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::CohereV2 => Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Moonshine => Def::Moonshine(moonshine::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -399,6 +401,7 @@ impl Runtime {
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::CohereV2 => (Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Moonshine => (Def::Moonshine(moonshine::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -416,7 +419,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) => {}
             }
         }
         let mel = match &def {
@@ -425,7 +428,7 @@ impl Runtime {
             Def::Cohere(c) => Some(&c.mel),
             Def::CohereV2(c) => Some(&c.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) | Def::Moonshine(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -541,6 +544,7 @@ enum Arch {
     Sortformer,
     Cohere,
     CohereV2,
+    Moonshine,
     Ecapa,
     XlmrPunct,
 }
@@ -553,6 +557,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
+        "moonshine" => Ok(Arch::Moonshine),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
         "xlmr_punct" => Ok(Arch::XlmrPunct),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
@@ -569,6 +574,7 @@ pub(crate) enum Def {
     Sortformer(Sortformer),
     Cohere(Cohere),
     CohereV2(CohereV2),
+    Moonshine(Moonshine),
     Ecapa(Ecapa),
     Whisper(voxasr_core::whisper::Whisper),
     XlmrPunct(XlmrPunctModel),
@@ -669,6 +675,7 @@ impl Model {
             (Def::Ecapa(e), _) => e.cfg.sample_rate,
             (Def::GigaAm(m), _) => m.frontend.sample_rate,
             (Def::SenseVoice(m), _) => m.frontend.sample_rate,
+            (Def::Moonshine(m), _) => m.sample_rate,
             (_, Some(f)) => f.cfg.sample_rate,
             (_, None) => 16000,
         }
@@ -755,7 +762,7 @@ impl Model {
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) => {}
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -768,7 +775,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -779,7 +786,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Cohere(_) | Def::CohereV2(_) => (None, None),
+            Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -875,6 +882,7 @@ enum EncPlan {
     Giga(gigaam::Plan),
     Ctc(sensevoice::Plan),
     CohereV2(Box<cohere_v2::Plan>),
+    Moonshine(Box<moonshine::Plan>),
 }
 
 impl EncPlan {
@@ -884,6 +892,7 @@ impl EncPlan {
             EncPlan::Giga(p) => p.arena(),
             EncPlan::Ctc(p) => p.arena,
             EncPlan::CohereV2(p) => p.arena,
+            EncPlan::Moonshine(p) => p.arena,
         }
     }
 
@@ -893,6 +902,7 @@ impl EncPlan {
             EncPlan::Giga(p) => p.cap_mel(),
             EncPlan::Ctc(p) => p.cap,
             EncPlan::CohereV2(p) => p.cap_mel,
+            EncPlan::Moonshine(p) => p.cap_t1,
         }
     }
 }
@@ -944,6 +954,10 @@ impl Session {
         let samples = (seconds * (self.model.sample_rate() as f64)) as usize;
         if let Def::SenseVoice(sv) = &self.model.clone().def {
             return self.ensure_ctc(sv, sv.frontend.n_frames(samples));
+        }
+        if let Def::Moonshine(_) = &self.model.def {
+            let (t1, _, _) = moonshine::frontend_lens(samples);
+            return self.ensure_moonshine(t1.max(13));
         }
         let n_mel = match &self.model.def {
             Def::GigaAm(g) => g.frontend.n_frames(samples),
@@ -1299,6 +1313,83 @@ impl Session {
         Ok(Transcript { text: texts.join(" "), tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
+    fn ensure_moonshine(&mut self, t1: usize) -> Result<(), Error> {
+        if let Some(EncPlan::Moonshine(p)) = &self.plan {
+            if p.cap_t1 >= t1 {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let cap = (t1 + t1 / 4 + 64).max(13);
+        let model = self.model.clone();
+        let Def::Moonshine(m) = &model.def else { unreachable!() };
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging((cap * m.d * 4) as u64)?;
+        }
+        model.release_reserve();
+        let plan = m.plan(self.ops.ops(), cap)?;
+        self.mel_host = vec![0.0f32; cap * m.d];
+        self.plan = Some(EncPlan::Moonshine(Box::new(plan)));
+        Ok(())
+    }
+
+    fn transcribe_moonshine_piece(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::Moonshine(m) = &model.def else { unreachable!() };
+        let (t1, _, t3_expect) = moonshine::frontend_lens(pcm.len());
+        if t3_expect == 0 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        self.ensure_moonshine(t1)?;
+        m.frontend_conv1(pcm, &mut self.mel_host[..t1 * m.d], model.par.as_ref());
+        let mel_ms = ms(t0);
+        let t1_enc = Instant::now();
+        let Some(EncPlan::Moonshine(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let ops = self.ops.ops();
+        ops.upload(plan.c1, &self.mel_host[..t1 * m.d])?;
+        let t3 = m.queue_encode(ops, plan, t1);
+        ops.flush()?;
+        let encode_ms = ms(t1_enc);
+        let t2_dec = Instant::now();
+        let mut host = Vec::new();
+        let tokens = m.greedy(ops, plan, t3, m.max_tokens_for(pcm.len()), &mut host)?;
+        let text = moonshine::detokenize(&m.vocab, &tokens);
+        let decode_ms = ms(t2_dec);
+        Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
+
+    fn transcribe_moonshine(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let model = self.model.clone();
+        let Def::Moonshine(m) = &model.def else { unreachable!() };
+        let max_chunk = 60 * m.sample_rate;
+        if pcm.len() <= max_chunk {
+            return self.transcribe_moonshine_piece(pcm);
+        }
+        let t0 = Instant::now();
+        let mut texts = Vec::new();
+        let mut tokens = Vec::new();
+        let (mut mel_ms, mut encode_ms, mut decode_ms) = (0.0, 0.0, 0.0);
+        for chunk in pcm.chunks(max_chunk) {
+            if moonshine::frontend_lens(chunk.len()).2 == 0 {
+                continue;
+            }
+            let r = self.transcribe_moonshine_piece(chunk)?;
+            mel_ms += r.timings.mel_ms;
+            encode_ms += r.timings.encode_ms;
+            decode_ms += r.timings.decode_ms;
+            if !r.text.is_empty() {
+                texts.push(r.text);
+            }
+            tokens.extend(r.tokens);
+        }
+        Ok(Transcript { text: texts.join(" "), tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
+    }
+
     /// Debug hook (Cohere): run the encoder on `pcm` and return each
     /// stage's output, read back after it ran: the subsampling, every
     /// conformer layer, and the projection to the decoder width.
@@ -1390,6 +1481,9 @@ impl Session {
         }
         if let Def::CohereV2(_) = self.model.def {
             return self.transcribe_cohere_v2(pcm);
+        }
+        if let Def::Moonshine(_) = self.model.def {
+            return self.transcribe_moonshine(pcm);
         }
         let model = self.model.clone();
         let cuts = self.segment_cuts(pcm)?;

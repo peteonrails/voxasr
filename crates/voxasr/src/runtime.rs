@@ -36,6 +36,7 @@ use voxasr_core::par::Parallel;
 use voxasr_core::parakeet::{self, Parakeet, Word};
 use voxasr_core::sortformer::{self, Sortformer};
 use voxasr_core::tdt::{DecodeState, TdtHead};
+use voxasr_core::xlmr_punct::XlmrPunctModel;
 use voxasr_vk::ctx::{DeviceCtx, Instance};
 use voxasr_vk::vk::{VkLoader, VkOps, VkWeights};
 use voxasr_vk::vkdec::{VkTdtState, VkTdtWeights};
@@ -331,6 +332,7 @@ impl Runtime {
                     Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -355,15 +357,31 @@ impl Runtime {
                 // Before any weight: see `arena_reserve`.
                 let reserve = ctx.buffer(arena_reserve(), false).ok();
                 let mut loader = VkLoader::new(&ctx)?;
+                let a = arch(&g)?;
+                let skip_word_emb = matches!(a, Arch::XlmrPunct);
                 // F16 and Q4_K tensors are used in place (Q8_0 is repacked).
-                let f16: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_F16 || t.dtype == gguf::TYPE_Q4_K).map(|t| (t.start, t.nbytes)).collect();
+                // For XLM-R punctuation, `emb.word.weight` stays on the host so
+                // we don't upload 204 MB of lookup rows to VRAM.
+                let f16: Vec<(usize, usize)> = g
+                    .tensors
+                    .iter()
+                    .filter(|t| !(skip_word_emb && t.name == "emb.word.weight"))
+                    .filter(|t| t.dtype == gguf::TYPE_F16 || t.dtype == gguf::TYPE_Q4_K)
+                    .map(|t| (t.start, t.nbytes))
+                    .collect();
                 loader.load_bulk(path, &f16).map_err(Error::Device)?;
-                let q8: Vec<(usize, usize)> = g.tensors.iter().filter(|t| t.dtype == gguf::TYPE_Q8_0).map(|t| (t.start, t.nbytes)).collect();
+                let q8: Vec<(usize, usize)> = g
+                    .tensors
+                    .iter()
+                    .filter(|t| !(skip_word_emb && t.name == "emb.word.weight"))
+                    .filter(|t| t.dtype == gguf::TYPE_Q8_0)
+                    .map(|t| (t.start, t.nbytes))
+                    .collect();
                 loader.load_raw_q8(path, &q8).map_err(Error::Device)?;
                 if trace {
                     eprintln!("load: bulk weights {:.1} ms", ms(tl));
                 }
-                let (def, dec) = match arch(&g)? {
+                let (def, dec) = match a {
                     Arch::Parakeet => {
                         let def = parakeet::load(&g, &src, &mut loader, host_decoder).map_err(Error::Model)?;
                         let dec = VkTdtWeights::load(&g, &src, &mut loader).map_err(Error::Model)?;
@@ -377,6 +395,7 @@ impl Runtime {
                     Arch::SenseVoice => (Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Ecapa => unreachable!("ECAPA loads on the host"),
                 };
                 let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
@@ -394,7 +413,7 @@ impl Runtime {
                 Def::Parakeet(p) => p.encoder.att_window = w,
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Whisper(_) | Def::XlmrPunct(_) => {}
             }
         }
         let mel = match &def {
@@ -402,7 +421,7 @@ impl Runtime {
             Def::Sortformer(s) => Some(&s.mel),
             Def::Cohere(c) => Some(&c.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::XlmrPunct(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -491,6 +510,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
             Ok("cohere_asr") => String::from("transformer"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
+            Ok("xlmr_punct") => String::from("punctuation"),
             _ => g.get_str("stt.parakeet.head_kind").unwrap_or("?").to_string(),
         },
         tensors: g.tensors.len(),
@@ -513,6 +533,7 @@ enum Arch {
     Sortformer,
     Cohere,
     Ecapa,
+    XlmrPunct,
 }
 
 fn arch(g: &Gguf) -> Result<Arch, Error> {
@@ -523,6 +544,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "sortformer" => Ok(Arch::Sortformer),
         "cohere_asr" => Ok(Arch::Cohere),
         "ecapa_tdnn" => Ok(Arch::Ecapa),
+        "xlmr_punct" => Ok(Arch::XlmrPunct),
         a => Err(Error::Model(format!("unsupported architecture '{}'", a))),
     }
 }
@@ -538,6 +560,7 @@ pub(crate) enum Def {
     Cohere(Cohere),
     Ecapa(Ecapa),
     Whisper(voxasr_core::whisper::Whisper),
+    XlmrPunct(XlmrPunctModel),
 }
 
 // One per model or session: the size difference costs nothing.
@@ -692,6 +715,19 @@ impl Model {
         Ok(Embedder { ops: CpuOps::new(w.clone(), self.ks, self.par.clone()), model: self.clone(), scratch: ecapa::Scratch::default(), normalize: true })
     }
 
+    /// A punctuation & true-casing session on this model (`xlmr_punct`),
+    /// running on whichever backend (CPU SIMD or Vulkan) the model was loaded on.
+    pub fn punctuator(self: &Arc<Self>) -> Result<Punctuator, Error> {
+        if !matches!(self.def, Def::XlmrPunct(_)) {
+            return Err(Error::Model(String::from("not a punctuation model")));
+        }
+        let ops = match &self.backend {
+            Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
+            Backend::Vk { ctx, weights, .. } => SessionOps::Vk(VkOps::new(ctx, weights.clone())?, None),
+        };
+        Ok(Punctuator { ops, model: self.clone() })
+    }
+
     /// A streaming Parakeet/Nemotron transcription session that keeps the
     /// transducer LSTM state across chunks while rolling a configurable
     /// `[left_context + chunk + right_context]` encoder window on CPU or GPU.
@@ -711,6 +747,7 @@ impl Model {
             Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
+            Def::XlmrPunct(_) => return Err(Error::Model(String::from("a punctuation model has no transcription session (use punctuator)"))),
         }
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
@@ -1819,6 +1856,32 @@ impl Embedder {
     }
 }
 
+/// Multilingual punctuation restoration and true-casing session
+/// (`Model::punctuator`). Runs on CPU SIMD or Vulkan depending on how the
+/// parent [`Model`] was loaded.
+pub struct Punctuator {
+    ops: SessionOps,
+    model: Arc<Model>,
+}
+
+impl Punctuator {
+    pub fn model(&self) -> &Arc<Model> {
+        &self.model
+    }
+
+    pub fn restore(&mut self, text: &str) -> Result<String, Error> {
+        let model = self.model.clone();
+        let Def::XlmrPunct(def) = &model.def else {
+            return Err(Error::Model(String::from("not a punctuation model")));
+        };
+        let ops: &mut dyn Ops = match &mut self.ops {
+            SessionOps::Cpu(c) => c,
+            SessionOps::Vk(v, _) => v,
+        };
+        def.restore(ops, text).map_err(Error::Engine)
+    }
+}
+
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
@@ -1868,5 +1931,27 @@ mod streaming_tests {
         );
         assert!(!partials.is_empty(), "expected streaming partials");
         assert!(!final_tr.text.trim().is_empty(), "expected non-empty final transcript");
+    }
+
+    #[test]
+    fn punctuator_cpu_and_vulkan() {
+        let Ok(path) = std::env::var("VOXASR_TEST_XLMR_PUNCT_GGUF") else {
+            return;
+        };
+        let rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let input = "hello dana can you send me the release notes by friday i want to read them before the meeting on monday";
+        let expected = "Hello, Dana, can you send me the release notes by Friday? I want to read them before the meeting on Monday.";
+
+        for choice in [crate::device::Choice::Cpu, crate::device::Choice::Auto] {
+            let t0 = Instant::now();
+            let model = rt.load(&path, &choice).unwrap();
+            let load_ms = ms(t0);
+            let mut p = model.punctuator().unwrap();
+            let t1 = Instant::now();
+            let got = p.restore(input).unwrap();
+            let run_ms = ms(t1);
+            eprintln!("xlmr_punct on {}: load {:.1} ms, restore {:.1} ms -> {}", model.device, load_ms, run_ms, got);
+            assert_eq!(got, expected);
+        }
     }
 }

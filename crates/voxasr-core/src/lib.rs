@@ -28,6 +28,7 @@
     clippy::unwrap_or_default
 )]
 
+pub mod canary;
 pub mod cohere;
 pub mod cohere_v2;
 pub mod conformer;

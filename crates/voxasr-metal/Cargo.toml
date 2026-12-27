@@ -1,0 +1,9 @@
+[package]
+name = "voxasr-metal"
+description = "Apple Metal GPU discovery and backend scaffold for voxasr on macOS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

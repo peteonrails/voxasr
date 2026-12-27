@@ -3,14 +3,15 @@
 #   crates/voxasr-x86   x86-64 intrinsics kernel sets (AVX2+FMA+F16C, AVX-512)
 #   crates/voxasr-arm   AArch64 intrinsics kernel sets (NEON, dotprod, i8mm)
 #   crates/voxasr-hexagon Qualcomm Hexagon NPU (cDSP / FastRPC) discovery & scaffold
+#   crates/voxasr-metal   Apple Metal GPU discovery & scaffold on macOS
 #   crates/voxasr-vk    the Vulkan backend on ash (libvulkan is dlopen'd)
 #   crates/voxasr       the facade: Runtime, Model, sessions, device selection
 #   tools/cli           command line: transcribe, --selftest, --compare, bench
 #   tools/quantize      pure-Rust GGUF quantizer (F16, Q8_0, Q6_K, Q4_K_M)
 #   tools/reftool       transcribe-cpp 0.5.2 reference runner (own workspace)
 [workspace]
-members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-arm", "crates/voxasr-hexagon", "crates/voxasr-vk", "crates/voxasr", "tools/cli", "tools/quantize"]
-default-members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-arm", "crates/voxasr-hexagon", "crates/voxasr-vk", "crates/voxasr", "tools/cli", "tools/quantize"]
+members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-arm", "crates/voxasr-hexagon", "crates/voxasr-metal", "crates/voxasr-vk", "crates/voxasr", "tools/cli", "tools/quantize"]
+default-members = ["crates/voxasr-core", "crates/voxasr-x86", "crates/voxasr-arm", "crates/voxasr-hexagon", "crates/voxasr-metal", "crates/voxasr-vk", "crates/voxasr", "tools/cli", "tools/quantize"]
 exclude = ["tools/reftool"]
 resolver = "2"
 

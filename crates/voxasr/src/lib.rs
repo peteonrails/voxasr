@@ -9,6 +9,7 @@
 pub use voxasr_core as core;
 pub use voxasr_core::{canary, conformer, cpu, dolphin, ecapa, gguf, gtcrn, kernels, kyutai_stt, mel, moonshine, omnilingual, ops, par, paraformer, parakeet, qwen3_asr, selftest, silero_vad, sortformer, tdt, voxtral, wav, xlmr_punct};
 pub use voxasr_hexagon as hexagon;
+pub use voxasr_metal as metal;
 pub use voxasr_vk as vk;
 
 pub mod device;

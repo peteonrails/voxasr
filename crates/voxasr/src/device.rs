@@ -7,6 +7,7 @@
 //! the CPU.
 
 pub use voxasr_hexagon::{HexagonCaps, HexagonDevice};
+pub use voxasr_metal::{MetalCaps, MetalDevice, MetalGpuFamily};
 pub use voxasr_vk::DeviceDesc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub enum Choice {
     Cpu,
     Vulkan(Option<u32>),
     Hexagon,
+    Metal,
 }
 
 #[derive(Clone, Debug)]
@@ -22,6 +24,7 @@ pub enum Selected {
     Cpu,
     Vulkan(DeviceDesc),
     Hexagon(HexagonDevice),
+    Metal(MetalDevice),
 }
 
 pub fn parse_choice(s: &str) -> Result<Choice, String> {
@@ -30,6 +33,7 @@ pub fn parse_choice(s: &str) -> Result<Choice, String> {
         "cpu" => return Ok(Choice::Cpu),
         "vulkan" | "gpu" => return Ok(Choice::Vulkan(None)),
         "hexagon" | "npu" => return Ok(Choice::Hexagon),
+        "metal" => return Ok(Choice::Metal),
         _ => {}
     }
     if let Some(rest) = s.strip_prefix("vulkan:") {
@@ -38,7 +42,7 @@ pub fn parse_choice(s: &str) -> Result<Choice, String> {
             Err(_) => Err(format!("bad device index in '{}'", s)),
         };
     }
-    Err(format!("unknown device '{}' (use auto, cpu, vulkan, vulkan:N, or hexagon/npu)", s))
+    Err(format!("unknown device '{}' (use auto, cpu, vulkan, vulkan:N, metal, or hexagon/npu)", s))
 }
 
 pub fn kind_name(kind: u32) -> &'static str {
@@ -82,12 +86,23 @@ fn skip_in_auto(d: &DeviceDesc) -> bool {
 
 /// Pick a device from `devs` (the Vulkan devices; empty without a loader).
 pub fn select(choice: &Choice, devs: &[DeviceDesc]) -> Result<Selected, String> {
-    select_with_hexagon(choice, devs, None)
+    select_with_accelerators(choice, devs, None, None)
 }
 
 /// Pick a device from Vulkan devices `devs` and an optional Qualcomm Hexagon
 /// NPU `hexagon`.
 pub fn select_with_hexagon(choice: &Choice, devs: &[DeviceDesc], hexagon: Option<&HexagonDevice>) -> Result<Selected, String> {
+    select_with_accelerators(choice, devs, hexagon, None)
+}
+
+/// Pick a device from Vulkan devices `devs`, an optional Qualcomm Hexagon NPU
+/// `hexagon`, and an optional Apple Metal GPU `metal`.
+pub fn select_with_accelerators(
+    choice: &Choice,
+    devs: &[DeviceDesc],
+    hexagon: Option<&HexagonDevice>,
+    metal: Option<&MetalDevice>,
+) -> Result<Selected, String> {
     match choice {
         Choice::Cpu => Ok(Selected::Cpu),
         Choice::Hexagon => match hexagon {
@@ -97,6 +112,13 @@ pub fn select_with_hexagon(choice: &Choice, devs: &[DeviceDesc], hexagon: Option
             },
             None => Err(String::from("no Qualcomm Hexagon NPU found")),
         },
+        Choice::Metal => match metal {
+            Some(m_dev) => match &m_dev.missing {
+                Some(m) => Err(format!("metal ({}): {}", m_dev.name, m)),
+                None => Ok(Selected::Metal(m_dev.clone())),
+            },
+            None => Err(String::from("no Apple Metal GPU found")),
+        },
         Choice::Vulkan(Some(i)) => match devs.iter().find(|d| d.index == *i) {
             Some(d) => match &d.missing {
                 Some(m) => Err(format!("vulkan:{} ({}): {}", i, d.name, m)),
@@ -105,6 +127,11 @@ pub fn select_with_hexagon(choice: &Choice, devs: &[DeviceDesc], hexagon: Option
             None => Err(format!("no Vulkan device {}", i)),
         },
         Choice::Vulkan(None) | Choice::Auto => {
+            if *choice == Choice::Auto {
+                if let Some(m_dev) = metal.filter(|m| m.missing.is_none()) {
+                    return Ok(Selected::Metal(m_dev.clone()));
+                }
+            }
             let mut best: Option<&DeviceDesc> = None;
             for d in devs {
                 if rank(d.kind) == 0 || d.missing.is_some() {
@@ -315,6 +342,33 @@ mod tests {
         ready.missing = None;
         assert!(matches!(select_with_hexagon(&Choice::Hexagon, &[], Some(&ready)), Ok(Selected::Hexagon(_))));
         assert!(matches!(select_with_hexagon(&Choice::Auto, &[], Some(&ready)), Ok(Selected::Hexagon(_))));
+    }
+
+    #[test]
+    fn metal_choice_and_auto_fallback() {
+        assert_eq!(parse_choice("metal"), Ok(Choice::Metal));
+
+        // No Metal GPU present: explicit fails, auto falls back to CPU.
+        assert!(select_with_accelerators(&Choice::Metal, &[], None, None).is_err());
+        assert!(matches!(select_with_accelerators(&Choice::Auto, &[], None, None), Ok(Selected::Cpu)));
+
+        // Present but unready (scaffold without MSL kernels): auto falls back to CPU,
+        // explicit reports the missing reason.
+        let unready = MetalDevice {
+            name: String::from("Apple M3 Max"),
+            family: Some(String::from("Apple Silicon (Apple M3 Max, Apple9)")),
+            caps: MetalCaps::default(),
+            missing: Some(String::from("Metal MSL compute kernels not yet implemented; falling back to CPU")),
+        };
+        assert!(matches!(select_with_accelerators(&Choice::Auto, &[], None, Some(&unready)), Ok(Selected::Cpu)));
+        let err = select_with_accelerators(&Choice::Metal, &[], None, Some(&unready)).unwrap_err();
+        assert!(err.contains("Metal MSL compute kernels"), "{}", err);
+
+        // Once usable (missing == None), both explicit and auto pick it.
+        let mut ready = unready;
+        ready.missing = None;
+        assert!(matches!(select_with_accelerators(&Choice::Metal, &[], None, Some(&ready)), Ok(Selected::Metal(_))));
+        assert!(matches!(select_with_accelerators(&Choice::Auto, &[], None, Some(&ready)), Ok(Selected::Metal(_))));
     }
 
     /// A device that lacks what voxasr needs is never picked by `auto`

@@ -49,10 +49,10 @@ impl Runtime {
         let id = gguf::model_id(&h.g, &src).map_err(Error::Model)?;
         let mut info = info_of(&h, src.len());
         // One Vulkan instance for the listing and the device (each costs ~70 ms).
-        let _instance = if !matches!(*choice, crate::device::Choice::Cpu | crate::device::Choice::Hexagon) { self.instance().ok() } else { None };
+        let _instance = if !matches!(*choice, crate::device::Choice::Cpu | crate::device::Choice::Hexagon | crate::device::Choice::Metal) { self.instance().ok() } else { None };
         let selected = self.select(choice)?;
         let (backend, def, device) = match selected {
-            crate::device::Selected::Cpu | crate::device::Selected::Hexagon(_) => {
+            crate::device::Selected::Cpu | crate::device::Selected::Hexagon(_) | crate::device::Selected::Metal(_) => {
                 let mut loader = CpuLoader::new(self.load_parallel()).with_advise(crate::source::advise_hugepages);
                 let def = whisper::load(&h, &src, &mut loader).map_err(Error::Model)?;
                 (Backend::Cpu(loader.finish()), def, format!("cpu ({})", self.kernels().name))

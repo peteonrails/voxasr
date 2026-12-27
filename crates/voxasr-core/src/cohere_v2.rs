@@ -97,6 +97,7 @@ pub struct CohereV2 {
     pub eos: usize,
     pub prefix: Vec<usize>,
     pub style_id: usize,
+    pub transcript_styles: Vec<(String, usize)>,
     pub auto_lang_id: usize,
     pub languages: Vec<(String, usize)>,
     pub no_space_languages: Vec<String>,
@@ -373,9 +374,13 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     let prefix: Vec<usize> = g.get_ints("stt.cohere_v2.prompt.prefix_token_ids")?.into_iter().map(|v| v as usize).collect();
     let styles = g.get_strings("stt.cohere_v2.prompt.transcript_styles")?;
     let style_ids = g.get_ints("stt.cohere_v2.prompt.transcript_style_token_ids")?;
+    if styles.len() != style_ids.len() {
+        return Err(String::from("mismatched prompt transcript styles and token ids"));
+    }
     let def_style = g.get_str("stt.cohere_v2.prompt.default_transcript_style").unwrap_or("verbatim");
     let style_idx = styles.iter().position(|s| s == def_style).unwrap_or(0);
     let style_id = *style_ids.get(style_idx).ok_or_else(|| String::from("missing default transcript style id"))? as usize;
+    let transcript_styles: Vec<(String, usize)> = styles.into_iter().zip(style_ids.into_iter().map(|v| v as usize)).collect();
     let langs = g.get_strings("stt.cohere_v2.prompt.languages")?;
     let lang_ids = g.get_ints("stt.cohere_v2.prompt.language_token_ids")?;
     if langs.len() != lang_ids.len() {
@@ -426,6 +431,7 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
         eos,
         prefix,
         style_id,
+        transcript_styles,
         auto_lang_id,
         languages,
         no_space_languages,
@@ -436,8 +442,47 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     })
 }
 
+/// Resolve a requested transcript style name (`"verbatim"`, `"clean"`, etc.)
+/// against the GGUF's `transcript_styles` table, returning the matching token
+/// ID or `default_style_id` when `style` is `None` or empty.
+pub fn resolve_transcript_style(
+    styles: &[(String, usize)],
+    default_style_id: usize,
+    style: Option<&str>,
+) -> Result<usize, String> {
+    let Some(raw) = style.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default_style_id);
+    };
+    if let Some((_, id)) = styles.iter().find(|(name, _)| name.eq_ignore_ascii_case(raw)) {
+        return Ok(*id);
+    }
+    // Accept "clean", "clean_verbatim", and "clean-verbatim" interchangeably
+    // depending on the exact style label stored in the GGUF metadata.
+    let norm = raw.to_ascii_lowercase().replace('-', "_");
+    let aliases: &[&str] = match norm.as_str() {
+        "clean" | "clean_verbatim" => &["clean", "clean_verbatim", "clean-verbatim"],
+        _ => &[],
+    };
+    for alias in aliases {
+        if let Some((_, id)) = styles.iter().find(|(name, _)| name.eq_ignore_ascii_case(alias)) {
+            return Ok(*id);
+        }
+    }
+    let available: Vec<&str> = styles.iter().map(|(name, _)| name.as_str()).collect();
+    Err(format!(
+        "unsupported transcript style '{}' (available: {})",
+        raw,
+        available.join(", ")
+    ))
+}
+
 impl CohereV2 {
     pub fn prompt_for(&self, lang: Option<&str>) -> Result<Vec<usize>, String> {
+        self.prompt_for_with_style(lang, None)
+    }
+
+    pub fn prompt_for_with_style(&self, lang: Option<&str>, style: Option<&str>) -> Result<Vec<usize>, String> {
+        let style_id = resolve_transcript_style(&self.transcript_styles, self.style_id, style)?;
         let lang_id = match lang.filter(|l| !l.is_empty() && *l != "auto") {
             None => self.auto_lang_id,
             Some(code) => self
@@ -448,7 +493,7 @@ impl CohereV2 {
                 .ok_or_else(|| format!("unsupported language '{}'", code))?,
         };
         let mut out = self.prefix.clone();
-        out.push(self.style_id);
+        out.push(style_id);
         out.push(lang_id);
         Ok(out)
     }
@@ -754,5 +799,29 @@ mod tests {
         }
         assert!((t[8] - 1.0f32.cos()).abs() < 1e-6);
         assert!((t[12] - 1.0f32.sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_transcript_style_supports_verbatim_clean_and_aliases() {
+        let styles = vec![
+            (String::from("verbatim"), 101usize),
+            (String::from("clean"), 102usize),
+        ];
+        assert_eq!(resolve_transcript_style(&styles, 101, None), Ok(101));
+        assert_eq!(resolve_transcript_style(&styles, 101, Some("")), Ok(101));
+        assert_eq!(resolve_transcript_style(&styles, 101, Some("verbatim")), Ok(101));
+        assert_eq!(resolve_transcript_style(&styles, 101, Some("clean")), Ok(102));
+        assert_eq!(resolve_transcript_style(&styles, 101, Some("CLEAN")), Ok(102));
+        assert_eq!(resolve_transcript_style(&styles, 101, Some("clean_verbatim")), Ok(102));
+        assert_eq!(resolve_transcript_style(&styles, 101, Some("clean-verbatim")), Ok(102));
+        let err = resolve_transcript_style(&styles, 101, Some("formal")).unwrap_err();
+        assert!(err.contains("unsupported transcript style"), "{}", err);
+
+        // Also works if a GGUF labels the token "clean_verbatim" instead of "clean".
+        let styles_cv = vec![
+            (String::from("verbatim"), 201usize),
+            (String::from("clean_verbatim"), 202usize),
+        ];
+        assert_eq!(resolve_transcript_style(&styles_cv, 201, Some("clean")), Ok(202));
     }
 }

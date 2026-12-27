@@ -903,6 +903,8 @@ impl Model {
             itn: std::env::var("VOXASR_SENSEVOICE_ITN").map(|v| v != "0").unwrap_or(true),
             co: None,
             lang_prompt: None,
+            cohere_v2_language: None,
+            cohere_v2_style: None,
         })
     }
 }
@@ -1047,6 +1049,10 @@ pub struct Session {
     co: Option<CohereState>,
     /// The prompt for `set_language`'s language, before the plan exists.
     lang_prompt: Option<Vec<usize>>,
+    /// Active Cohere v2 language and transcript style so `set_language` and
+    /// `set_transcript_style` compose regardless of call order.
+    cohere_v2_language: Option<String>,
+    cohere_v2_style: Option<String>,
 }
 
 struct CohereState {
@@ -1216,7 +1222,10 @@ impl Session {
                 self.lang_prompt = Some(p);
             }
             Def::CohereV2(c) => {
-                let p = c.prompt_for(language).map_err(Error::Model)?;
+                let p = c
+                    .prompt_for_with_style(language, self.cohere_v2_style.as_deref())
+                    .map_err(Error::Model)?;
+                self.cohere_v2_language = language.map(String::from);
                 self.lang_prompt = Some(p);
             }
             Def::Voxtral(v) => {
@@ -1224,6 +1233,21 @@ impl Session {
                 self.lang_prompt = Some(s);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Select a transcript style for models that support it (Cohere Transcribe
+    /// 2.0 and 2.0 Nano: `"verbatim"` or `"clean"`; `None` or `""` uses the
+    /// model's default). Fails if the model rejects the style name; other
+    /// models ignore it.
+    pub fn set_transcript_style(&mut self, style: Option<&str>) -> Result<(), Error> {
+        if let Def::CohereV2(c) = &self.model.def {
+            let p = c
+                .prompt_for_with_style(self.cohere_v2_language.as_deref(), style)
+                .map_err(Error::Model)?;
+            self.cohere_v2_style = style.map(String::from);
+            self.lang_prompt = Some(p);
         }
         Ok(())
     }

@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use crate::conformer::Norm;
-use crate::gguf::{self, Gguf, TensorSource, Value, TYPE_F16, TYPE_F32, TYPE_Q8_0};
+use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q8_0};
 use crate::load;
 use crate::ops::{Act, EngineError, Ops, Weight, WeightSink};
 
@@ -641,31 +641,11 @@ fn argmax_slice(v: &[f32]) -> usize {
 }
 
 fn read_str_array(g: &Gguf, key: &str) -> Result<Vec<String>, String> {
-    let Some(Value::Arr(items)) = g.get(key) else {
-        return Err(format!("gguf: missing string array {}", key));
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Value::Str(s) => out.push(s.clone()),
-            _ => return Err(format!("gguf: {} contains non-string element", key)),
-        }
-    }
-    Ok(out)
+    g.get_strings(key)
 }
 
 fn read_f32_array(g: &Gguf, key: &str) -> Result<Vec<f32>, String> {
-    let Some(Value::Arr(items)) = g.get(key) else {
-        return Err(format!("gguf: missing f32 array {}", key));
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Value::Float(f) => out.push(*f as f32),
-            _ => return Err(format!("gguf: {} contains non-float element", key)),
-        }
-    }
-    Ok(out)
+    Ok(g.get_floats(key)?.into_iter().map(|f| f as f32).collect())
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ pub use voxasr_hexagon as hexagon;
 pub use voxasr_metal as metal;
 pub use voxasr_vk as vk;
 
+pub(crate) mod cache;
 pub mod device;
 pub mod diarize;
 pub mod pool;

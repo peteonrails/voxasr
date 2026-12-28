@@ -12,7 +12,7 @@ use crate::runtime::{ms, Backend, Def, Error, Model, ModelInfo, Runtime};
 use crate::source::MmapSource;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use voxasr_core::cpu::{CpuLoader, CpuOps};
+use voxasr_core::cpu::{CpuCacheReplay, CpuLoader, CpuOps};
 use voxasr_core::gguf::{self, TensorSource};
 use voxasr_core::ops::{EngineError, Ops};
 use voxasr_core::whisper::{self, DecPlan, EncPlan, Whisper};
@@ -53,9 +53,26 @@ impl Runtime {
         let selected = self.select(choice)?;
         let (backend, def, device) = match selected {
             crate::device::Selected::Cpu | crate::device::Selected::Hexagon(_) | crate::device::Selected::Metal(_) => {
-                let mut loader = CpuLoader::new(self.load_parallel()).with_advise(crate::source::advise_hugepages);
-                let def = whisper::load(&h, &src, &mut loader).map_err(Error::Model)?;
-                (Backend::Cpu(loader.finish()), def, format!("cpu ({})", self.kernels().name))
+                let hit = crate::cache::load_cached(path).and_then(|(cached_w, _)| {
+                    let mut replay = CpuCacheReplay::new(cached_w);
+                    let def = whisper::load(&h, &src, &mut replay).ok()?;
+                    let weights = replay.finish().ok()?;
+                    Some((weights, def))
+                });
+                let (weights, def) = if let Some((weights, def)) = hit {
+                    if trace {
+                        eprintln!("load: panel cache hit {:.1} ms", ms(tl));
+                    }
+                    (weights, def)
+                } else {
+                    src.advise_willneed();
+                    let mut loader = CpuLoader::new(self.load_parallel()).with_advise(crate::source::advise_hugepages);
+                    let def = whisper::load(&h, &src, &mut loader).map_err(Error::Model)?;
+                    let weights = loader.finish();
+                    crate::cache::save_cached(path, &weights, id);
+                    (weights, def)
+                };
+                (Backend::Cpu(weights), def, format!("cpu ({})", self.kernels().name))
             }
             crate::device::Selected::Vulkan(desc) => {
                 let instance = self.instance().map_err(Error::Device)?;

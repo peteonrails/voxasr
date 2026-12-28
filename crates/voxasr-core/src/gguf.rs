@@ -25,6 +25,10 @@ pub enum Value {
     Bool(bool),
     Str(String),
     Arr(Vec<Value>),
+    /// Flat 1-D GGUF array kept as raw bytes until requested by a typed getter,
+    /// avoiding eager per-element allocations for large unused metadata arrays
+    /// (e.g. `tokenizer.ggml.precompiled_charsmap`, `merges`, unused vocabs).
+    RawArr { elem_type: u32, count: usize, raw: Vec<u8> },
 }
 
 pub struct TensorInfo {
@@ -59,6 +63,12 @@ pub trait TensorSource: Sync {
     /// The bytes at `offset`, borrowed, when the source holds them in memory
     /// (a memory map or a buffer). Callers fall back to `read_at`.
     fn bytes(&self, _offset: u64, _len: usize) -> Option<&[u8]> {
+        None
+    }
+    /// Shared zero-copy byte backing for `[offset, offset + len)`, if the
+    /// source supports reference-counted read-only views (e.g. a lazy `mmap`).
+    /// Returns `(backing, start_offset_in_backing)`.
+    fn shared_bytes(&self, _offset: u64, _len: usize) -> Option<(std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, usize)> {
         None
     }
     /// The file behind the source, if any (the Vulkan loader streams it itself).
@@ -214,7 +224,34 @@ impl<'a> Cursor<'a> {
                 if n > (1u64 << 24) {
                     return Err(String::from("gguf: array too long"));
                 }
-                let mut items: Vec<Value> = Vec::with_capacity(n as usize);
+                let count = n as usize;
+                let fixed_size: Option<usize> = match et {
+                    0 | 1 | 7 => Some(1),
+                    2 | 3 => Some(2),
+                    4 | 5 | 6 => Some(4),
+                    10 | 11 | 12 => Some(8),
+                    _ => None,
+                };
+                if let Some(es) = fixed_size {
+                    let bytes = count.checked_mul(es).ok_or_else(|| String::from("gguf: array too long"))?;
+                    let raw = self.take(bytes)?.to_vec();
+                    return Ok(Value::RawArr { elem_type: et, count, raw });
+                }
+                if et == 8 {
+                    let start = self.pos;
+                    let mut i = 0;
+                    while i < count {
+                        let slen = self.u64()?;
+                        if slen > (1u64 << 24) {
+                            return Err(String::from("gguf: string too long"));
+                        }
+                        self.take(slen as usize)?;
+                        i += 1;
+                    }
+                    let raw = self.buf[start..self.pos].to_vec();
+                    return Ok(Value::RawArr { elem_type: et, count, raw });
+                }
+                let mut items: Vec<Value> = Vec::with_capacity(count);
                 let mut i: u64 = 0;
                 while i < n {
                     items.push(self.value(et, depth + 1)?);
@@ -267,7 +304,10 @@ pub fn parse(data: &[u8]) -> Result<Gguf, String> {
 /// reads until the header fits.
 pub fn read_header(src: &dyn TensorSource) -> Result<Gguf, String> {
     let file_len = src.len() as usize;
-    let mut want: usize = 1 << 20;
+    if let Some(all) = src.bytes(0, file_len) {
+        return parse_header(all, file_len);
+    }
+    let mut want: usize = 2 << 20;
     let mut buf: Vec<u8> = Vec::new();
     loop {
         if want > file_len {
@@ -446,6 +486,17 @@ impl Gguf {
                 }
                 Ok(out)
             }
+            Some(Value::RawArr { elem_type: 8, count, raw }) => {
+                let mut c = Cursor { buf: raw, pos: 0 };
+                let mut out: Vec<String> = Vec::with_capacity(*count);
+                let mut i = 0;
+                while i < *count {
+                    out.push(c.string()?);
+                    i += 1;
+                }
+                Ok(out)
+            }
+            Some(Value::RawArr { .. }) => Err(format!("key {} holds a non-string", key)),
             _ => Err(format!("missing string array {}", key)),
         }
     }
@@ -460,6 +511,27 @@ impl Gguf {
                         Value::Int(v) => out.push(*v),
                         _ => return Err(format!("key {} holds a non-integer", key)),
                     }
+                }
+                Ok(out)
+            }
+            Some(Value::RawArr { elem_type, count, raw }) => {
+                let mut c = Cursor { buf: raw, pos: 0 };
+                let mut out: Vec<i64> = Vec::with_capacity(*count);
+                let mut i = 0;
+                while i < *count {
+                    let v = match *elem_type {
+                        0 => c.u8()? as i64,
+                        1 => (c.u8()? as i8) as i64,
+                        2 => c.u16()? as i64,
+                        3 => (c.u16()? as i16) as i64,
+                        4 => c.u32()? as i64,
+                        5 => (c.u32()? as i32) as i64,
+                        10 => c.u64()? as i64,
+                        11 => c.u64()? as i64,
+                        _ => return Err(format!("key {} holds a non-integer", key)),
+                    };
+                    out.push(v);
+                    i += 1;
                 }
                 Ok(out)
             }
@@ -478,6 +550,29 @@ impl Gguf {
                         Value::Int(v) => out.push(*v as f64),
                         _ => return Err(format!("key {} holds a non-number", key)),
                     }
+                }
+                Ok(out)
+            }
+            Some(Value::RawArr { elem_type, count, raw }) => {
+                let mut c = Cursor { buf: raw, pos: 0 };
+                let mut out: Vec<f64> = Vec::with_capacity(*count);
+                let mut i = 0;
+                while i < *count {
+                    let v = match *elem_type {
+                        0 => c.u8()? as f64,
+                        1 => (c.u8()? as i8) as f64,
+                        2 => c.u16()? as f64,
+                        3 => (c.u16()? as i16) as f64,
+                        4 => c.u32()? as f64,
+                        5 => (c.u32()? as i32) as f64,
+                        6 => f32::from_bits(c.u32()?) as f64,
+                        10 => c.u64()? as f64,
+                        11 => (c.u64()? as i64) as f64,
+                        12 => f64::from_bits(c.u64()?),
+                        _ => return Err(format!("key {} holds a non-number", key)),
+                    };
+                    out.push(v);
+                    i += 1;
                 }
                 Ok(out)
             }

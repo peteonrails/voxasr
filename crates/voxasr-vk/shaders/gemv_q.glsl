@@ -1,4 +1,4 @@
-// One activation row times quantized weights (B_Q8, B_Q4K or B_Q6K):
+// One activation row times quantized weights (B_Q8, B_Q4K, B_Q5K or B_Q6K):
 // y[n] (= or +=) act(sum_k x[k] * B[n][k] + bias[n]), with the activation
 // row quantized first, in the workgroup, exactly as quant_q8 (QA = 1,
 // blocks of 32) or quant_q8k (QA = 2, blocks of 256) would, so one dispatch
@@ -137,6 +137,52 @@ void main() {
                        + dot(u4x4((B.v[at + 1u] >> sh) & 0x0f0f0f0fu), x1)
                        + dot(u4x4((B.v[at + 2u] >> sh) & 0x0f0f0f0fu), x2)
                        + dot(u4x4((B.v[at + 3u] >> sh) & 0x0f0f0f0fu), x3);
+            vec4 xs4 = x0 + x1 + x2 + x3;
+            float xsum = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+            acc = fma(qsum, d1, fma(-xsum, m1, acc));
+        }
+#elif defined(B_Q5K)
+        // Each group of 16 lanes covers one 256-value Q5_K super-block (44 words):
+        // lane (lane & 15) == 0 loads the header (dm + 12 bytes of scales) once
+        // and broadcasts it across all 16 lanes.
+        UBuf B = UBuf(p.b);
+        uint l16 = lane & 15u;
+        uint j = l16 >> 1u;
+        uint sh = 4u * (j & 1u);
+        uint qh_off = 4u + 4u * (l16 & 1u);
+        uint qs_off = 12u + 8u * (j >> 1u) + 4u * (l16 & 1u);
+        for (uint k = 16u * lane; k < p.K; k += 512u) {
+            uint w0 = ((n * p.ldb + k) >> 8u) * 44u;
+            uint sw0 = subgroupClusteredOr(l16 == 0u ? B.v[w0] : 0u, 16u);
+            uint s1  = subgroupClusteredOr(l16 == 0u ? B.v[w0 + 1u] : 0u, 16u);
+            uint s2  = subgroupClusteredOr(l16 == 0u ? B.v[w0 + 2u] : 0u, 16u);
+            uint s3  = subgroupClusteredOr(l16 == 0u ? B.v[w0 + 3u] : 0u, 16u);
+            vec2 dm = unpackHalf2x16(sw0);
+            uint sc, mn;
+            if (j < 4u) {
+                sc = (s1 >> (8u * j)) & 63u;
+                mn = (s2 >> (8u * j)) & 63u;
+            } else {
+                uint k4j = j - 4u;
+                uint b_hi = (s3 >> (8u * k4j)) & 255u;
+                uint b_s1 = (s1 >> (8u * k4j)) & 255u;
+                uint b_s2 = (s2 >> (8u * k4j)) & 255u;
+                sc = (b_hi & 15u) | ((b_s1 >> 6u) << 4u);
+                mn = (b_hi >> 4u) | ((b_s2 >> 6u) << 4u);
+            }
+            float d1 = dm.x * float(sc);
+            float m1 = dm.y * float(mn);
+            uint at_qh = w0 + qh_off;
+            uint at_qs = w0 + qs_off;
+            uint q = k >> 2u;
+            vec4 x0 = xs[q];
+            vec4 x1 = xs[q + 1u];
+            vec4 x2 = xs[q + 2u];
+            vec4 x3 = xs[q + 3u];
+            float qsum = dot(u4x4(((B.v[at_qs] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh] >> j) & 0x01010101u) << 4u)), x0)
+                       + dot(u4x4(((B.v[at_qs + 1u] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh + 1u] >> j) & 0x01010101u) << 4u)), x1)
+                       + dot(u4x4(((B.v[at_qs + 2u] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh + 2u] >> j) & 0x01010101u) << 4u)), x2)
+                       + dot(u4x4(((B.v[at_qs + 3u] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh + 3u] >> j) & 0x01010101u) << 4u)), x3);
             vec4 xs4 = x0 + x1 + x2 + x3;
             float xsum = (xs4.x + xs4.y) + (xs4.z + xs4.w);
             acc = fma(qsum, d1, fma(-xsum, m1, acc));

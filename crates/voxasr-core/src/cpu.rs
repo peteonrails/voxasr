@@ -49,6 +49,8 @@ pub enum CpuMat {
     Q8 { n: usize, k: usize, np: usize, at: Span },
     /// Q4_K panels: `np` panels of `k / 256` super-blocks of `Q4K_PANEL_BYTES`.
     Q4K { n: usize, k: usize, np: usize, at: Span },
+    /// Q5_K panels: `np` panels of `k / 256` super-blocks of `Q5K_PANEL_BYTES`.
+    Q5K { n: usize, k: usize, np: usize, at: Span },
     /// Q6_K panels: `np` panels of `k / 256` super-blocks of `Q6K_PANEL_BYTES`.
     Q6K { n: usize, k: usize, np: usize, at: Span },
 }
@@ -124,7 +126,7 @@ impl CpuWeights {
                 CpuMat::Rows(v) => v.len() * 4,
                 CpuMat::F32 { at, .. } => at.len * 4,
                 CpuMat::F16 { at, .. } => at.len * 2,
-                CpuMat::Q8 { at, .. } | CpuMat::Q4K { at, .. } | CpuMat::Q6K { at, .. } => at.len,
+                CpuMat::Q8 { at, .. } | CpuMat::Q4K { at, .. } | CpuMat::Q5K { at, .. } | CpuMat::Q6K { at, .. } => at.len,
             };
         }
         b
@@ -286,6 +288,7 @@ impl WeightSink for CpuLoader {
         let total: usize = parts.iter().map(|p| p.len()).sum();
         let (bs, panel_bytes) = match dtype {
             DType::Q4K => (kquant::Q4K_BLOCK, kquant::Q4K_PANEL_BYTES),
+            DType::Q5K => (kquant::Q5K_BLOCK, kquant::Q5K_PANEL_BYTES),
             DType::Q6K => (kquant::Q6K_BLOCK, kquant::Q6K_PANEL_BYTES),
             _ => return Err(EngineError::Failed(String::from("weight_kquant: not a K-quant"))),
         };
@@ -299,10 +302,10 @@ impl WeightSink for CpuLoader {
             let mut v = vec![0.0f32; rows * cols];
             for (i, blk) in bytes.chunks(bs).enumerate() {
                 let dst = &mut v[i * kquant::QK_K..(i + 1) * kquant::QK_K];
-                if dtype == DType::Q4K {
-                    kquant::dequant_q4k(blk, dst);
-                } else {
-                    kquant::dequant_q6k(blk, dst);
+                match dtype {
+                    DType::Q4K => kquant::dequant_q4k(blk, dst),
+                    DType::Q5K => kquant::dequant_q5k(blk, dst),
+                    _ => kquant::dequant_q6k(blk, dst),
                 }
             }
             return Ok(self.push(CpuMat::Rows(v), rows, cols, DType::F32));
@@ -314,13 +317,17 @@ impl WeightSink for CpuLoader {
             let r1 = ((p + 1) * PANEL).min(rows);
             let mut scratch = Vec::new();
             let bytes = concat_range(parts, r0 * row_bytes, (r1 - r0) * row_bytes, &mut scratch);
-            if dtype == DType::Q4K {
-                kquant::pack_panel_q4k(bytes, r1 - r0, cols, 0, out);
-            } else {
-                kquant::pack_panel_q6k(bytes, r1 - r0, cols, 0, out);
+            match dtype {
+                DType::Q4K => kquant::pack_panel_q4k(bytes, r1 - r0, cols, 0, out),
+                DType::Q5K => kquant::pack_panel_q5k(bytes, r1 - r0, cols, 0, out),
+                _ => kquant::pack_panel_q6k(bytes, r1 - r0, cols, 0, out),
             }
         });
-        let m = if dtype == DType::Q4K { CpuMat::Q4K { n: rows, k: cols, np, at } } else { CpuMat::Q6K { n: rows, k: cols, np, at } };
+        let m = match dtype {
+            DType::Q4K => CpuMat::Q4K { n: rows, k: cols, np, at },
+            DType::Q5K => CpuMat::Q5K { n: rows, k: cols, np, at },
+            _ => CpuMat::Q6K { n: rows, k: cols, np, at },
+        };
         Ok(self.push(m, rows, cols, dtype))
     }
 }
@@ -469,6 +476,7 @@ enum Wsrc<'a> {
     F32(&'a [f32]),
     Q8(&'a [u8]),
     Q4K(&'a [u8]),
+    Q5K(&'a [u8]),
     Q6K(&'a [u8]),
 }
 
@@ -529,6 +537,7 @@ impl CpuOps {
             CpuMat::F32 { n, k, np, at } => (*n, *k, *np, Wsrc::F32(weights.f32s.slice(*at))),
             CpuMat::Q8 { n, k, np, at } => (*n, *k, *np, Wsrc::Q8(weights.q8s.slice(*at))),
             CpuMat::Q4K { n, k, np, at } => (*n, *k, *np, Wsrc::Q4K(weights.q8s.slice(*at))),
+            CpuMat::Q5K { n, k, np, at } => (*n, *k, *np, Wsrc::Q5K(weights.q8s.slice(*at))),
             CpuMat::Q6K { n, k, np, at } => (*n, *k, *np, Wsrc::Q6K(weights.q8s.slice(*at))),
             CpuMat::Rows(_) => unreachable!(),
         };
@@ -558,7 +567,7 @@ impl CpuOps {
             let path = match w {
                 Wsrc::F16(_) if m <= fused_rows => Path::Fused,
                 Wsrc::Q8(_) => Path::Q8,
-                Wsrc::Q4K(_) | Wsrc::Q6K(_) => Path::Qk,
+                Wsrc::Q4K(_) | Wsrc::Q5K(_) | Wsrc::Q6K(_) => Path::Qk,
                 _ => Path::Block,
             };
             let (rows_per, unit) = match path {
@@ -673,11 +682,14 @@ impl CpuOps {
                                 }
                             }
                         }
-                        (Path::Qk, Wsrc::Q4K(data)) | (Path::Qk, Wsrc::Q6K(data)) => {
+                        (Path::Qk, Wsrc::Q4K(data)) | (Path::Qk, Wsrc::Q5K(data)) | (Path::Qk, Wsrc::Q6K(data)) => {
                             let nb = k / kquant::QK_K;
-                            let q4 = matches!(w, Wsrc::Q4K(_));
-                            let plen = nb * if q4 { kquant::Q4K_PANEL_BYTES } else { kquant::Q6K_PANEL_BYTES };
-                            let tile_fn = if q4 { ks.tile_q4k } else { ks.tile_q6k };
+                            let (pbytes, tile_fn) = match w {
+                                Wsrc::Q4K(_) => (kquant::Q4K_PANEL_BYTES, ks.tile_q4k),
+                                Wsrc::Q5K(_) => (kquant::Q5K_PANEL_BYTES, ks.tile_q5k),
+                                _ => (kquant::Q6K_PANEL_BYTES, ks.tile_q6k),
+                            };
+                            let plen = nb * pbytes;
                             let (qn, dn, sn) = (nb * rows_per * kquant::QK_K, nb * rows_per, nb * rows_per * 16);
                             for u in 0..nu {
                                 let p = u0 + u;
@@ -718,7 +730,7 @@ impl CpuOps {
                                                 &wide[..unit * kk * PANEL]
                                             }
                                         }
-                                        Wsrc::Q8(_) | Wsrc::Q4K(_) | Wsrc::Q6K(_) => unreachable!(),
+                                        Wsrc::Q8(_) | Wsrc::Q4K(_) | Wsrc::Q5K(_) | Wsrc::Q6K(_) => unreachable!(),
                                     };
                                     for bi in 0..nt {
                                         let base = (b0 + bi) * k * rows_per;

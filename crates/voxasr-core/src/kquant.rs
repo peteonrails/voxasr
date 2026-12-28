@@ -1,17 +1,21 @@
-//! ggml's K-quants (Q4_K, Q6_K): block layouts, dequantization, the Q8_K
+//! ggml's K-quants (Q4_K, Q5_K, Q6_K): block layouts, dequantization, the Q8_K
 //! activation quantization the integer products use, and the CPU panel
 //! layouts.
 //!
-//! Block layouts and the two dequantizations follow ggml (MIT, ggml-org):
-//! `block_q4_K` / `block_q6_K` / `block_q8_K` in `ggml-common.h`,
-//! `get_scale_min_k4`, `dequantize_row_q4_K`, `dequantize_row_q6_K` and
-//! `quantize_row_q8_K_ref` in `ggml-quants.c`. Every super-block holds 256
-//! values of one row.
+//! Block layouts and the dequantizations follow ggml (MIT, ggml-org):
+//! `block_q4_K` / `block_q5_K` / `block_q6_K` / `block_q8_K` in
+//! `ggml-common.h`, `get_scale_min_k4`, `dequantize_row_q4_K`,
+//! `dequantize_row_q5_K`, `dequantize_row_q6_K` and `quantize_row_q8_K_ref`
+//! in `ggml-quants.c`. Every super-block holds 256 values of one row.
 //!
 //! - Q4_K (144 bytes): f16 `d`, f16 `dmin`, 12 bytes of 6-bit scales and
 //!   mins for 8 sub-blocks of 32, 128 bytes of nibbles. Value `i` of
 //!   64-chunk `c` is `d * sc - dmin * m` of sub-block `2c` (low nibbles of
 //!   bytes `32c..32c+32`) or `2c+1` (their high nibbles).
+//! - Q5_K (176 bytes): f16 `d`, f16 `dmin`, 12 bytes of 6-bit scales and
+//!   mins for 8 sub-blocks of 32, 32 bytes of high bits (`qh[l]` bit `j`
+//!   holds bit 4 of element `32j + l`), 128 bytes of low nibbles (`qs`,
+//!   same layout as Q4_K). Value is `d * sc * q - dmin * m`, q in 0..32.
 //! - Q6_K (210 bytes): 128 bytes of low nibbles, 64 bytes of high 2-bit
 //!   pairs, 16 int8 scales (one per 16 values), f16 `d`. Value is
 //!   `d * sc * (q - 32)`, q in 0..64.
@@ -21,14 +25,16 @@
 //!   each 16 quants.
 //!
 //! The CPU kernels take weights repacked per panel of 16 output columns and
-//! per super-block (see `pack_panel_q4k`, `pack_panel_q6k`) and Q8_K
-//! activations, and compute each super-block's dot product in integers,
-//! exactly, before two (Q4_K) or one (Q6_K) multiply-add in f32.
+//! per super-block (see `pack_panel_q4k`, `pack_panel_q5k`, `pack_panel_q6k`)
+//! and Q8_K activations, and compute each super-block's dot product in
+//! integers, exactly, before two (Q4_K, Q5_K) or one (Q6_K) multiply-add
+//! in f32.
 
 use crate::kernels::{f16_to_f32, PANEL};
 
 pub const QK_K: usize = 256;
 pub const Q4K_BLOCK: usize = 144;
+pub const Q5K_BLOCK: usize = 176;
 pub const Q6K_BLOCK: usize = 210;
 
 /// Bytes of one Q4_K panel super-block: `D` [16] f32, `M` [16] f32, scales
@@ -37,6 +43,11 @@ pub const Q6K_BLOCK: usize = 210;
 /// of column `l` in its low nibble and value `32j + 16 + 4v + e` in its high
 /// nibble.
 pub const Q4K_PANEL_BYTES: usize = 64 + 64 + 128 + 128 + 8 * 4 * 64;
+/// Bytes of one Q5_K panel super-block: `D` [16] f32, `M` [16] f32, scales
+/// [8][16] u8, mins [8][16] u8 (identical header to Q4_K), then the values
+/// `q` (0..32, unsigned) per sub-block `j` of 32: eight 64-byte vectors,
+/// byte `4l + e` of vector `v` holding value `32j + 4v + e` of column `l`.
+pub const Q5K_PANEL_BYTES: usize = 64 + 64 + 128 + 128 + 8 * 8 * 64;
 /// Bytes of one Q6_K panel super-block: `D` [16] f32, scales [16][16] i8,
 /// then the values `q` (0..64, unsigned) per sub-block `j` of 16: four
 /// 64-byte vectors, byte `4l + e` of vector `v` holding value `16j + 4v + e`
@@ -75,6 +86,35 @@ pub fn dequant_q4k(blk: &[u8], out: &mut [f32]) {
         for l in 0..32 {
             out[64 * c + l] = d1 * (q[32 * c + l] & 0xf) as f32 - mm1;
             out[64 * c + 32 + l] = d2 * (q[32 * c + l] >> 4) as f32 - mm2;
+        }
+    }
+}
+
+/// Value `i` (0..256) of a Q5_K block as an unsigned 5-bit `q` (0..32; the
+/// value is `d * sc[i / 32] * q - dmin * m[i / 32]`).
+#[inline(always)]
+pub fn q5k_raw(blk: &[u8], i: usize) -> u8 {
+    let qh = &blk[16..48];
+    let qs = &blk[48..176];
+    let j = i >> 5;
+    let l = i & 31;
+    let q = qs[32 * (j >> 1) + l];
+    let lo = if (j & 1) == 0 { q & 0xf } else { q >> 4 };
+    let hi = ((qh[l] >> j) & 1) << 4;
+    lo | hi
+}
+
+/// The 256 values of a Q5_K block, as `dequantize_row_q5_K` computes them.
+pub fn dequant_q5k(blk: &[u8], out: &mut [f32]) {
+    let d = half(blk, 0);
+    let dmin = half(blk, 2);
+    let sc = &blk[4..16];
+    for j in 0..8 {
+        let (s, m) = scale_min_k4(j, sc);
+        let dj = d * s as f32;
+        let mj = dmin * m as f32;
+        for l in 0..32 {
+            out[32 * j + l] = dj * q5k_raw(blk, 32 * j + l) as f32 - mj;
         }
     }
 }
@@ -221,6 +261,39 @@ pub fn pack_panel_q4k(bytes: &[u8], n: usize, k: usize, p: usize, out: &mut [u8]
     }
 }
 
+/// Panel `p` of a row-major `[n][k]` Q5_K matrix (`k / 256` blocks of 176
+/// bytes per row), into `out` (`k / 256` super-blocks of `Q5K_PANEL_BYTES`).
+/// Rows past `n` are zero.
+pub fn pack_panel_q5k(bytes: &[u8], n: usize, k: usize, p: usize, out: &mut [u8]) {
+    let nb = k / QK_K;
+    let row_bytes = nb * Q5K_BLOCK;
+    for b in 0..nb {
+        let o = &mut out[b * Q5K_PANEL_BYTES..(b + 1) * Q5K_PANEL_BYTES];
+        o.fill(0);
+        for l in 0..PANEL {
+            let r = p * PANEL + l;
+            if r >= n {
+                continue;
+            }
+            let blk = &bytes[r * row_bytes + b * Q5K_BLOCK..r * row_bytes + (b + 1) * Q5K_BLOCK];
+            o[4 * l..4 * l + 4].copy_from_slice(&half(blk, 0).to_le_bytes());
+            o[64 + 4 * l..64 + 4 * l + 4].copy_from_slice(&half(blk, 2).to_le_bytes());
+            for j in 0..8 {
+                let (sc, m) = scale_min_k4(j, &blk[4..16]);
+                o[128 + j * PANEL + l] = sc;
+                o[256 + j * PANEL + l] = m;
+            }
+            for j in 0..8 {
+                for v in 0..8 {
+                    for e in 0..4 {
+                        o[384 + (j * 8 + v) * 64 + 4 * l + e] = q5k_raw(blk, 32 * j + 4 * v + e);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Panel `p` of a row-major `[n][k]` Q6_K matrix, into `out` (`k / 256`
 /// super-blocks of `Q6K_PANEL_BYTES`). Rows past `n` are zero.
 pub fn pack_panel_q6k(bytes: &[u8], n: usize, k: usize, p: usize, out: &mut [u8]) {
@@ -303,6 +376,51 @@ pub fn tile_q4k_rows(rows: usize, xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y
     }
 }
 
+/// The reference Q5_K tile, as `tile_q4k_rows` for a Q5_K panel: per
+/// super-block `isum = sum_j sc[j][l] * dot_j` (`dot_j` over the unpacked
+/// 5-bit unsigned `q`) and `msum = sum_j m[j][l] * (s[2j] + s[2j+1])` in
+/// exact integers, then `y = fma(isum, D[l] * xd, y)` and
+/// `y = fma(msum, -(M[l] * xd), y)`.
+pub fn tile_q5k_rows(rows: usize, xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    assert!(w.len() % Q5K_PANEL_BYTES == 0, "tile_q5k: shapes");
+    let nb = w.len() / Q5K_PANEL_BYTES;
+    assert!(
+        xq.len() == nb * rows * QK_K
+            && xd.len() == nb * rows
+            && xs.len() == nb * rows * 16
+            && y.len() == rows * PANEL,
+        "tile_q5k: shapes"
+    );
+    for b in 0..nb {
+        let o = &w[b * Q5K_PANEL_BYTES..(b + 1) * Q5K_PANEL_BYTES];
+        for r in 0..rows {
+            let at = b * rows + r;
+            let xr = &xq[at * QK_K..(at + 1) * QK_K];
+            let sr = &xs[at * 16..(at + 1) * 16];
+            for l in 0..PANEL {
+                let mut isum: i32 = 0;
+                let mut msum: i32 = 0;
+                for j in 0..8 {
+                    let mut dot: i32 = 0;
+                    for v in 0..8 {
+                        for e in 0..4 {
+                            dot += o[384 + (j * 8 + v) * 64 + 4 * l + e] as i32
+                                * (xr[32 * j + 4 * v + e] as i8 as i32);
+                        }
+                    }
+                    isum += dot * o[128 + j * PANEL + l] as i32;
+                    msum += (sr[2 * j] + sr[2 * j + 1]) * o[256 + j * PANEL + l] as i32;
+                }
+                let dl = f32_at(o, 4 * l) * xd[at];
+                let ml = -(f32_at(o, 64 + 4 * l) * xd[at]);
+                let acc = &mut y[r * PANEL + l];
+                *acc = crate::v8::fmadd(isum as f32, dl, *acc);
+                *acc = crate::v8::fmadd(msum as f32, ml, *acc);
+            }
+        }
+    }
+}
+
 /// The reference Q6_K tile, as `tile_q4k_rows` for a Q6_K panel: per
 /// super-block `isum = sum_j sc[j][l] * (dot_j - 32 * s[j])` in exact
 /// integers (`dot_j` over the unsigned `q`), then `y = fma(isum, D[l] * xd, y)`.
@@ -369,6 +487,19 @@ mod tests {
         v
     }
 
+    pub(crate) fn q5k_row(k: usize, seed: u32) -> Vec<u8> {
+        let mut next = rng(seed);
+        let mut v = Vec::new();
+        for _ in 0..k / QK_K {
+            v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+            v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+            for _ in 0..172 {
+                v.push((next() & 0xff) as u8);
+            }
+        }
+        v
+    }
+
     pub(crate) fn q6k_row(k: usize, seed: u32) -> Vec<u8> {
         let mut next = rng(seed);
         let mut v = Vec::new();
@@ -386,22 +517,27 @@ mod tests {
     #[test]
     fn tiles_match_dequantized_product() {
         let (n, k, rows) = (20usize, 512usize, 3usize);
-        for kind in 0..2 {
+        for kind in 0..3 {
             let mut bytes = Vec::new();
             for r in 0..n {
-                bytes.extend(if kind == 0 {
-                    q4k_row(k, r as u32 + 1)
-                } else {
-                    q6k_row(k, r as u32 + 1)
+                bytes.extend(match kind {
+                    0 => q4k_row(k, r as u32 + 1),
+                    1 => q5k_row(k, r as u32 + 1),
+                    _ => q6k_row(k, r as u32 + 1),
                 });
             }
             let mut wf = vec![0.0f32; n * k];
-            let bs = if kind == 0 { Q4K_BLOCK } else { Q6K_BLOCK };
+            let bs = match kind {
+                0 => Q4K_BLOCK,
+                1 => Q5K_BLOCK,
+                _ => Q6K_BLOCK,
+            };
             for (i, blk) in bytes.chunks(bs).enumerate() {
-                if kind == 0 {
-                    dequant_q4k(blk, &mut wf[i * QK_K..(i + 1) * QK_K]);
-                } else {
-                    dequant_q6k(blk, &mut wf[i * QK_K..(i + 1) * QK_K]);
+                let dst = &mut wf[i * QK_K..(i + 1) * QK_K];
+                match kind {
+                    0 => dequant_q4k(blk, dst),
+                    1 => dequant_q5k(blk, dst),
+                    _ => dequant_q6k(blk, dst),
                 }
             }
             let mut next = rng(77);
@@ -415,23 +551,23 @@ mod tests {
                 vec![0i32; nb * rows * 16],
             );
             quantize_rows_q8k(&x, rows, k, rows, 0, &mut q, &mut d, &mut s);
-            let plen = if kind == 0 {
-                Q4K_PANEL_BYTES
-            } else {
-                Q6K_PANEL_BYTES
+            let plen = match kind {
+                0 => Q4K_PANEL_BYTES,
+                1 => Q5K_PANEL_BYTES,
+                _ => Q6K_PANEL_BYTES,
             };
             for p in 0..2 {
                 let mut panel = vec![0u8; nb * plen];
-                if kind == 0 {
-                    pack_panel_q4k(&bytes, n, k, p, &mut panel);
-                } else {
-                    pack_panel_q6k(&bytes, n, k, p, &mut panel);
+                match kind {
+                    0 => pack_panel_q4k(&bytes, n, k, p, &mut panel),
+                    1 => pack_panel_q5k(&bytes, n, k, p, &mut panel),
+                    _ => pack_panel_q6k(&bytes, n, k, p, &mut panel),
                 }
                 let mut y = vec![0.0f32; rows * PANEL];
-                if kind == 0 {
-                    tile_q4k_rows(rows, &q, &d, &s, &panel, &mut y);
-                } else {
-                    tile_q6k_rows(rows, &q, &d, &s, &panel, &mut y);
+                match kind {
+                    0 => tile_q4k_rows(rows, &q, &d, &s, &panel, &mut y),
+                    1 => tile_q5k_rows(rows, &q, &d, &s, &panel, &mut y),
+                    _ => tile_q6k_rows(rows, &q, &d, &s, &panel, &mut y),
                 }
                 for r in 0..rows {
                     for l in 0..PANEL {

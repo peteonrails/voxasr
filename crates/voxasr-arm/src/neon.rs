@@ -20,7 +20,7 @@
 use core::arch::aarch64::*;
 use core::arch::asm;
 use voxasr_core::kernels::{f16_to_f32, KernelSet, PANEL, Q8_BLOCK_BYTES};
-use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
+use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q5K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
 use voxasr_core::ops::Act;
 
 pub(crate) static SET: KernelSet = KernelSet {
@@ -39,6 +39,7 @@ pub(crate) static SET: KernelSet = KernelSet {
     tile_q8,
     qk_rows: 2,
     tile_q4k,
+    tile_q5k,
     tile_q6k,
     dot,
     axpy,
@@ -435,6 +436,61 @@ unsafe fn tile_q4k_k(xq: *const i8, xd: *const f32, xs: *const i32, w: *const u8
             vec!(1);
             vec!(2);
             vec!(3);
+            for q in 0..4 {
+                let sc = u8x4(blk.add(128 + j * 16 + 4 * q));
+                for r in 0..R {
+                    let dot = vpaddq_s32(vpaddlq_s16(acc[r][2 * q]), vpaddlq_s16(acc[r][2 * q + 1]));
+                    isum[r][q] = vmlaq_s32(isum[r][q], dot, sc);
+                }
+            }
+        }
+        for r in 0..R {
+            let m = q4k_msum(blk, xs.add((b * R + r) * 16));
+            qk_finish(blk, *xd.add(b * R + r), &isum[r], Some(&m), y.add(16 * r));
+        }
+    }
+}
+
+fn tile_q5k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    let nb = qk_shapes(xq, xd, xs, w, y, Q5K_PANEL_BYTES, 2);
+    unsafe { tile_q5k_k(xq.as_ptr() as *const i8, xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+/// As `tile_q4k_k` for Q5_K: a 5-bit value (0..31) times an activation
+/// (-128..127) is at most 31 * 128 = 3968 in magnitude, and a 16-bit lane
+/// takes all eight vectors of a sub-block (31744 < 32768) without overflow.
+unsafe fn tile_q5k_k(xq: *const i8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
+    const R: usize = 2;
+    for b in 0..nb {
+        let blk = w.add(b * Q5K_PANEL_BYTES);
+        let mut isum = [[vdupq_n_s32(0); 4]; R];
+        for j in 0..8 {
+            let mut xr = [[vdupq_n_s8(0); 2]; R];
+            for r in 0..R {
+                let p = xq.add((b * R + r) * QK_K + 32 * j);
+                xr[r] = [vld1q_s8(p), vld1q_s8(p.add(16))];
+            }
+            let mut acc = [[vdupq_n_s16(0); 8]; R];
+            macro_rules! vec {
+                ($v:literal, $h:literal, $l:literal) => {
+                    for q in 0..4 {
+                        let wv = vld1q_s8(blk.add(384 + (j * 8 + $v) * 64 + 16 * q) as *const i8);
+                        for r in 0..R {
+                            let xv = dup4!(xr[r][$h], $l);
+                            acc[r][2 * q] = vmlal_s8(acc[r][2 * q], vget_low_s8(wv), vget_low_s8(xv));
+                            acc[r][2 * q + 1] = vmlal_high_s8(acc[r][2 * q + 1], wv, xv);
+                        }
+                    }
+                };
+            }
+            vec!(0, 0, 0);
+            vec!(1, 0, 1);
+            vec!(2, 0, 2);
+            vec!(3, 0, 3);
+            vec!(4, 1, 0);
+            vec!(5, 1, 1);
+            vec!(6, 1, 2);
+            vec!(7, 1, 3);
             for q in 0..4 {
                 let sc = u8x4(blk.add(128 + j * 16 + 4 * q));
                 for r in 0..R {

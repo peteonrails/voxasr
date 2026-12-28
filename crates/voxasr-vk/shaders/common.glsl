@@ -92,6 +92,70 @@ void load_qb16(uvec2 b, uvec2 unused, uint idx, out vec4 x0, out vec4 x1, out ve
 #define B_QUANT 1
 #endif
 
+#ifdef B_Q5K
+// Q5_K weights as the file holds them (ggml's block_q5_K): per row, super-
+// blocks of 256 values in 176 bytes (44 words): f16 d and dmin (word 0),
+// 12 bytes of 6-bit scales and mins for 8 sub-blocks of 32 (words 1..3),
+// 32 bytes of high bits qh (words 4..11), 128 bytes of low nibbles qs
+// (words 12..43). Value 32j + l has 5-bit q = lo4 | (((qh[l] >> j) & 1) << 4).
+uint q5k_byte(UBuf B, uint w0, uint i) { return (B.v[w0 + (i >> 2u)] >> (8u * (i & 3u))) & 0xffu; }
+vec4 u4x4(uint w) { return vec4(float(w & 0xffu), float((w >> 8u) & 0xffu), float((w >> 16u) & 0xffu), float(w >> 24u)); }
+// Weights idx..idx+7 (idx = n * ldb + k, k a multiple of 8, ldb of 256).
+void load_qb(uvec2 b, uvec2 unused, uint idx, out vec4 lo, out vec4 hi) {
+    UBuf B = UBuf(b);
+    uint w0 = (idx >> 8u) * 44u;
+    uint e = idx & 255u;
+    uint j = e >> 5u;
+    uint l = e & 31u;
+    vec2 dm = unpackHalf2x16(B.v[w0]);
+    uint sc, m;
+    if (j < 4u) {
+        sc = q5k_byte(B, w0 + 1u, j) & 63u;
+        m = q5k_byte(B, w0 + 1u, j + 4u) & 63u;
+    } else {
+        sc = (q5k_byte(B, w0 + 1u, j + 4u) & 15u) | ((q5k_byte(B, w0 + 1u, j - 4u) >> 6u) << 4u);
+        m = (q5k_byte(B, w0 + 1u, j + 4u) >> 4u) | ((q5k_byte(B, w0 + 1u, j) >> 6u) << 4u);
+    }
+    float d1 = dm.x * float(sc);
+    float m1 = dm.y * float(m);
+    uint at_qh = w0 + 4u + (l >> 2u);
+    uint at_qs = w0 + 12u + ((32u * (j >> 1u) + l) >> 2u);
+    uint sh = 4u * (j & 1u);
+    uint q0 = ((B.v[at_qs] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh] >> j) & 0x01010101u) << 4u);
+    uint q1 = ((B.v[at_qs + 1u] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh + 1u] >> j) & 0x01010101u) << 4u);
+    lo = u4x4(q0) * d1 - m1;
+    hi = u4x4(q1) * d1 - m1;
+}
+// Weights idx..idx+15 (idx a multiple of 16: one sub-block, one decode).
+#define HAVE_LOAD16 1
+void load_qb16(uvec2 b, uvec2 unused, uint idx, out vec4 x0, out vec4 x1, out vec4 x2, out vec4 x3) {
+    UBuf B = UBuf(b);
+    uint w0 = (idx >> 8u) * 44u;
+    uint e = idx & 255u;
+    uint j = e >> 5u;
+    uint l = e & 31u;
+    vec2 dm = unpackHalf2x16(B.v[w0]);
+    uint sc, m;
+    if (j < 4u) {
+        sc = q5k_byte(B, w0 + 1u, j) & 63u;
+        m = q5k_byte(B, w0 + 1u, j + 4u) & 63u;
+    } else {
+        sc = (q5k_byte(B, w0 + 1u, j + 4u) & 15u) | ((q5k_byte(B, w0 + 1u, j - 4u) >> 6u) << 4u);
+        m = (q5k_byte(B, w0 + 1u, j + 4u) >> 4u) | ((q5k_byte(B, w0 + 1u, j) >> 6u) << 4u);
+    }
+    float d1 = dm.x * float(sc);
+    float m1 = dm.y * float(m);
+    uint at_qh = w0 + 4u + (l >> 2u);
+    uint at_qs = w0 + 12u + ((32u * (j >> 1u) + l) >> 2u);
+    uint sh = 4u * (j & 1u);
+    x0 = u4x4(((B.v[at_qs] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh] >> j) & 0x01010101u) << 4u)) * d1 - m1;
+    x1 = u4x4(((B.v[at_qs + 1u] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh + 1u] >> j) & 0x01010101u) << 4u)) * d1 - m1;
+    x2 = u4x4(((B.v[at_qs + 2u] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh + 2u] >> j) & 0x01010101u) << 4u)) * d1 - m1;
+    x3 = u4x4(((B.v[at_qs + 3u] >> sh) & 0x0f0f0f0fu) | (((B.v[at_qh + 3u] >> j) & 0x01010101u) << 4u)) * d1 - m1;
+}
+#define B_QUANT 1
+#endif
+
 #ifdef B_Q6K
 // Q6_K weights as voxasr repacks them: int8 values q - 32 [N][ldb] at one
 // address, one f32 scale d * sc per 16 values at another (exact in f32).

@@ -91,7 +91,7 @@ pub fn kernel_sets() -> Vec<&'static KernelSet> {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use voxasr_core::kernels::{f16_to_f32, f32_to_f16, pack_panel_q8, quantize_rows_q8, KernelSet, PANEL, PORTABLE, Q8_BLOCK_BYTES};
-    use voxasr_core::kquant::{pack_panel_q4k, pack_panel_q6k, quantize_rows_q8k, Q4K_BLOCK, Q4K_PANEL_BYTES, Q6K_BLOCK, Q6K_PANEL_BYTES, QK_K};
+    use voxasr_core::kquant::{pack_panel_q4k, pack_panel_q5k, pack_panel_q6k, quantize_rows_q8k, Q4K_BLOCK, Q4K_PANEL_BYTES, Q5K_BLOCK, Q5K_PANEL_BYTES, Q6K_BLOCK, Q6K_PANEL_BYTES, QK_K};
     use voxasr_core::ops::Act;
 
     fn sets() -> Vec<&'static KernelSet> {
@@ -292,41 +292,60 @@ mod tests {
         }
     }
 
-    fn kquant_rows(n: usize, k: usize, q6: bool, seed: u32) -> Vec<u8> {
+    fn kquant_rows(n: usize, k: usize, kind: usize, seed: u32) -> Vec<u8> {
         let mut next = rng(seed);
         let mut v = Vec::new();
         for _ in 0..n * k / QK_K {
-            if q6 {
-                for _ in 0..208 {
-                    v.push((next() & 0xff) as u8);
+            match kind {
+                2 => {
+                    for _ in 0..208 {
+                        v.push((next() & 0xff) as u8);
+                    }
+                    v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
                 }
-                v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
-            } else {
-                v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
-                v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
-                for _ in 0..140 {
-                    v.push((next() & 0xff) as u8);
+                1 => {
+                    v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+                    v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+                    for _ in 0..172 {
+                        v.push((next() & 0xff) as u8);
+                    }
+                }
+                _ => {
+                    v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+                    v.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+                    for _ in 0..140 {
+                        v.push((next() & 0xff) as u8);
+                    }
                 }
             }
         }
-        assert_eq!(v.len(), n * k / QK_K * if q6 { Q6K_BLOCK } else { Q4K_BLOCK });
+        let bs = match kind {
+            0 => Q4K_BLOCK,
+            1 => Q5K_BLOCK,
+            _ => Q6K_BLOCK,
+        };
+        assert_eq!(v.len(), n * k / QK_K * bs);
         v
     }
 
     #[test]
     fn kquant_tiles_match_portable_bitwise() {
         for ks in sets() {
-            for q6 in [false, true] {
+            for kind in 0..3 {
                 for &k in &[256usize, 1280] {
                     let n = 11;
-                    let bytes = kquant_rows(n, k, q6, k as u32 + q6 as u32);
+                    let bytes = kquant_rows(n, k, kind, k as u32 + kind as u32);
                     let nb = k / QK_K;
-                    let plen = if q6 { Q6K_PANEL_BYTES } else { Q4K_PANEL_BYTES };
+                    let plen = match kind {
+                        0 => Q4K_PANEL_BYTES,
+                        1 => Q5K_PANEL_BYTES,
+                        _ => Q6K_PANEL_BYTES,
+                    };
                     let mut panel = vec![0u8; nb * plen];
-                    if q6 {
-                        pack_panel_q6k(&bytes, n, k, 0, &mut panel);
-                    } else {
-                        pack_panel_q4k(&bytes, n, k, 0, &mut panel);
+                    match kind {
+                        0 => pack_panel_q4k(&bytes, n, k, 0, &mut panel),
+                        1 => pack_panel_q5k(&bytes, n, k, 0, &mut panel),
+                        _ => pack_panel_q6k(&bytes, n, k, 0, &mut panel),
                     }
                     let r = ks.qk_rows;
                     let mut x = vals(r * k, 3 + k as u32, 1.0);
@@ -336,14 +355,21 @@ mod tests {
                     let y0 = vals(r * PANEL, 8, 1.0);
                     let mut got = y0.clone();
                     let mut want = y0.clone();
-                    if q6 {
-                        (ks.tile_q6k)(&xq, &xd, &xs, &panel, &mut got);
-                        voxasr_core::kquant::tile_q6k_rows(r, &xq, &xd, &xs, &panel, &mut want);
-                    } else {
-                        (ks.tile_q4k)(&xq, &xd, &xs, &panel, &mut got);
-                        voxasr_core::kquant::tile_q4k_rows(r, &xq, &xd, &xs, &panel, &mut want);
+                    match kind {
+                        0 => {
+                            (ks.tile_q4k)(&xq, &xd, &xs, &panel, &mut got);
+                            voxasr_core::kquant::tile_q4k_rows(r, &xq, &xd, &xs, &panel, &mut want);
+                        }
+                        1 => {
+                            (ks.tile_q5k)(&xq, &xd, &xs, &panel, &mut got);
+                            voxasr_core::kquant::tile_q5k_rows(r, &xq, &xd, &xs, &panel, &mut want);
+                        }
+                        _ => {
+                            (ks.tile_q6k)(&xq, &xd, &xs, &panel, &mut got);
+                            voxasr_core::kquant::tile_q6k_rows(r, &xq, &xd, &xs, &panel, &mut want);
+                        }
                     }
-                    assert!(same(&got, &want), "{} q6={} k={}", ks.name, q6, k);
+                    assert!(same(&got, &want), "{} kind={} k={}", ks.name, kind, k);
                 }
             }
         }

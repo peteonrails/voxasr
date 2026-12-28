@@ -35,7 +35,7 @@ pub const COOPMAT_KERNELS: [u32; 3] = [60, 61, 62];
 const PROF_KERNELS: usize = 128;
 const _: () = assert!(KERNEL_NAMES.len() <= PROF_KERNELS);
 
-pub const KERNEL_NAMES: [&str; 73] = [
+pub const KERNEL_NAMES: [&str; 79] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -109,9 +109,15 @@ pub const KERNEL_NAMES: [&str; 73] = [
     "transpose_last2",
     "swiglu",
     "mul",
+    "gemm_q5k",
+    "gemm_small16_q5k",
+    "gemm_small32_q5k",
+    "gemm_small64_q5k",
+    "gemm_big4_q5k",
+    "gemv1_q5k",
 ];
 
-const SPIRV: [&[u8]; 73] = [
+const SPIRV: [&[u8]; 79] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -185,6 +191,12 @@ const SPIRV: [&[u8]; 73] = [
     include_bytes!("../spv/transpose_last2.spv"),
     include_bytes!("../spv/swiglu.spv"),
     include_bytes!("../spv/mul.spv"),
+    include_bytes!("../spv/gemm_q5k.spv"),
+    include_bytes!("../spv/gemm_small16_q5k.spv"),
+    include_bytes!("../spv/gemm_small32_q5k.spv"),
+    include_bytes!("../spv/gemm_small64_q5k.spv"),
+    include_bytes!("../spv/gemm_big4_q5k.spv"),
+    include_bytes!("../spv/gemv1_q5k.spv"),
 ];
 
 /// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.

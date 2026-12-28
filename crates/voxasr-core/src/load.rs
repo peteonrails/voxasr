@@ -4,7 +4,7 @@
 //! the Parakeet and Sortformer GGUFs share.
 
 use crate::conformer::{ConformerLayer, ConvNorm, Encoder, Norm, Subsampler};
-use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
+use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 use crate::ops::{DType, Weight, WeightSink};
 
 pub fn dtype_of(t: u32) -> Option<DType> {
@@ -13,6 +13,7 @@ pub fn dtype_of(t: u32) -> Option<DType> {
         TYPE_F32 => Some(DType::F32),
         TYPE_Q8_0 => Some(DType::Q8_0),
         TYPE_Q4_K => Some(DType::Q4K),
+        TYPE_Q5_K => Some(DType::Q5K),
         TYPE_Q6_K => Some(DType::Q6K),
         _ => None,
     }
@@ -33,7 +34,7 @@ pub fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name
             }
         }
     }
-    let kquant = ty == TYPE_Q4_K || ty == TYPE_Q6_K;
+    let kquant = ty == TYPE_Q4_K || ty == TYPE_Q5_K || ty == TYPE_Q6_K;
     if same && (ty == TYPE_F16 || ty == TYPE_Q8_0 || (kquant && cols % 256 == 0)) {
         let mut owned: Vec<Vec<u8>> = Vec::new();
         let mut borrowed: Vec<&[u8]> = Vec::new();

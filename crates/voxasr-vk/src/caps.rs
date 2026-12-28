@@ -43,11 +43,12 @@ use std::sync::OnceLock;
 /// is what runs a long head-width-64 attention (Whisper's 1500 frames) when
 /// the plain flash attention is left out, and it needs no more workgroup
 /// memory than other required kernels.
-pub const OPTIONAL: [&str; 16] = [
+pub const OPTIONAL: [&str; 17] = [
     "gemm_big4",
     "gemm_big8",
     "gemm_big4_q8",
     "gemm_big4_q4k",
+    "gemm_big4_q5k",
     "gemm_big4_q6k",
     "attention_flash",
     "attention_flash64",

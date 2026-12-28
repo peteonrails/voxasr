@@ -9,7 +9,7 @@
 
 use std::arch::x86_64::*;
 use voxasr_core::kernels::{KernelSet, PANEL, Q8_BLOCK_BYTES};
-use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
+use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q5K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
 use voxasr_core::ops::Act;
 
 pub(crate) static SET: KernelSet = KernelSet {
@@ -28,6 +28,7 @@ pub(crate) static SET: KernelSet = KernelSet {
     tile_q8,
     qk_rows: 2,
     tile_q4k,
+    tile_q5k,
     tile_q6k,
     dot,
     axpy,
@@ -273,6 +274,10 @@ pub(crate) fn tile_q4k_pub(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut 
     tile_q4k(xq, xd, xs, w, y)
 }
 
+pub(crate) fn tile_q5k_pub(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    tile_q5k(xq, xd, xs, w, y)
+}
+
 pub(crate) fn tile_q6k_pub(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
     tile_q6k(xq, xd, xs, w, y)
 }
@@ -318,6 +323,58 @@ unsafe fn tile_q4k_k<const R: usize>(xq: *const u8, xd: *const f32, xs: *const i
                         let xl = _mm256_set1_epi32(std::ptr::read_unaligned(xr as *const i32));
                         let xh = _mm256_set1_epi32(std::ptr::read_unaligned(xr.add(16) as *const i32));
                         dot[r][h] = _mm256_add_epi32(dot[r][h], _mm256_add_epi32(dot4(lo, xl, ones), dot4(hi, xh, ones)));
+                    }
+                }
+            }
+            for h in 0..2 {
+                let sc = _mm256_cvtepu8_epi32(_mm_loadl_epi64(blk.add(128 + j * 16 + 8 * h) as *const __m128i));
+                for r in 0..R {
+                    isum[r][h] = _mm256_add_epi32(isum[r][h], _mm256_mullo_epi32(dot[r][h], sc));
+                }
+            }
+        }
+        for r in 0..R {
+            let s = xs.add((b * R + r) * 16);
+            let xdr = _mm256_set1_ps(*xd.add(b * R + r));
+            for h in 0..2 {
+                let mut msum = _mm256_setzero_si256();
+                for j in 0..8 {
+                    let mn = _mm256_cvtepu8_epi32(_mm_loadl_epi64(blk.add(256 + j * 16 + 8 * h) as *const __m128i));
+                    msum = _mm256_add_epi32(msum, _mm256_mullo_epi32(mn, _mm256_set1_epi32(*s.add(2 * j) + *s.add(2 * j + 1))));
+                }
+                let dl = _mm256_mul_ps(_mm256_loadu_ps((blk as *const f32).add(8 * h)), xdr);
+                let ml = _mm256_xor_ps(_mm256_mul_ps(_mm256_loadu_ps((blk.add(64) as *const f32).add(8 * h)), xdr), sign);
+                let yp = y.add(16 * r + 8 * h);
+                let mut acc = _mm256_loadu_ps(yp);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum[r][h]), dl, acc);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(msum), ml, acc);
+                _mm256_storeu_ps(yp, acc);
+            }
+        }
+    }
+}
+
+fn tile_q5k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    let nb = qk_shapes(xq, xd, xs, w, y, Q5K_PANEL_BYTES, 2);
+    unsafe { tile_q5k_k::<2>(xq.as_ptr(), xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+/// See `kquant::tile_q5k_rows`.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile_q5k_k<const R: usize>(xq: *const u8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
+    let ones = _mm256_set1_epi16(1);
+    let sign = _mm256_set1_ps(-0.0);
+    for b in 0..nb {
+        let blk = w.add(b * Q5K_PANEL_BYTES);
+        let mut isum = [[_mm256_setzero_si256(); 2]; R];
+        for j in 0..8 {
+            let mut dot = [[_mm256_setzero_si256(); 2]; R];
+            for v in 0..8 {
+                for h in 0..2 {
+                    let wv = _mm256_loadu_si256(blk.add(384 + (j * 8 + v) * 64 + 32 * h) as *const __m256i);
+                    for r in 0..R {
+                        let xr = xq.add((b * R + r) * QK_K + 32 * j + 4 * v);
+                        dot[r][h] = _mm256_add_epi32(dot[r][h], dot4(wv, _mm256_set1_epi32(std::ptr::read_unaligned(xr as *const i32)), ones));
                     }
                 }
             }

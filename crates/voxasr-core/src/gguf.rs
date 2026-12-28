@@ -15,6 +15,7 @@ pub const TYPE_F32: u32 = 0;
 pub const TYPE_F16: u32 = 1;
 pub const TYPE_Q8_0: u32 = 8;
 pub const TYPE_Q4_K: u32 = 12;
+pub const TYPE_Q5_K: u32 = 13;
 pub const TYPE_Q6_K: u32 = 14;
 
 pub enum Value {
@@ -241,11 +242,16 @@ pub fn type_size(dtype: u32, n: u64) -> Option<u64> {
                 (n / 32).checked_mul(34)
             }
         }
-        TYPE_Q4_K | TYPE_Q6_K => {
+        TYPE_Q4_K | TYPE_Q5_K | TYPE_Q6_K => {
             if n % 256 != 0 {
                 None
             } else {
-                (n / 256).checked_mul(if dtype == TYPE_Q4_K { 144 } else { 210 })
+                let bs = match dtype {
+                    TYPE_Q4_K => 144,
+                    TYPE_Q5_K => 176,
+                    _ => 210,
+                };
+                (n / 256).checked_mul(bs)
             }
         }
         _ => None,
@@ -544,7 +550,7 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
 }
 
-/// Decode a tensor of F32, F16, Q8_0, Q4_K or Q6_K into f32 values.
+/// Decode a tensor of F32, F16, Q8_0, Q4_K, Q5_K or Q6_K into f32 values.
 pub fn to_f32(g: &Gguf, src: &dyn TensorSource, index: usize) -> Result<Vec<f32>, String> {
     let t = &g.tensors[index];
     let owned: Vec<u8>;
@@ -587,17 +593,21 @@ pub fn to_f32(g: &Gguf, src: &dyn TensorSource, index: usize) -> Result<Vec<f32>
             }
             blk += 1;
         }
-    } else if t.dtype == TYPE_Q4_K || t.dtype == TYPE_Q6_K {
-        let (bs, q4) = if t.dtype == TYPE_Q4_K { (144, true) } else { (210, false) };
+    } else if t.dtype == TYPE_Q4_K || t.dtype == TYPE_Q5_K || t.dtype == TYPE_Q6_K {
+        let bs = match t.dtype {
+            TYPE_Q4_K => 144,
+            TYPE_Q5_K => 176,
+            _ => 210,
+        };
         out.resize(n, 0.0);
         let mut blk = 0;
         while blk < n / 256 {
             let src = &bytes[bs * blk..bs * (blk + 1)];
             let dst = &mut out[256 * blk..256 * (blk + 1)];
-            if q4 {
-                crate::kquant::dequant_q4k(src, dst);
-            } else {
-                crate::kquant::dequant_q6k(src, dst);
+            match t.dtype {
+                TYPE_Q4_K => crate::kquant::dequant_q4k(src, dst),
+                TYPE_Q5_K => crate::kquant::dequant_q5k(src, dst),
+                _ => crate::kquant::dequant_q6k(src, dst),
             }
             blk += 1;
         }
@@ -672,5 +682,102 @@ mod tests {
         f.extend_from_slice(&[0u8; 64]);
         let e = parse(&f).err().unwrap();
         assert!(e.contains("outside"), "{}", e);
+    }
+
+    #[test]
+    fn q5k_gguf_parse_dequant_and_cpu_load() {
+        use crate::cpu::{CpuLoader, CpuOps};
+        use crate::kernels::{f32_to_f16, PORTABLE};
+        use crate::kquant::{dequant_q5k, Q5K_BLOCK, QK_K};
+        use crate::load::mat_from;
+        use crate::ops::{Act, DType, Ops};
+        use crate::par::Serial;
+        use std::sync::Arc;
+
+        let (rows, cols) = (64usize, 512usize);
+        let nb = rows * cols / QK_K;
+        let mut s = 0x5a5a_1234u32;
+        let mut next = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            s >> 8
+        };
+        let mut q5_bytes = Vec::with_capacity(nb * Q5K_BLOCK);
+        for _ in 0..nb {
+            q5_bytes.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+            q5_bytes.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+            for _ in 0..172 {
+                q5_bytes.push((next() & 0xff) as u8);
+            }
+        }
+        assert_eq!(q5_bytes.len(), nb * Q5K_BLOCK);
+
+        // Build a valid GGUF v3 buffer with one TYPE_Q5_K tensor.
+        let mut f = Vec::new();
+        f.extend_from_slice(b"GGUF");
+        f.extend_from_slice(&3u32.to_le_bytes());
+        f.extend_from_slice(&1u64.to_le_bytes());
+        f.extend_from_slice(&0u64.to_le_bytes());
+        let name = b"w.q5k";
+        f.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        f.extend_from_slice(name);
+        f.extend_from_slice(&2u32.to_le_bytes());
+        f.extend_from_slice(&(cols as u64).to_le_bytes());
+        f.extend_from_slice(&(rows as u64).to_le_bytes());
+        f.extend_from_slice(&TYPE_Q5_K.to_le_bytes());
+        f.extend_from_slice(&0u64.to_le_bytes());
+        while f.len() % 32 != 0 {
+            f.push(0);
+        }
+        f.extend_from_slice(&q5_bytes);
+
+        let g = parse(&f).expect("parse GGUF with Q5_K");
+        assert_eq!(g.tensors.len(), 1);
+        assert_eq!(g.tensors[0].dtype, TYPE_Q5_K);
+        assert_eq!(g.tensors[0].nbytes, nb * Q5K_BLOCK);
+
+        let src = MemSource(f);
+        let deq = to_f32(&g, &src, 0).expect("to_f32 Q5_K");
+        let mut direct = vec![0.0f32; rows * cols];
+        for (i, blk) in q5_bytes.chunks(Q5K_BLOCK).enumerate() {
+            dequant_q5k(blk, &mut direct[i * QK_K..(i + 1) * QK_K]);
+        }
+        assert!(deq.iter().zip(&direct).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        let par: Arc<dyn crate::par::Parallel> = Arc::new(Serial);
+        let mut loader = CpuLoader::new(par.clone());
+        let w = mat_from(&g, &src, &mut loader, "w.q5k", &[0], rows, cols).expect("load Q5_K");
+        assert_eq!(w.dtype, DType::Q5K);
+        let mut ops = CpuOps::new(loader.finish(), &PORTABLE, par);
+        let a = ops.arena_create();
+        let x: Vec<f32> = (0..2 * cols).map(|i| ((i * 19 % 97) as f32 - 48.0) * 0.02).collect();
+        let xb = ops.buffer(a, x.len()).unwrap();
+        let ob = ops.buffer(a, 2 * rows).unwrap();
+        ops.write(xb, &x).unwrap();
+        ops.matmul(xb, &w, None, ob, 2, Act::None, 0.0);
+        let mut got = vec![0.0f32; 2 * rows];
+        ops.read(ob, &mut got).unwrap();
+        ops.arena_free(a);
+        // Check tight match against Q8_K-quantized activations x dequantized weights,
+        // and overall relative error against unquantized f32 activations.
+        let nb_k = cols / QK_K;
+        let (mut xq, mut xd, mut xs) = (vec![0u8; nb_k * 2 * QK_K], vec![0.0f32; nb_k * 2], vec![0i32; nb_k * 2 * 16]);
+        crate::kquant::quantize_rows_q8k(&x, 2, cols, 2, 0, &mut xq, &mut xd, &mut xs);
+        let mut want_f32 = vec![0.0f32; 2 * rows];
+        for r in 0..2 {
+            for o in 0..rows {
+                let mut want_q8 = 0.0f64;
+                let mut wf = 0.0f64;
+                for c in 0..cols {
+                    let xv = (xq[((c / QK_K) * 2 + r) * QK_K + c % QK_K] as i8 as f64) * xd[(c / QK_K) * 2 + r] as f64;
+                    want_q8 += xv * direct[o * cols + c] as f64;
+                    wf += x[r * cols + c] as f64 * direct[o * cols + c] as f64;
+                }
+                want_f32[r * rows + o] = wf as f32;
+                let gval = got[r * rows + o] as f64;
+                assert!((gval - want_q8).abs() <= 1e-4 * (1.0 + want_q8.abs()), "r={} o={}: {} vs {}", r, o, gval, want_q8);
+            }
+        }
+        let err = crate::selftest::rel_err(&want_f32, &got);
+        assert!(err < 1e-2, "Q5_K vs f32 rel_err too high: {}", err);
     }
 }

@@ -87,6 +87,9 @@ const K_DWCONV2D_K3: u32 = 69;
 const K_TRANSPOSE_LAST2: u32 = 70;
 const K_SWIGLU: u32 = 71;
 const K_MUL: u32 = 72;
+/// Q5_K kernels (gemm, small16, small32, small64, big4), then one-row gemv1.
+const K_GEMM_Q5K: u32 = 73;
+const K_GEMV1_Q5K: u32 = 78;
 /// Longest K the one-row F16 product takes (its shared activation row).
 const GEMV1_F16_MAX_K: usize = 5120;
 /// Most keys `mha` takes (its score array).
@@ -353,14 +356,19 @@ impl WeightSink for VkLoader {
     }
 
     fn weight_kquant(&mut self, parts: &[&[u8]], rows: usize, cols: usize, dtype: DType) -> Result<Weight, EngineError> {
-        use voxasr_core::kquant::{Q4K_BLOCK, Q6K_BLOCK, QK_K};
+        use voxasr_core::kquant::{Q4K_BLOCK, Q5K_BLOCK, Q6K_BLOCK, QK_K};
         let total: usize = parts.iter().map(|p| p.len()).sum();
-        let bs = if dtype == DType::Q4K { Q4K_BLOCK } else { Q6K_BLOCK };
-        if !dtype.is_kquant() || !cols.is_multiple_of(QK_K) || total != rows * cols / QK_K * bs {
+        let bs = match dtype {
+            DType::Q4K => Q4K_BLOCK,
+            DType::Q5K => Q5K_BLOCK,
+            DType::Q6K => Q6K_BLOCK,
+            _ => return Err(EngineError::Failed(String::from("weight_kquant: not a K-quant"))),
+        };
+        if !cols.is_multiple_of(QK_K) || total != rows * cols / QK_K * bs {
             return Err(EngineError::Failed(String::from("weight_kquant: size mismatch")));
         }
-        if dtype == DType::Q4K {
-            // The shaders read Q4_K blocks as the file holds them.
+        if dtype == DType::Q4K || dtype == DType::Q5K {
+            // The shaders read Q4_K and Q5_K blocks as the file holds them.
             return self.upload(parts, rows, cols, dtype);
         }
         let len = rows * cols + rows * cols / 16 * 4;
@@ -369,18 +377,19 @@ impl WeightSink for VkLoader {
 
     fn weight_in_file(&mut self, file_offset: usize, rows: usize, cols: usize, dtype: DType) -> Option<Weight> {
         match dtype {
-            DType::Q4K => {
-                use voxasr_core::kquant::{Q4K_BLOCK, QK_K};
+            DType::Q4K | DType::Q5K => {
+                use voxasr_core::kquant::{Q4K_BLOCK, Q5K_BLOCK, QK_K};
                 if !cols.is_multiple_of(QK_K) {
                     return None;
                 }
-                let (addr, off) = Self::find_piece(&self.bulk, file_offset, rows * cols / QK_K * Q4K_BLOCK)?;
+                let bs = if dtype == DType::Q4K { Q4K_BLOCK } else { Q5K_BLOCK };
+                let (addr, off) = Self::find_piece(&self.bulk, file_offset, rows * cols / QK_K * bs)?;
                 if !off.is_multiple_of(4) {
                     return None;
                 }
                 let id = self.addrs.len() as u32;
                 self.addrs.push(addr + off as u64);
-                Some(Weight { id, rows, cols, dtype: DType::Q4K })
+                Some(Weight { id, rows, cols, dtype })
             }
             DType::F16 => {
                 let (addr, off) = Self::find_piece(&self.bulk, file_offset, rows * cols * 2)?;
@@ -968,6 +977,7 @@ impl Ops for VkOps {
         let gemv = match w.dtype {
             DType::Q8_0 => Some(K_GEMV1_Q8),
             DType::Q4K if self.kq_act == 2 => Some(K_GEMV1_Q4K),
+            DType::Q5K if self.kq_act == 2 => Some(K_GEMV1_Q5K),
             DType::Q6K if self.kq_act == 2 => Some(K_GEMV1_Q6K),
             _ => None,
         };
@@ -1021,8 +1031,8 @@ impl Ops for VkOps {
         let quant_kernel = match w.dtype {
             DType::Q8_0 | DType::Q4K if int8 => Some((K_QUANT_Q8I, 4usize, 256usize)),
             DType::Q8_0 => Some((K_QUANT_Q8, 4usize, 256usize)),
-            DType::Q4K | DType::Q6K if self.kq_act == 1 => Some((K_QUANT_Q8, 4, 256)),
-            DType::Q4K | DType::Q6K if self.kq_act == 2 => Some((K_QUANT_Q8K, 256, 64)),
+            DType::Q4K | DType::Q5K | DType::Q6K if self.kq_act == 1 => Some((K_QUANT_Q8, 4, 256)),
+            DType::Q4K | DType::Q5K | DType::Q6K if self.kq_act == 2 => Some((K_QUANT_Q8K, 256, 64)),
             _ => None,
         };
         if let Some((qk, block, wg)) = quant_kernel {
@@ -1076,6 +1086,7 @@ impl Ops for VkOps {
         let big_tn = if q8 || !self.ctx.has(K_GEMM_BIG8) { 4 } else { self.big_tn };
         let big_kernel = match w.dtype {
             DType::Q4K => K_GEMM_Q4K + 4,
+            DType::Q5K => K_GEMM_Q5K + 4,
             DType::Q6K => K_GEMM_Q6K + 4,
             DType::Q8_0 => K_GEMM_BIG4_Q8,
             _ if big_tn == 8 => K_GEMM_BIG8,
@@ -1139,6 +1150,7 @@ impl Ops for VkOps {
         let macs = (m * n * k) as f64;
         let kbase = match w.dtype {
             DType::Q4K => Some(K_GEMM_Q4K),
+            DType::Q5K => Some(K_GEMM_Q5K),
             DType::Q6K => Some(K_GEMM_Q6K),
             _ => None,
         };
@@ -1178,7 +1190,7 @@ impl Ops for VkOps {
             let kernel = match w.dtype {
                 DType::F16 => K_GEMM_F16,
                 DType::Q8_0 => K_GEMM_Q8,
-                DType::F32 | DType::Q4K | DType::Q6K => K_GEMM_F32,
+                DType::F32 | DType::Q4K | DType::Q5K | DType::Q6K => K_GEMM_F32,
             };
             self.dispatch(kernel, &p, ceil_div(n, 64), ceil_div(m, 64), splits as u32, macs);
         }
@@ -1875,6 +1887,63 @@ mod tests {
         };
         for (gpu, host, len) in &pairs {
             assert_eq!(read(&mut l, gpu, *len), read(&mut l, host, *len), "repack differs for {}x{}", gpu.rows, gpu.cols);
+        }
+    }
+
+    /// Bulk-loaded zero-copy Q5_K (`weight_in_file`) computes the exact same
+    /// matmul output as staged `weight_kquant`. Skipped without a Vulkan device.
+    #[test]
+    fn q5k_bulk_weight_in_file_matches_upload() {
+        use voxasr_core::kernels::f32_to_f16;
+        use voxasr_core::kquant::{Q5K_BLOCK, QK_K};
+        let Ok(inst) = Instance::new() else { return eprintln!("no Vulkan loader: skipped") };
+        if inst.devices().is_empty() {
+            return eprintln!("no Vulkan device: skipped");
+        }
+        let ctx = DeviceCtx::open(inst, 0).expect("device");
+        let (rows, cols) = (64usize, 1024usize);
+        let nb = rows * cols / QK_K;
+        let mut seed = 98765u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let mut file = vec![0u8; 64]; // non-zero 64-byte aligned offset
+        let start = file.len();
+        for _ in 0..nb {
+            file.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+            file.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+            for _ in 0..172 {
+                file.push((next() & 0xff) as u8);
+            }
+        }
+        let nbytes = nb * Q5K_BLOCK;
+        let path = std::env::temp_dir().join(format!("voxasr-q5k-bulk-{}.bin", std::process::id()));
+        std::fs::File::create(&path).and_then(|mut f| f.write_all(&file)).expect("write test file");
+        let p = path.to_string_lossy().into_owned();
+        let mut l = VkLoader::new(&ctx).expect("loader");
+        l.load_bulk(&p, &[(start, nbytes)]).expect("bulk upload");
+        let w_bulk = l.weight_in_file(start, rows, cols, DType::Q5K).expect("bulk Q5_K view");
+        let w_up = l.weight_kquant(&[&file[start..start + nbytes]], rows, cols, DType::Q5K).expect("staged Q5_K");
+        let weights = l.finish().expect("finish");
+        let _ = std::fs::remove_file(&path);
+
+        let mut ops = VkOps::new(&ctx, weights).expect("ops");
+        for m in [1usize, 5usize] {
+            let x: Vec<f32> = (0..m * cols).map(|i| ((i * 23 % 101) as f32 - 50.0) * 0.03).collect();
+            let a = ops.arena_create();
+            let xb = ops.buffer(a, x.len()).unwrap();
+            let o1 = ops.buffer(a, m * rows).unwrap();
+            let o2 = ops.buffer(a, m * rows).unwrap();
+            ops.write(xb, &x).unwrap();
+            ops.matmul(xb, &w_bulk, None, o1, m, Act::None, 0.0);
+            ops.matmul(xb, &w_up, None, o2, m, Act::None, 0.0);
+            let mut r1 = vec![0.0f32; m * rows];
+            let mut r2 = vec![0.0f32; m * rows];
+            ops.read(o1, &mut r1).unwrap();
+            ops.read(o2, &mut r2).unwrap();
+            ops.arena_free(a);
+            assert!(r1.iter().zip(&r2).all(|(a, b)| a.to_bits() == b.to_bits()), "m={}", m);
         }
     }
 }

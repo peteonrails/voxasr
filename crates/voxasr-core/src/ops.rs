@@ -36,6 +36,8 @@ pub enum DType {
     Q8_0,
     /// ggml's Q4_K: super-blocks of 256 values in 144 bytes (see `kquant`).
     Q4K,
+    /// ggml's Q5_K: super-blocks of 256 values in 176 bytes (see `kquant`).
+    Q5K,
     /// ggml's Q6_K: super-blocks of 256 values in 210 bytes (see `kquant`).
     Q6K,
 }
@@ -43,7 +45,7 @@ pub enum DType {
 impl DType {
     /// ggml's K-quants, whose rows are super-blocks of 256 values.
     pub fn is_kquant(self) -> bool {
-        matches!(self, DType::Q4K | DType::Q6K)
+        matches!(self, DType::Q4K | DType::Q5K | DType::Q6K)
     }
 }
 
@@ -123,7 +125,7 @@ pub trait WeightSink {
     fn weight_q8_0(&mut self, _parts: &[&[u8]], _rows: usize, _cols: usize) -> Result<Weight, EngineError> {
         Err(EngineError::Unsupported(String::from("Q8_0 weights")))
     }
-    /// A Q4_K or Q6_K matrix given as the concatenation of `parts` (ggml
+    /// A Q4_K, Q5_K or Q6_K matrix given as the concatenation of `parts` (ggml
     /// super-blocks of 256 values per row). `cols` is a multiple of 256.
     fn weight_kquant(&mut self, _parts: &[&[u8]], _rows: usize, _cols: usize, dtype: DType) -> Result<Weight, EngineError> {
         Err(EngineError::Unsupported(format!("{:?} weights", dtype)))

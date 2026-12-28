@@ -62,7 +62,7 @@ impl HostRows {
     pub fn from_gguf(g: &Gguf, src: &dyn TensorSource, name: &str, rows: usize, cols: usize) -> Result<Self, String> {
         let i = g.expect(name, &[cols as u64, rows as u64])?;
         let dtype = g.tensors[i].dtype;
-        if !matches!(dtype, gguf::TYPE_F32 | gguf::TYPE_F16 | gguf::TYPE_Q8_0 | gguf::TYPE_Q4_K | gguf::TYPE_Q6_K) {
+        if !matches!(dtype, gguf::TYPE_F32 | gguf::TYPE_F16 | gguf::TYPE_Q8_0 | gguf::TYPE_Q4_K | gguf::TYPE_Q5_K | gguf::TYPE_Q6_K) {
             return Err(format!("{}: unsupported type", name));
         }
         Ok(HostRows { bytes: g.tensor_vec(src, i)?, dtype, cols })
@@ -94,14 +94,18 @@ impl HostRows {
                 }
             }
             _ => {
-                let bs = if self.dtype == gguf::TYPE_Q4_K { crate::kquant::Q4K_BLOCK } else { crate::kquant::Q6K_BLOCK };
+                let bs = match self.dtype {
+                    gguf::TYPE_Q4_K => crate::kquant::Q4K_BLOCK,
+                    gguf::TYPE_Q5_K => crate::kquant::Q5K_BLOCK,
+                    _ => crate::kquant::Q6K_BLOCK,
+                };
                 let row = &self.bytes[r * c / 256 * bs..(r + 1) * c / 256 * bs];
                 for (bi, blk) in row.chunks(bs).enumerate() {
                     let o = &mut out[bi * 256..(bi + 1) * 256];
-                    if self.dtype == gguf::TYPE_Q4_K {
-                        crate::kquant::dequant_q4k(blk, o);
-                    } else {
-                        crate::kquant::dequant_q6k(blk, o);
+                    match self.dtype {
+                        gguf::TYPE_Q4_K => crate::kquant::dequant_q4k(blk, o),
+                        gguf::TYPE_Q5_K => crate::kquant::dequant_q5k(blk, o),
+                        _ => crate::kquant::dequant_q6k(blk, o),
                     }
                 }
             }
@@ -265,7 +269,7 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     let embed = mat(g, src, ops, "dec.embed.token.weight", &[d64, v64], vocab_n, d)?;
     let ei = g.expect("dec.embed.token.weight", &[d64, v64])?;
     let et = g.tensors[ei].dtype;
-    if !matches!(et, gguf::TYPE_F32 | gguf::TYPE_F16 | gguf::TYPE_Q8_0 | gguf::TYPE_Q4_K | gguf::TYPE_Q6_K) {
+    if !matches!(et, gguf::TYPE_F32 | gguf::TYPE_F16 | gguf::TYPE_Q8_0 | gguf::TYPE_Q4_K | gguf::TYPE_Q5_K | gguf::TYPE_Q6_K) {
         return Err(String::from("dec.embed.token.weight: unsupported type"));
     }
     let embed_rows = HostRows { bytes: g.tensor_vec(src, ei)?, dtype: et, cols: d };

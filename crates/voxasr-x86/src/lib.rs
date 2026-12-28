@@ -192,4 +192,91 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn kquant_tiles_match_reference() {
+        use voxasr_core::kquant::{
+            pack_panel_q4k, pack_panel_q5k, pack_panel_q6k, quantize_rows_q8k, tile_q4k_rows, tile_q5k_rows, tile_q6k_rows, Q4K_BLOCK, Q4K_PANEL_BYTES, Q5K_BLOCK, Q5K_PANEL_BYTES, Q6K_BLOCK, Q6K_PANEL_BYTES, QK_K,
+        };
+        for ks in sets() {
+            for kind in 0..3 {
+                for &k in &[256usize, 1280] {
+                    let n = 11;
+                    let mut s = (k as u32 + kind as u32) * 31 + 7;
+                    let mut next = move || {
+                        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                        s >> 8
+                    };
+                    let mut bytes = Vec::new();
+                    for _ in 0..n * k / QK_K {
+                        match kind {
+                            2 => {
+                                for _ in 0..208 {
+                                    bytes.push((next() & 0xff) as u8);
+                                }
+                                bytes.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+                            }
+                            1 => {
+                                bytes.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+                                bytes.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+                                for _ in 0..172 {
+                                    bytes.push((next() & 0xff) as u8);
+                                }
+                            }
+                            _ => {
+                                bytes.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+                                bytes.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+                                for _ in 0..140 {
+                                    bytes.push((next() & 0xff) as u8);
+                                }
+                            }
+                        }
+                    }
+                    let bs = match kind {
+                        0 => Q4K_BLOCK,
+                        1 => Q5K_BLOCK,
+                        _ => Q6K_BLOCK,
+                    };
+                    assert_eq!(bytes.len(), n * k / QK_K * bs);
+                    let nb = k / QK_K;
+                    let plen = match kind {
+                        0 => Q4K_PANEL_BYTES,
+                        1 => Q5K_PANEL_BYTES,
+                        _ => Q6K_PANEL_BYTES,
+                    };
+                    let mut panel = vec![0u8; nb * plen];
+                    match kind {
+                        0 => pack_panel_q4k(&bytes, n, k, 0, &mut panel),
+                        1 => pack_panel_q5k(&bytes, n, k, 0, &mut panel),
+                        _ => pack_panel_q6k(&bytes, n, k, 0, &mut panel),
+                    }
+                    let r = ks.qk_rows;
+                    let mut x: Vec<f32> = (0..r * k).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+                    x[k / 2] = -30.0;
+                    let (mut xq, mut xd, mut xs) = (vec![0u8; nb * r * QK_K], vec![0.0f32; nb * r], vec![0i32; nb * r * 16]);
+                    quantize_rows_q8k(&x, r, k, r, 0, &mut xq, &mut xd, &mut xs);
+                    let y0: Vec<f32> = (0..r * PANEL).map(|_| ((next() % 2001) as f32 / 1000.0) - 1.0).collect();
+                    let mut got = y0.clone();
+                    let mut want = y0.clone();
+                    match kind {
+                        0 => {
+                            (ks.tile_q4k)(&xq, &xd, &xs, &panel, &mut got);
+                            tile_q4k_rows(r, &xq, &xd, &xs, &panel, &mut want);
+                        }
+                        1 => {
+                            (ks.tile_q5k)(&xq, &xd, &xs, &panel, &mut got);
+                            tile_q5k_rows(r, &xq, &xd, &xs, &panel, &mut want);
+                        }
+                        _ => {
+                            (ks.tile_q6k)(&xq, &xd, &xs, &panel, &mut got);
+                            tile_q6k_rows(r, &xq, &xd, &xs, &panel, &mut want);
+                        }
+                    }
+                    for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                        assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "{} kind={} k={} idx={}: {} vs {}", ks.name, kind, k, i, a, b);
+                    }
+                }
+            }
+        }
+    }
 }

@@ -416,13 +416,13 @@ impl Runtime {
                     Arch::KyutaiStt => name == "lm.text_emb.weight" || name.starts_with("lm.emb."),
                     _ => false,
                 };
-                // F16 and Q4_K tensors are used in place (Q8_0 is repacked).
+                // F16, Q4_K and Q5_K tensors are used in place (Q8_0 is repacked).
                 // Host-only embedding tables stay off VRAM.
                 let f16: Vec<(usize, usize)> = g
                     .tensors
                     .iter()
                     .filter(|t| !skip_host_emb(&t.name))
-                    .filter(|t| t.dtype == gguf::TYPE_F16 || t.dtype == gguf::TYPE_Q4_K)
+                    .filter(|t| t.dtype == gguf::TYPE_F16 || t.dtype == gguf::TYPE_Q4_K || t.dtype == gguf::TYPE_Q5_K)
                     .map(|t| (t.start, t.nbytes))
                     .collect();
                 loader.load_bulk(path, &f16).map_err(Error::Device)?;
@@ -568,6 +568,7 @@ fn type_name(t: u32) -> String {
         gguf::TYPE_F16 => String::from("F16"),
         gguf::TYPE_Q8_0 => String::from("Q8_0"),
         gguf::TYPE_Q4_K => String::from("Q4_K"),
+        gguf::TYPE_Q5_K => String::from("Q5_K"),
         gguf::TYPE_Q6_K => String::from("Q6_K"),
         _ => format!("type{}", t),
     }

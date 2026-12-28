@@ -70,13 +70,15 @@ pub struct KernelSet {
     /// `[k / 32][q8_rows]` scales. Per block, the integer dot product (exact)
     /// is scaled by `w_scale * xd` and added with one FMA.
     pub tile_q8: fn(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]),
-    /// Rows of activations per call of `tile_q4k` and `tile_q6k`.
+    /// Rows of activations per call of `tile_q4k`, `tile_q5k` and `tile_q6k`.
     pub qk_rows: usize,
     /// `y[qk_rows][16] +=` Q8_K activations times one Q4_K panel; the
     /// contract is `kquant::tile_q4k_rows` (exact integer sums, then two
     /// multiply-adds per super-block), so the sets differ only where the
     /// portable set's multiply-add is not fused.
     pub tile_q4k: fn(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]),
+    /// As `tile_q4k` for one Q5_K panel (`kquant::tile_q5k_rows`).
+    pub tile_q5k: fn(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]),
     /// As `tile_q4k` for one Q6_K panel (`kquant::tile_q6k_rows`).
     pub tile_q6k: fn(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]),
     pub dot: fn(a: &[f32], b: &[f32]) -> f32,
@@ -113,6 +115,7 @@ pub static PORTABLE: KernelSet = KernelSet {
     tile_q8: tile_q8_ref,
     qk_rows: 4,
     tile_q4k: tile_q4k_ref,
+    tile_q5k: tile_q5k_ref,
     tile_q6k: tile_q6k_ref,
     dot: dot_ref,
     axpy: axpy_ref,
@@ -406,6 +409,10 @@ fn tile_q8_ref(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
 
 fn tile_q4k_ref(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
     crate::kquant::tile_q4k_rows(4, xq, xd, xs, w, y)
+}
+
+fn tile_q5k_ref(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    crate::kquant::tile_q5k_rows(4, xq, xd, xs, w, y)
 }
 
 fn tile_q6k_ref(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {

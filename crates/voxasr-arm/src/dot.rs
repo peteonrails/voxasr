@@ -12,9 +12,9 @@
 use crate::neon::{i8x4, q4k_msum, qk_finish, qk_shapes, u8x4};
 use core::arch::aarch64::*;
 use voxasr_core::kernels::{KernelSet, PANEL, Q8_BLOCK_BYTES};
-use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
+use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q5K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
 
-pub(crate) static SET: KernelSet = KernelSet { name: "neon-dotprod", q8_rows: 4, tile_q8, qk_rows: 2, tile_q4k, tile_q6k, ..crate::neon::SET };
+pub(crate) static SET: KernelSet = KernelSet { name: "neon-dotprod", q8_rows: 4, tile_q8, qk_rows: 2, tile_q4k, tile_q5k, tile_q6k, ..crate::neon::SET };
 
 fn tile_q8(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
     assert!(w.len() % Q8_BLOCK_BYTES == 0, "tile_q8: shapes");
@@ -99,6 +99,56 @@ unsafe fn tile_q4k_k(xq: *const i8, xd: *const f32, xs: *const i32, w: *const u8
             vec!(1);
             vec!(2);
             vec!(3);
+            for q in 0..4 {
+                let sc = u8x4(blk.add(128 + j * 16 + 4 * q));
+                for r in 0..R {
+                    isum[r][q] = vmlaq_s32(isum[r][q], dot[r][q], sc);
+                }
+            }
+        }
+        for r in 0..R {
+            let m = q4k_msum(blk, xs.add((b * R + r) * 16));
+            qk_finish(blk, *xd.add(b * R + r), &isum[r], Some(&m), y.add(16 * r));
+        }
+    }
+}
+
+fn tile_q5k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    let nb = qk_shapes(xq, xd, xs, w, y, Q5K_PANEL_BYTES, 2);
+    unsafe { tile_q5k_k(xq.as_ptr() as *const i8, xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn tile_q5k_k(xq: *const i8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
+    const R: usize = 2;
+    for b in 0..nb {
+        let blk = w.add(b * Q5K_PANEL_BYTES);
+        let mut isum = [[vdupq_n_s32(0); 4]; R];
+        for j in 0..8 {
+            let mut xr = [[vdupq_n_s8(0); 2]; R];
+            for r in 0..R {
+                let p = xq.add((b * R + r) * QK_K + 32 * j);
+                xr[r] = [vld1q_s8(p), vld1q_s8(p.add(16))];
+            }
+            let mut dot = [[vdupq_n_s32(0); 4]; R];
+            macro_rules! vec {
+                ($v:literal, $h:literal, $l:literal) => {
+                    for q in 0..4 {
+                        let wv = vld1q_s8(blk.add(384 + (j * 8 + $v) * 64 + 16 * q) as *const i8);
+                        for r in 0..R {
+                            dot[r][q] = vdotq_laneq_s32::<$l>(dot[r][q], wv, xr[r][$h]);
+                        }
+                    }
+                };
+            }
+            vec!(0, 0, 0);
+            vec!(1, 0, 1);
+            vec!(2, 0, 2);
+            vec!(3, 0, 3);
+            vec!(4, 1, 0);
+            vec!(5, 1, 1);
+            vec!(6, 1, 2);
+            vec!(7, 1, 3);
             for q in 0..4 {
                 let sc = u8x4(blk.add(128 + j * 16 + 4 * q));
                 for r in 0..R {

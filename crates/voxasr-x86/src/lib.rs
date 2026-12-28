@@ -193,12 +193,21 @@ mod tests {
         }
     }
 
+    fn all_supported_sets() -> Vec<&'static KernelSet> {
+        let mut v = sets();
+        #[cfg(target_arch = "x86_64")]
+        if super::detect().avx512 {
+            v.push(&super::avx512::SET_NO_VNNI);
+        }
+        v
+    }
+
     #[test]
     fn kquant_tiles_match_reference() {
         use voxasr_core::kquant::{
             pack_panel_q4k, pack_panel_q5k, pack_panel_q6k, quantize_rows_q8k, tile_q4k_rows, tile_q5k_rows, tile_q6k_rows, Q4K_BLOCK, Q4K_PANEL_BYTES, Q5K_BLOCK, Q5K_PANEL_BYTES, Q6K_BLOCK, Q6K_PANEL_BYTES, QK_K,
         };
-        for ks in sets() {
+        for ks in all_supported_sets() {
             for kind in 0..3 {
                 for &k in &[256usize, 1280] {
                     let n = 11;
@@ -277,6 +286,172 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// SIMD `quantize_rows_q8` and `quantize_rows_q8k` match the portable
+    /// references bit for bit, including ties, negative max, zero blocks, and
+    /// padded tail rows (`r >= t`).
+    #[test]
+    fn simd_activation_quantizers_match_portable_bitwise() {
+        use voxasr_core::kernels::quantize_rows_q8 as q8_ref;
+        use voxasr_core::kquant::{quantize_rows_q8k as q8k_ref, QK_K};
+
+        let (t, k) = (15usize, 768usize);
+        let mut s = 0x1234_5678u32;
+        let mut next = move || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((s >> 8) as f32 / (1u32 << 24) as f32) * 4.0 - 2.0
+        };
+        let mut x: Vec<f32> = (0..t * k).map(|_| next()).collect();
+        // Zero super-block in row 1, blk 1.
+        x[k + QK_K..k + 2 * QK_K].fill(0.0);
+        // Tie between +3.5 and -3.5 in row 2, blk 0: first element wins.
+        x[2 * k + 17] = -3.5;
+        x[2 * k + 131] = 3.5;
+        // Tie between +3.5 first, -3.5 second in row 3, blk 0.
+        x[3 * k + 9] = 3.5;
+        x[3 * k + 200] = -3.5;
+
+        for ks in all_supported_sets() {
+            // Q8_0
+            for &rows in &[1usize, ks.q8_rows] {
+                let nb = k / 32;
+                let ntiles = (t + rows - 1) / rows;
+                for b in 0..ntiles {
+                    let (mut q0, mut d0) = (vec![0xa5u8; nb * rows * 32], vec![-1.0f32; nb * rows]);
+                    let (mut q1, mut d1) = (vec![0x5au8; nb * rows * 32], vec![2.0f32; nb * rows]);
+                    q8_ref(&x, t, k, rows, b, &mut q0, &mut d0);
+                    (ks.quantize_rows_q8)(&x, t, k, rows, b, &mut q1, &mut d1);
+                    assert_eq!(q0, q1, "{} quantize_rows_q8 q rows={} b={}", ks.name, rows, b);
+                    assert!(d0.iter().zip(&d1).all(|(a, c)| a.to_bits() == c.to_bits()), "{} quantize_rows_q8 d rows={} b={}", ks.name, rows, b);
+                }
+            }
+            // Q8_K
+            for &rows in &[1usize, ks.qk_rows] {
+                let nb = k / QK_K;
+                let ntiles = (t + rows - 1) / rows;
+                for b in 0..ntiles {
+                    let (mut q0, mut d0, mut s0) = (vec![0xa5u8; nb * rows * QK_K], vec![-1.0f32; nb * rows], vec![-7i32; nb * rows * 16]);
+                    let (mut q1, mut d1, mut s1) = (vec![0x5au8; nb * rows * QK_K], vec![2.0f32; nb * rows], vec![9i32; nb * rows * 16]);
+                    q8k_ref(&x, t, k, rows, b, &mut q0, &mut d0, &mut s0);
+                    (ks.quantize_rows_q8k)(&x, t, k, rows, b, &mut q1, &mut d1, &mut s1);
+                    assert_eq!(q0, q1, "{} quantize_rows_q8k q rows={} b={}", ks.name, rows, b);
+                    assert_eq!(s0, s1, "{} quantize_rows_q8k s rows={} b={}", ks.name, rows, b);
+                    assert!(d0.iter().zip(&d1).all(|(a, c)| a.to_bits() == c.to_bits()), "{} quantize_rows_q8k d rows={} b={}", ks.name, rows, b);
+                }
+            }
+        }
+    }
+
+    /// K-quant and Q8_0 multi-row tiles and 4-panel `matvec4` kernels agree
+    /// with the portable reference across all supported x86 kernel sets.
+    #[test]
+    fn kquant_and_q8_tiles_and_matvecs_match_portable() {
+        use voxasr_core::kernels::{pack_panel_q8, quantize_rows_q8, Q8_BLOCK_BYTES};
+        use voxasr_core::kquant::{
+            pack_panel_q4k, pack_panel_q5k, pack_panel_q6k, quantize_rows_q8k, tile_q4k_rows, tile_q5k_rows, tile_q6k_rows, Q4K_BLOCK, Q4K_PANEL_BYTES, Q5K_BLOCK, Q5K_PANEL_BYTES, Q6K_BLOCK, Q6K_PANEL_BYTES, QK_K,
+        };
+
+        let (n, k) = (64usize, 768usize);
+        let mut s = 0x9e37_79b9u32;
+        let mut next = move || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            s >> 8
+        };
+        let nb_k = k / QK_K;
+        let nb_8 = k / 32;
+        let mut q4_raw = Vec::with_capacity(n * nb_k * Q4K_BLOCK);
+        let mut q5_raw = Vec::with_capacity(n * nb_k * Q5K_BLOCK);
+        let mut q6_raw = Vec::with_capacity(n * nb_k * Q6K_BLOCK);
+        let mut q8_raw = Vec::with_capacity(n * nb_8 * 34);
+        for _ in 0..n * nb_k {
+            q4_raw.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+            q4_raw.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+            for _ in 0..140 {
+                q4_raw.push((next() & 0xff) as u8);
+            }
+            q5_raw.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+            q5_raw.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5).to_le_bytes());
+            for _ in 0..172 {
+                q5_raw.push((next() & 0xff) as u8);
+            }
+            for _ in 0..208 {
+                q6_raw.push((next() & 0xff) as u8);
+            }
+            q6_raw.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+        }
+        for _ in 0..n * nb_8 {
+            q8_raw.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
+            for _ in 0..32 {
+                q8_raw.push((next() & 0xff) as u8);
+            }
+        }
+        let mut w4 = vec![0u8; 4 * nb_k * Q4K_PANEL_BYTES];
+        let mut w5 = vec![0u8; 4 * nb_k * Q5K_PANEL_BYTES];
+        let mut w6 = vec![0u8; 4 * nb_k * Q6K_PANEL_BYTES];
+        let mut w8 = vec![0u8; 4 * nb_8 * Q8_BLOCK_BYTES];
+        for p in 0..4 {
+            pack_panel_q4k(&q4_raw, n, k, p, &mut w4[p * nb_k * Q4K_PANEL_BYTES..(p + 1) * nb_k * Q4K_PANEL_BYTES]);
+            pack_panel_q5k(&q5_raw, n, k, p, &mut w5[p * nb_k * Q5K_PANEL_BYTES..(p + 1) * nb_k * Q5K_PANEL_BYTES]);
+            pack_panel_q6k(&q6_raw, n, k, p, &mut w6[p * nb_k * Q6K_PANEL_BYTES..(p + 1) * nb_k * Q6K_PANEL_BYTES]);
+            pack_panel_q8(&q8_raw, n, k, p, &mut w8[p * nb_8 * Q8_BLOCK_BYTES..(p + 1) * nb_8 * Q8_BLOCK_BYTES]);
+        }
+        let max_rows = 12usize;
+        let x: Vec<f32> = (0..max_rows * k).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+
+        // Reference matvec4 outputs from PORTABLE.
+        let (mut xq1_k, mut xd1_k, mut xs1_k) = (vec![0u8; nb_k * QK_K], vec![0.0f32; nb_k], vec![0i32; nb_k * 16]);
+        quantize_rows_q8k(&x, 1, k, 1, 0, &mut xq1_k, &mut xd1_k, &mut xs1_k);
+        let (mut xq1_8, mut xd1_8) = (vec![0u8; nb_8 * 32], vec![0.0f32; nb_8]);
+        quantize_rows_q8(&x, 1, k, 1, 0, &mut xq1_8, &mut xd1_8);
+        let (mut ref_mv4, mut ref_mv5, mut ref_mv6, mut ref_mv8) = (vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64]);
+        (PORTABLE.matvec4_q4k)(&xq1_k, &xd1_k, &xs1_k, &w4, &mut ref_mv4);
+        (PORTABLE.matvec4_q5k)(&xq1_k, &xd1_k, &xs1_k, &w5, &mut ref_mv5);
+        (PORTABLE.matvec4_q6k)(&xq1_k, &xd1_k, &xs1_k, &w6, &mut ref_mv6);
+        (PORTABLE.matvec4_q8)(&xq1_8, &xd1_8, &w8, &mut ref_mv8);
+
+        let close = |a: &[f32], b: &[f32]| -> bool {
+            a.iter().zip(b).all(|(&p, &q)| (p - q).abs() <= 1e-5 * (1.0 + p.abs().max(q.abs())))
+        };
+
+        for ks in all_supported_sets() {
+            // matvec4_q4k, matvec4_q5k, matvec4_q6k, matvec4_q8
+            let (mut got4, mut got5, mut got6, mut got8) = (vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64]);
+            (ks.matvec4_q4k)(&xq1_k, &xd1_k, &xs1_k, &w4, &mut got4);
+            (ks.matvec4_q5k)(&xq1_k, &xd1_k, &xs1_k, &w5, &mut got5);
+            (ks.matvec4_q6k)(&xq1_k, &xd1_k, &xs1_k, &w6, &mut got6);
+            (ks.matvec4_q8)(&xq1_8, &xd1_8, &w8, &mut got8);
+            assert!(close(&got4, &ref_mv4), "{} matvec4_q4k mismatch", ks.name);
+            assert!(close(&got5, &ref_mv5), "{} matvec4_q5k mismatch", ks.name);
+            assert!(close(&got6, &ref_mv6), "{} matvec4_q6k mismatch", ks.name);
+            assert!(close(&got8, &ref_mv8), "{} matvec4_q8 mismatch", ks.name);
+
+            // tile_q4k, tile_q5k and tile_q6k with non-zero initial accumulator
+            let r = ks.qk_rows;
+            let (mut xq, mut xd, mut xs) = (vec![0u8; nb_k * r * QK_K], vec![0.0f32; nb_k * r], vec![0i32; nb_k * r * 16]);
+            (ks.quantize_rows_q8k)(&x, r, k, r, 0, &mut xq, &mut xd, &mut xs);
+            let init: Vec<f32> = (0..r * PANEL).map(|i| (i as f32) * 0.03 - 1.5).collect();
+            let (mut y4_got, mut y4_ref) = (init.clone(), init.clone());
+            let (mut y5_got, mut y5_ref) = (init.clone(), init.clone());
+            let (mut y6_got, mut y6_ref) = (init.clone(), init.clone());
+            (ks.tile_q4k)(&xq, &xd, &xs, &w4[..nb_k * Q4K_PANEL_BYTES], &mut y4_got);
+            tile_q4k_rows(r, &xq, &xd, &xs, &w4[..nb_k * Q4K_PANEL_BYTES], &mut y4_ref);
+            assert!(close(&y4_got, &y4_ref), "{} tile_q4k mismatch", ks.name);
+            (ks.tile_q5k)(&xq, &xd, &xs, &w5[..nb_k * Q5K_PANEL_BYTES], &mut y5_got);
+            tile_q5k_rows(r, &xq, &xd, &xs, &w5[..nb_k * Q5K_PANEL_BYTES], &mut y5_ref);
+            assert!(close(&y5_got, &y5_ref), "{} tile_q5k mismatch", ks.name);
+            (ks.tile_q6k)(&xq, &xd, &xs, &w6[..nb_k * Q6K_PANEL_BYTES], &mut y6_got);
+            tile_q6k_rows(r, &xq, &xd, &xs, &w6[..nb_k * Q6K_PANEL_BYTES], &mut y6_ref);
+            assert!(close(&y6_got, &y6_ref), "{} tile_q6k mismatch", ks.name);
+
+            // tile_q8: row 0 matches matvec4_q8 panel 0 when starting from zero
+            let r8 = ks.q8_rows;
+            let (mut xq8, mut xd8) = (vec![0u8; nb_8 * r8 * 32], vec![0.0f32; nb_8 * r8]);
+            (ks.quantize_rows_q8)(&x, r8, k, r8, 0, &mut xq8, &mut xd8);
+            let mut y8_got = vec![0.0f32; r8 * PANEL];
+            (ks.tile_q8)(&xq8, &xd8, &w8[..nb_8 * Q8_BLOCK_BYTES], &mut y8_got);
+            assert!(close(&y8_got[..PANEL], &ref_mv8[..PANEL]), "{} tile_q8 row 0 mismatch", ks.name);
         }
     }
 }

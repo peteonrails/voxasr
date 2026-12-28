@@ -70,6 +70,11 @@ pub struct KernelSet {
     /// `[k / 32][q8_rows]` scales. Per block, the integer dot product (exact)
     /// is scaled by `w_scale * xd` and added with one FMA.
     pub tile_q8: fn(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]),
+    /// One Q8_0-quantized row times four consecutive Q8 panels: `y[64] =`.
+    pub matvec4_q8: fn(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]),
+    /// Quantize rows `b * rows ..` of `x` (`[t][k]`) into Q8_0 activations
+    /// (same contract as `kernels::quantize_rows_q8`).
+    pub quantize_rows_q8: fn(x: &[f32], t: usize, k: usize, rows: usize, b: usize, q: &mut [u8], d: &mut [f32]),
     /// Rows of activations per call of `tile_q4k`, `tile_q5k` and `tile_q6k`.
     pub qk_rows: usize,
     /// `y[qk_rows][16] +=` Q8_K activations times one Q4_K panel; the
@@ -81,6 +86,15 @@ pub struct KernelSet {
     pub tile_q5k: fn(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]),
     /// As `tile_q4k` for one Q6_K panel (`kquant::tile_q6k_rows`).
     pub tile_q6k: fn(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]),
+    /// One Q8_K-quantized row times four consecutive Q4_K panels: `y[64] =`.
+    pub matvec4_q4k: fn(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]),
+    /// One Q8_K-quantized row times four consecutive Q5_K panels: `y[64] =`.
+    pub matvec4_q5k: fn(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]),
+    /// One Q8_K-quantized row times four consecutive Q6_K panels: `y[64] =`.
+    pub matvec4_q6k: fn(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]),
+    /// Quantize rows `b * rows ..` of `x` (`[t][k]`) into Q8_K activations
+    /// (same contract as `kquant::quantize_rows_q8k`).
+    pub quantize_rows_q8k: fn(x: &[f32], t: usize, k: usize, rows: usize, b: usize, q: &mut [u8], d: &mut [f32], s: &mut [i32]),
     pub dot: fn(a: &[f32], b: &[f32]) -> f32,
     /// `y += a * x`.
     pub axpy: fn(a: f32, x: &[f32], y: &mut [f32]),
@@ -113,10 +127,16 @@ pub static PORTABLE: KernelSet = KernelSet {
     widen: widen_ref,
     q8_rows: 4,
     tile_q8: tile_q8_ref,
+    matvec4_q8: matvec4_q8_ref,
+    quantize_rows_q8,
     qk_rows: 4,
     tile_q4k: tile_q4k_ref,
     tile_q5k: tile_q5k_ref,
     tile_q6k: tile_q6k_ref,
+    matvec4_q4k: matvec4_q4k_ref,
+    matvec4_q5k: matvec4_q5k_ref,
+    matvec4_q6k: matvec4_q6k_ref,
+    quantize_rows_q8k: crate::kquant::quantize_rows_q8k,
     dot: dot_ref,
     axpy: axpy_ref,
     epilogue: epilogue_ref,
@@ -417,6 +437,70 @@ fn tile_q5k_ref(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
 
 fn tile_q6k_ref(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
     crate::kquant::tile_q6k_rows(4, xq, xd, xs, w, y)
+}
+
+fn matvec4_q8_ref(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
+    assert!(w.len() % (4 * Q8_BLOCK_BYTES) == 0, "matvec4_q8: shapes");
+    let nb = w.len() / (4 * Q8_BLOCK_BYTES);
+    assert!(xq.len() == nb * 32 && xd.len() == nb && y.len() == 4 * PANEL, "matvec4_q8: shapes");
+    let plen = nb * Q8_BLOCK_BYTES;
+    y.fill(0.0);
+    for p in 0..4 {
+        let pw = &w[p * plen..(p + 1) * plen];
+        let py = &mut y[p * PANEL..(p + 1) * PANEL];
+        for b in 0..nb {
+            let blk = &pw[b * Q8_BLOCK_BYTES..(b + 1) * Q8_BLOCK_BYTES];
+            let xr = &xq[b * 32..(b + 1) * 32];
+            let xdb = xd[b];
+            for l in 0..PANEL {
+                let mut s: i32 = 0;
+                for g in 0..8 {
+                    for e in 0..4 {
+                        let wv = blk[128 + (g * PANEL + l) * 4 + e] as i8 as i32;
+                        s += (xr[g * 4 + e] as i8 as i32) * wv;
+                    }
+                }
+                let sc = f32::from_le_bytes([blk[4 * l], blk[4 * l + 1], blk[4 * l + 2], blk[4 * l + 3]]);
+                py[l] = v8::fmadd(s as f32, sc * xdb, py[l]);
+            }
+        }
+    }
+}
+
+fn matvec4_q4k_ref(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    use crate::kquant::Q4K_PANEL_BYTES;
+    assert!(w.len() % (4 * Q4K_PANEL_BYTES) == 0, "matvec4_q4k: shapes");
+    let nb = w.len() / (4 * Q4K_PANEL_BYTES);
+    let plen = nb * Q4K_PANEL_BYTES;
+    assert!(y.len() == 4 * PANEL, "matvec4_q4k: shapes");
+    y.fill(0.0);
+    for p in 0..4 {
+        crate::kquant::tile_q4k_rows(1, xq, xd, xs, &w[p * plen..(p + 1) * plen], &mut y[p * PANEL..(p + 1) * PANEL]);
+    }
+}
+
+fn matvec4_q5k_ref(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    use crate::kquant::Q5K_PANEL_BYTES;
+    assert!(w.len() % (4 * Q5K_PANEL_BYTES) == 0, "matvec4_q5k: shapes");
+    let nb = w.len() / (4 * Q5K_PANEL_BYTES);
+    let plen = nb * Q5K_PANEL_BYTES;
+    assert!(y.len() == 4 * PANEL, "matvec4_q5k: shapes");
+    y.fill(0.0);
+    for p in 0..4 {
+        crate::kquant::tile_q5k_rows(1, xq, xd, xs, &w[p * plen..(p + 1) * plen], &mut y[p * PANEL..(p + 1) * PANEL]);
+    }
+}
+
+fn matvec4_q6k_ref(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
+    use crate::kquant::Q6K_PANEL_BYTES;
+    assert!(w.len() % (4 * Q6K_PANEL_BYTES) == 0, "matvec4_q6k: shapes");
+    let nb = w.len() / (4 * Q6K_PANEL_BYTES);
+    let plen = nb * Q6K_PANEL_BYTES;
+    assert!(y.len() == 4 * PANEL, "matvec4_q6k: shapes");
+    y.fill(0.0);
+    for p in 0..4 {
+        crate::kquant::tile_q6k_rows(1, xq, xd, xs, &w[p * plen..(p + 1) * plen], &mut y[p * PANEL..(p + 1) * PANEL]);
+    }
 }
 
 fn dot_ref(a: &[f32], b: &[f32]) -> f32 {

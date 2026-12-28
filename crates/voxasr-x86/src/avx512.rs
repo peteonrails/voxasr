@@ -28,16 +28,18 @@ pub(crate) static SET: KernelSet = KernelSet {
     widen,
     q8_rows: 12,
     tile_q8,
-    matvec4_q8,
+    matvec4_q8: crate::matvec_q::avx512_matvec4_q8,
     quantize_rows_q8,
     qk_rows: 12,
     tile_q4k,
     tile_q5k,
     tile_q6k,
-    matvec4_q4k,
+    matvec4_q4k: crate::matvec_q::avx512_matvec4_q4k,
     matvec4_q5k,
-    matvec4_q6k,
+    matvec4_q6k: crate::matvec_q::avx512_matvec4_q6k,
     quantize_rows_q8k,
+    quantize_row_q8k: Some(crate::matvec_q::avx512_quantize_row_q8k),
+    mha_row_fast: Some(crate::matvec_q::avx512_mha_row),
     dot,
     axpy,
     epilogue,
@@ -49,7 +51,7 @@ pub(crate) static SET: KernelSet = KernelSet {
 };
 
 /// The VNNI-less variant uses AVX2 integer tiles/matvecs while keeping
-/// AVX-512 for f32/f16, element-wise ops, and activation quantization.
+/// AVX-512 for f32/f16, element-wise ops, MHA, and activation quantization.
 pub(crate) static SET_NO_VNNI: KernelSet = KernelSet {
     name: "avx512",
     q8_rows: 4,
@@ -287,20 +289,6 @@ unsafe fn xor_bcst_off<const OFF: usize>(flip: __m512i, base: *const u8) -> __m5
     out
 }
 
-/// Inline `vpdpwssd` wrapper (multiply signed i16 pairs and accumulate i32).
-#[inline(always)]
-#[target_feature(enable = "avx512f,avx512vnni")]
-unsafe fn dpwssd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
-    std::arch::asm!(
-        "vpdpwssd {acc}, {a}, {b}",
-        acc = inout(zmm_reg) acc,
-        a = in(zmm_reg) a,
-        b = in(zmm_reg) b,
-        options(pure, nomem, nostack),
-    );
-    acc
-}
-
 /// Inline `vpdpwssd` with EVEX `{1to16}` 32-bit broadcast memory operand.
 #[inline(always)]
 #[target_feature(enable = "avx512f,avx512vnni")]
@@ -354,48 +342,6 @@ unsafe fn tile_q8_12_k(xq: *const u8, xd: *const f32, w: *const u8, nb: usize, y
     }
     for j in 0..R {
         _mm512_storeu_ps(y.add(16 * j), accf[j]);
-    }
-}
-
-fn matvec4_q8(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
-    assert!(w.len() % (4 * Q8_BLOCK_BYTES) == 0, "matvec4_q8: shapes");
-    let nb = w.len() / (4 * Q8_BLOCK_BYTES);
-    assert!(xq.len() == nb * 32 && xd.len() == nb && y.len() == 4 * PANEL, "matvec4_q8: shapes");
-    unsafe { matvec4_q8_k(xq.as_ptr(), xd.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,avx2")]
-unsafe fn matvec4_q8_k(xq: *const u8, xd: *const f32, w: *const u8, nb: usize, y: *mut f32) {
-    let plen = nb * Q8_BLOCK_BYTES;
-    let flip = _mm512_set1_epi8(-128);
-    let mut accf = [_mm512_setzero_ps(); 4];
-    for b in 0..nb {
-        let blks = [
-            w.add(b * Q8_BLOCK_BYTES),
-            w.add(plen + b * Q8_BLOCK_BYTES),
-            w.add(2 * plen + b * Q8_BLOCK_BYTES),
-            w.add(3 * plen + b * Q8_BLOCK_BYTES),
-        ];
-        let mut acc = [_mm512_setzero_si512(); 4];
-        let x_b = xq.add(b * 32);
-        for g in 0..8 {
-            let xb = xor_bcst_off::<0>(flip, x_b.add(g * 4));
-            let off = 128 + g * 64;
-            for p in 0..4 {
-                let wv = _mm512_loadu_si512(blks[p].add(off) as *const __m512i);
-                acc[p] = dpbusd_epi32(acc[p], xb, wv);
-            }
-        }
-        let xdb = _mm512_set1_ps(*xd.add(b));
-        for p in 0..4 {
-            let sc = _mm512_loadu_ps(blks[p] as *const f32);
-            let corr = _mm512_loadu_si512(blks[p].add(64) as *const __m512i);
-            let s = _mm512_cvtepi32_ps(_mm512_sub_epi32(acc[p], corr));
-            accf[p] = _mm512_fmadd_ps(s, _mm512_mul_ps(sc, xdb), accf[p]);
-        }
-    }
-    for p in 0..4 {
-        _mm512_storeu_ps(y.add(16 * p), accf[p]);
     }
 }
 
@@ -791,83 +737,6 @@ unsafe fn matvec4_q5k_k(xq: *const u8, xd: *const f32, xs: *const i32, w: *const
     }
 }
 
-fn matvec4_q4k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
-    assert!(w.len() % (4 * Q4K_PANEL_BYTES) == 0, "matvec4_q4k: shapes");
-    let nb = w.len() / (4 * Q4K_PANEL_BYTES);
-    assert!(xq.len() == nb * QK_K && xd.len() == nb && xs.len() == nb * 16 && y.len() == 4 * PANEL, "matvec4_q4k: shapes");
-    unsafe { matvec4_q4k_k(xq.as_ptr(), xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,avx2")]
-unsafe fn matvec4_q4k_k(xq: *const u8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
-    let plen = nb * Q4K_PANEL_BYTES;
-    let m4 = _mm512_set1_epi8(0x0f);
-    let sign = _mm512_set1_ps(-0.0);
-    let mut accf = [_mm512_setzero_ps(); 4];
-    for b in 0..nb {
-        let blks = [
-            w.add(b * Q4K_PANEL_BYTES),
-            w.add(plen + b * Q4K_PANEL_BYTES),
-            w.add(2 * plen + b * Q4K_PANEL_BYTES),
-            w.add(3 * plen + b * Q4K_PANEL_BYTES),
-        ];
-        if b + 1 < nb {
-            for p in 0..4 {
-                _mm_prefetch::<_MM_HINT_T0>(blks[p].add(Q4K_PANEL_BYTES) as *const i8);
-                _mm_prefetch::<_MM_HINT_T0>(blks[p].add(Q4K_PANEL_BYTES + 384) as *const i8);
-            }
-        }
-        let mut isum = [_mm512_setzero_si512(); 4];
-        let x_b = xq.add(b * QK_K);
-        for j in 0..8 {
-            let mut dot = [_mm512_setzero_si512(); 4];
-            let x_j = x_b.add(32 * j);
-            for v in 0..4 {
-                let off = 384 + (j * 4 + v) * 64;
-                let xv = x_j.add(4 * v);
-                for p in 0..4 {
-                    let wv = _mm512_loadu_si512(blks[p].add(off) as *const __m512i);
-                    let lo = _mm512_and_si512(wv, m4);
-                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(wv), m4);
-                    dot[p] = dpbusd_bcst_off::<0>(dot[p], lo, xv);
-                    dot[p] = dpbusd_bcst_off::<16>(dot[p], hi, xv);
-                }
-            }
-            for p in 0..4 {
-                let sc = _mm512_cvtepu8_epi32(_mm_loadu_si128(blks[p].add(128 + j * 16) as *const __m128i));
-                isum[p] = _mm512_add_epi32(isum[p], _mm512_mullo_epi32(dot[p], sc));
-            }
-        }
-        let s = xs.add(b * 16);
-        let mut msum = [_mm512_setzero_si512(); 4];
-        for jp in 0..4 {
-            let s0 = (*s.add(4 * jp) + *s.add(4 * jp + 1)) as i16 as u16 as u32;
-            let s1 = (*s.add(4 * jp + 2) + *s.add(4 * jp + 3)) as i16 as u16 as u32;
-            let pair = _mm512_set1_epi32((s0 | (s1 << 16)) as i32);
-            for p in 0..4 {
-                let m0 = _mm_loadu_si128(blks[p].add(256 + (2 * jp) * 16) as *const __m128i);
-                let m1 = _mm_loadu_si128(blks[p].add(256 + (2 * jp + 1) * 16) as *const __m128i);
-                let lo = _mm_unpacklo_epi8(m0, m1);
-                let hi = _mm_unpackhi_epi8(m0, m1);
-                let m01 = _mm512_cvtepu8_epi16(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi));
-                msum[p] = dpwssd_epi32(msum[p], m01, pair);
-            }
-        }
-        let xdb = _mm512_set1_ps(*xd.add(b));
-        for p in 0..4 {
-            let dv = _mm512_loadu_ps(blks[p] as *const f32);
-            let mv = _mm512_loadu_ps(blks[p].add(64) as *const f32);
-            let dl = _mm512_mul_ps(dv, xdb);
-            let ml = _mm512_xor_ps(_mm512_mul_ps(mv, xdb), sign);
-            accf[p] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(isum[p]), dl, accf[p]);
-            accf[p] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(msum[p]), ml, accf[p]);
-        }
-    }
-    for p in 0..4 {
-        _mm512_storeu_ps(y.add(16 * p), accf[p]);
-    }
-}
-
 fn tile_q6k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
     let nb = qk_shapes(xq, xd, xs, w, y, Q6K_PANEL_BYTES, 12);
     unsafe { tile_q6k_12_k(xq.as_ptr(), xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
@@ -914,60 +783,6 @@ unsafe fn tile_q6k_12_k(xq: *const u8, xd: *const f32, xs: *const i32, w: *const
             let acc = _mm512_loadu_ps(y.add(16 * r));
             _mm512_storeu_ps(y.add(16 * r), _mm512_fmadd_ps(_mm512_cvtepi32_ps(isum[r]), dl, acc));
         }
-    }
-}
-
-fn matvec4_q6k(xq: &[u8], xd: &[f32], xs: &[i32], w: &[u8], y: &mut [f32]) {
-    assert!(w.len() % (4 * Q6K_PANEL_BYTES) == 0, "matvec4_q6k: shapes");
-    let nb = w.len() / (4 * Q6K_PANEL_BYTES);
-    assert!(xq.len() == nb * QK_K && xd.len() == nb && xs.len() == nb * 16 && y.len() == 4 * PANEL, "matvec4_q6k: shapes");
-    unsafe { matvec4_q6k_k(xq.as_ptr(), xd.as_ptr(), xs.as_ptr(), w.as_ptr(), nb, y.as_mut_ptr()) }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,avx2")]
-unsafe fn matvec4_q6k_k(xq: *const u8, xd: *const f32, xs: *const i32, w: *const u8, nb: usize, y: *mut f32) {
-    let plen = nb * Q6K_PANEL_BYTES;
-    let mut accf = [_mm512_setzero_ps(); 4];
-    for b in 0..nb {
-        let blks = [
-            w.add(b * Q6K_PANEL_BYTES),
-            w.add(plen + b * Q6K_PANEL_BYTES),
-            w.add(2 * plen + b * Q6K_PANEL_BYTES),
-            w.add(3 * plen + b * Q6K_PANEL_BYTES),
-        ];
-        if b + 1 < nb {
-            for p in 0..4 {
-                _mm_prefetch::<_MM_HINT_T0>(blks[p].add(Q6K_PANEL_BYTES) as *const i8);
-                _mm_prefetch::<_MM_HINT_T0>(blks[p].add(Q6K_PANEL_BYTES + 320) as *const i8);
-            }
-        }
-        let mut isum = [_mm512_setzero_si512(); 4];
-        let x_b = xq.add(b * QK_K);
-        for j in 0..16 {
-            let mut dot = [_mm512_setzero_si512(); 4];
-            let x_j = x_b.add(16 * j);
-            for v in 0..4 {
-                let xv = x_j.add(4 * v);
-                let off = 320 + (j * 4 + v) * 64;
-                for p in 0..4 {
-                    let wv = _mm512_loadu_si512(blks[p].add(off) as *const __m512i);
-                    dot[p] = dpbusd_bcst_off::<0>(dot[p], wv, xv);
-                }
-            }
-            let off = _mm512_set1_epi32(32 * *xs.add(b * 16 + j));
-            for p in 0..4 {
-                let sc = _mm512_cvtepi8_epi32(_mm_loadu_si128(blks[p].add(64 + j * 16) as *const __m128i));
-                isum[p] = _mm512_add_epi32(isum[p], _mm512_mullo_epi32(_mm512_sub_epi32(dot[p], off), sc));
-            }
-        }
-        let xdb = _mm512_set1_ps(*xd.add(b));
-        for p in 0..4 {
-            let dv = _mm512_loadu_ps(blks[p] as *const f32);
-            accf[p] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(isum[p]), _mm512_mul_ps(dv, xdb), accf[p]);
-        }
-    }
-    for p in 0..4 {
-        _mm512_storeu_ps(y.add(16 * p), accf[p]);
     }
 }
 

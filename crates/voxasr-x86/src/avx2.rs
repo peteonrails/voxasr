@@ -36,6 +36,8 @@ pub(crate) static SET: KernelSet = KernelSet {
     matvec4_q5k,
     matvec4_q6k,
     quantize_rows_q8k,
+    quantize_row_q8k: None,
+    mha_row_fast: None,
     dot,
     axpy,
     epilogue,

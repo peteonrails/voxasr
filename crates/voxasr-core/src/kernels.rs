@@ -95,6 +95,11 @@ pub struct KernelSet {
     /// Quantize rows `b * rows ..` of `x` (`[t][k]`) into Q8_K activations
     /// (same contract as `kquant::quantize_rows_q8k`).
     pub quantize_rows_q8k: fn(x: &[f32], t: usize, k: usize, rows: usize, b: usize, q: &mut [u8], d: &mut [f32], s: &mut [i32]),
+    /// Optional SIMD single-row Q8_K quantizer matching `kquant::quantize_row_q8k`.
+    pub quantize_row_q8k: Option<fn(x: &[f32], q: &mut [u8], d: &mut [f32], s: &mut [i32])>,
+    /// Optional fused single-head attention row kernel (keeps q and out in
+    /// vector registers across all `0..hi` keys in exact order).
+    pub mha_row_fast: Option<fn(q: &[f32], k: &[f32], v: &[f32], stride: usize, off: usize, hi: usize, exp_sum: fn(&mut [f32], f32) -> f32, out: &mut [f32]) -> bool>,
     pub dot: fn(a: &[f32], b: &[f32]) -> f32,
     /// `y += a * x`.
     pub axpy: fn(a: f32, x: &[f32], y: &mut [f32]),
@@ -137,6 +142,8 @@ pub static PORTABLE: KernelSet = KernelSet {
     matvec4_q5k: matvec4_q5k_ref,
     matvec4_q6k: matvec4_q6k_ref,
     quantize_rows_q8k: crate::kquant::quantize_rows_q8k,
+    quantize_row_q8k: None,
+    mha_row_fast: None,
     dot: dot_ref,
     axpy: axpy_ref,
     epilogue: epilogue_ref,
@@ -444,10 +451,9 @@ fn matvec4_q8_ref(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
     let nb = w.len() / (4 * Q8_BLOCK_BYTES);
     assert!(xq.len() == nb * 32 && xd.len() == nb && y.len() == 4 * PANEL, "matvec4_q8: shapes");
     let plen = nb * Q8_BLOCK_BYTES;
-    y.fill(0.0);
     for p in 0..4 {
         let pw = &w[p * plen..(p + 1) * plen];
-        let py = &mut y[p * PANEL..(p + 1) * PANEL];
+        let mut acc = [0.0f32; PANEL];
         for b in 0..nb {
             let blk = &pw[b * Q8_BLOCK_BYTES..(b + 1) * Q8_BLOCK_BYTES];
             let xr = &xq[b * 32..(b + 1) * 32];
@@ -461,9 +467,10 @@ fn matvec4_q8_ref(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
                     }
                 }
                 let sc = f32::from_le_bytes([blk[4 * l], blk[4 * l + 1], blk[4 * l + 2], blk[4 * l + 3]]);
-                py[l] = v8::fmadd(s as f32, sc * xdb, py[l]);
+                acc[l] = v8::fmadd(s as f32, sc * xdb, acc[l]);
             }
         }
+        y[p * PANEL..(p + 1) * PANEL].copy_from_slice(&acc);
     }
 }
 
@@ -780,6 +787,29 @@ pub fn quantize_rows_q8(x: &[f32], t: usize, k: usize, rows: usize, b: usize, q:
             }
             d[blk * rows + j] = f16_to_f32(f32_to_f16(dd));
         }
+    }
+}
+
+/// One row of `x` (`k` values, a multiple of 32) quantized to Q8_0.
+pub fn quantize_row_q8(x: &[f32], q: &mut [u8], d: &mut [f32]) {
+    let nb = x.len() / 32;
+    for blk in 0..nb {
+        let src = &x[blk * 32..blk * 32 + 32];
+        let qo = &mut q[blk * 32..blk * 32 + 32];
+        let mut amax = 0.0f32;
+        for &v in src {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let dd = amax / 127.0;
+        let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
+        for i in 0..32 {
+            let v = (src[i] * id).round_ties_even() as i32;
+            qo[i] = v.clamp(-127, 127) as i8 as u8;
+        }
+        d[blk] = f16_to_f32(f32_to_f16(dd));
     }
 }
 

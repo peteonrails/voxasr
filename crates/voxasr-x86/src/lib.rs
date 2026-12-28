@@ -14,6 +14,8 @@
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
+#[cfg(target_arch = "x86_64")]
+mod matvec_q;
 
 use voxasr_core::kernels::KernelSet;
 
@@ -344,13 +346,14 @@ mod tests {
         }
     }
 
-    /// K-quant and Q8_0 multi-row tiles and 4-panel `matvec4` kernels agree
-    /// with the portable reference across all supported x86 kernel sets.
+    /// K-quant and Q8_0 multi-row tiles, 4-panel `matvec4` kernels, single-row
+    /// Q8_K quantizer, and fast MHA agree with the portable reference across
+    /// all supported x86 kernel sets.
     #[test]
     fn kquant_and_q8_tiles_and_matvecs_match_portable() {
         use voxasr_core::kernels::{pack_panel_q8, quantize_rows_q8, Q8_BLOCK_BYTES};
         use voxasr_core::kquant::{
-            pack_panel_q4k, pack_panel_q5k, pack_panel_q6k, quantize_rows_q8k, tile_q4k_rows, tile_q5k_rows, tile_q6k_rows, Q4K_BLOCK, Q4K_PANEL_BYTES, Q5K_BLOCK, Q5K_PANEL_BYTES, Q6K_BLOCK, Q6K_PANEL_BYTES, QK_K,
+            pack_panel_q4k, pack_panel_q5k, pack_panel_q6k, quantize_row_q8k, tile_q4k_rows, tile_q5k_rows, tile_q6k_rows, Q4K_BLOCK, Q4K_PANEL_BYTES, Q5K_BLOCK, Q5K_PANEL_BYTES, Q6K_BLOCK, Q6K_PANEL_BYTES, QK_K,
         };
 
         let (n, k) = (64usize, 768usize);
@@ -384,6 +387,7 @@ mod tests {
         for _ in 0..n * nb_8 {
             q8_raw.extend_from_slice(&f32_to_f16((next() % 1000) as f32 * 1e-5 + 1e-5).to_le_bytes());
             for _ in 0..32 {
+                // Include full signed range including -128 (0x80).
                 q8_raw.push((next() & 0xff) as u8);
             }
         }
@@ -402,7 +406,7 @@ mod tests {
 
         // Reference matvec4 outputs from PORTABLE.
         let (mut xq1_k, mut xd1_k, mut xs1_k) = (vec![0u8; nb_k * QK_K], vec![0.0f32; nb_k], vec![0i32; nb_k * 16]);
-        quantize_rows_q8k(&x, 1, k, 1, 0, &mut xq1_k, &mut xd1_k, &mut xs1_k);
+        quantize_row_q8k(&x[..k], &mut xq1_k, &mut xd1_k, &mut xs1_k);
         let (mut xq1_8, mut xd1_8) = (vec![0u8; nb_8 * 32], vec![0.0f32; nb_8]);
         quantize_rows_q8(&x, 1, k, 1, 0, &mut xq1_8, &mut xd1_8);
         let (mut ref_mv4, mut ref_mv5, mut ref_mv6, mut ref_mv8) = (vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64]);
@@ -416,6 +420,18 @@ mod tests {
         };
 
         for ks in all_supported_sets() {
+            if let Some(qf) = ks.quantize_row_q8k {
+                let mut q2 = vec![0u8; nb_k * QK_K];
+                let mut d2 = vec![0.0f32; nb_k];
+                let mut s2 = vec![0i32; nb_k * 16];
+                qf(&x[..k], &mut q2, &mut d2, &mut s2);
+                assert_eq!(q2, xq1_k, "{}: quantize_row_q8k q", ks.name);
+                assert_eq!(s2, xs1_k, "{}: quantize_row_q8k s", ks.name);
+                for (a, b) in d2.iter().zip(&xd1_k) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{}: quantize_row_q8k d", ks.name);
+                }
+            }
+
             // matvec4_q4k, matvec4_q5k, matvec4_q6k, matvec4_q8
             let (mut got4, mut got5, mut got6, mut got8) = (vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64], vec![0.0f32; 64]);
             (ks.matvec4_q4k)(&xq1_k, &xd1_k, &xs1_k, &w4, &mut got4);
@@ -452,6 +468,34 @@ mod tests {
             let mut y8_got = vec![0.0f32; r8 * PANEL];
             (ks.tile_q8)(&xq8, &xd8, &w8[..nb_8 * Q8_BLOCK_BYTES], &mut y8_got);
             assert!(close(&y8_got[..PANEL], &ref_mv8[..PANEL]), "{} tile_q8 row 0 mismatch", ks.name);
+
+            if let Some(fast) = ks.mha_row_fast {
+                let (hi, stride, off) = (73usize, 1040usize, 256usize);
+                let q: Vec<f32> = (0..128).map(|i| ((i * 19 % 97) as f32 - 48.0) * 0.02).collect();
+                let kv: Vec<f32> = (0..hi * stride).map(|i| ((i * 13 % 89) as f32 - 44.0) * 0.02).collect();
+                let vv: Vec<f32> = (0..hi * stride).map(|i| ((i * 7 % 83) as f32 - 41.0) * 0.02).collect();
+                let mut out_fast = vec![0.0f32; 128];
+                assert!(fast(&q, &kv, &vv, stride, off, hi, ks.exp_sum, &mut out_fast));
+                let mut out_ref = vec![0.0f32; 128];
+                let scale = 1.0 / (128.0f32).sqrt();
+                let mut sc = vec![0.0f32; hi];
+                let mut mx = f32::NEG_INFINITY;
+                for j in 0..hi {
+                    let v = (ks.dot)(&q, &kv[j * stride + off..j * stride + off + 128]) * scale;
+                    sc[j] = v;
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let tot = (ks.exp_sum)(&mut sc, mx);
+                for j in 0..hi {
+                    (ks.axpy)(sc[j], &vv[j * stride + off..j * stride + off + 128], &mut out_ref);
+                }
+                for e in 0..128 {
+                    out_ref[e] *= 1.0 / tot;
+                    assert_eq!(out_fast[e].to_bits(), out_ref[e].to_bits(), "{} mha_row_fast [{}]", ks.name, e);
+                }
+            }
         }
     }
 }

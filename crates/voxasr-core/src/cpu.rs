@@ -549,10 +549,9 @@ impl CpuOps {
                 match w {
                     Wsrc::F32(data) => {
                         matvec(ks, par.as_ref(), xs, data, n, k, np, bias, act, accumulate, &mut o[..n]);
-                        if let Some((a, b)) = post {
-                            affine(&mut o[..n], a, b);
-                        }
-                        return;
+                    }
+                    Wsrc::F16(data) => {
+                        matvec_f16(ks, par.as_ref(), xs, data, n, k, np, bias, act, accumulate, &mut o[..n]);
                     }
                     Wsrc::Q8(data) => {
                         let nb = k / 32;
@@ -564,10 +563,6 @@ impl CpuOps {
                         matvec_by(ks, par.as_ref(), k, np, bias, act, accumulate, &mut o[..n], &|g, tmp| {
                             (ks.matvec4_q8)(xq, xd, &data[g * g4..(g + 1) * g4], tmp);
                         });
-                        if let Some((a, b)) = post {
-                            affine(&mut o[..n], a, b);
-                        }
-                        return;
                     }
                     Wsrc::Q4K(data) | Wsrc::Q5K(data) | Wsrc::Q6K(data) => {
                         let (pbytes, mv_fn) = match w {
@@ -579,19 +574,22 @@ impl CpuOps {
                         self.xq.resize(nb * kquant::QK_K, 0);
                         self.xd.resize(nb, 0.0);
                         self.xs.resize(nb * 16, 0);
-                        (ks.quantize_rows_q8k)(xs, 1, k, 1, 0, &mut self.xq, &mut self.xd, &mut self.xs);
+                        if let Some(qf) = ks.quantize_row_q8k {
+                            qf(xs, &mut self.xq[..nb * kquant::QK_K], &mut self.xd[..nb], &mut self.xs[..nb * 16]);
+                        } else {
+                            (ks.quantize_rows_q8k)(xs, 1, k, 1, 0, &mut self.xq, &mut self.xd, &mut self.xs);
+                        }
                         let (xq, xd, xsum) = (&self.xq[..nb * kquant::QK_K], &self.xd[..nb], &self.xs[..nb * 16]);
                         let g4 = 4 * nb * pbytes;
                         matvec_by(ks, par.as_ref(), k, np, bias, act, accumulate, &mut o[..n], &|g, tmp| {
                             mv_fn(xq, xd, xsum, &data[g * g4..(g + 1) * g4], tmp);
                         });
-                        if let Some((a, b)) = post {
-                            affine(&mut o[..n], a, b);
-                        }
-                        return;
                     }
-                    _ => {}
                 }
+                if let Some((a, b)) = post {
+                    affine(&mut o[..n], a, b);
+                }
+                return;
             }
             // How rows are tiled, and which kernel runs.
             enum Path {
@@ -918,26 +916,54 @@ fn matvec_by(ks: &KernelSet, par: &dyn Parallel, k: usize, np: usize, bias: Opti
     let groups = np / 4;
     // Enough work per job to beat the dispatch: about 64k multiply-adds.
     let jobs = par.threads().min(groups).min((groups * 64 * k) / 65536 + 1).max(1);
-    let per = (groups + jobs - 1) / jobs;
-    let mut sizes = Vec::with_capacity(jobs);
-    let mut at = 0;
-    while at < groups {
-        let g = per.min(groups - at);
-        let cols = (g * 64).min(n.saturating_sub(at * 64));
-        sizes.push(cols);
-        at += g;
-    }
-    let slots = Slots::new(y, &sizes);
-    par.run(slots.len(), &|j| {
-        let Some(out) = slots.take(j) else { return };
-        let g0 = j * per;
+    if jobs == 1 {
         let mut tmp = [0.0f32; 64];
         let mut done = 0;
-        let mut g = g0;
+        let mut g = 0;
+        while done < n {
+            group(g, &mut tmp);
+            let cols = 64.min(n - done);
+            (ks.epilogue)(&tmp[..cols], bias.map(|b| &b[(g * 64)..(g * 64 + cols)]), act, accumulate, &mut y[done..done + cols]);
+            done += cols;
+            g += 1;
+        }
+        return;
+    }
+    let base = groups / jobs;
+    let rem = groups % jobs;
+    let mut sizes = [0usize; 64];
+    let mut sizes_vec = Vec::new();
+    let sz: &mut [usize] = if jobs <= sizes.len() {
+        &mut sizes[..jobs]
+    } else {
+        sizes_vec.resize(jobs, 0);
+        &mut sizes_vec[..]
+    };
+    let mut g0_arr = [0usize; 64];
+    let mut g0_vec = Vec::new();
+    let g0s: &mut [usize] = if jobs <= g0_arr.len() {
+        &mut g0_arr[..jobs]
+    } else {
+        g0_vec.resize(jobs, 0);
+        &mut g0_vec[..]
+    };
+    let mut at = 0;
+    for j in 0..jobs {
+        g0s[j] = at;
+        let g = base + usize::from(j < rem);
+        sz[j] = (g * 64).min(n.saturating_sub(at * 64));
+        at += g;
+    }
+    let slots = Slots::new(y, sz);
+    par.run(slots.len(), &|j| {
+        let Some(out) = slots.take(j) else { return };
+        let mut g = g0s[j];
+        let mut tmp = [0.0f32; 64];
+        let mut done = 0;
         while done < out.len() {
             group(g, &mut tmp);
             let cols = 64.min(out.len() - done);
-            epilogue(ks, &tmp, 64, 1, 0, cols, cols, bias.map(|b| &b[(g * 64)..(g * 64 + cols)]), act, accumulate, &mut out[done..done + cols]);
+            (ks.epilogue)(&tmp[..cols], bias.map(|b| &b[(g * 64)..(g * 64 + cols)]), act, accumulate, &mut out[done..done + cols]);
             done += cols;
             g += 1;
         }
@@ -1141,6 +1167,14 @@ impl Ops for CpuOps {
         Ok(())
     }
 
+    fn argmax(&mut self, x: Buf, n: usize) -> Result<usize, EngineError> {
+        let src = &self.bufs[x.id as usize];
+        if n > src.len().saturating_sub(x.off) {
+            return Err(EngineError::Failed(String::from("argmax: too long")));
+        }
+        Ok(crate::ops::argmax(&src[x.off..x.off + n]))
+    }
+
     fn matmul(&mut self, x: Buf, w: &Weight, bias: Option<&Weight>, out: Buf, m: usize, act: Act, accumulate: f32) {
         let t0 = self.clock();
         assert!(x.id != out.id, "matmul: in place");
@@ -1205,15 +1239,13 @@ impl Ops for CpuOps {
     fn rms_norm(&mut self, x: Buf, out: Buf, rows: usize, cols: usize, gamma: &Weight, eps: f32) {
         let t0 = self.clock();
         assert!(x.id != out.id && cols > 0 && crate::extents::fits(x.len, rows, cols) && crate::extents::fits(out.len, rows, cols), "rms_norm: shapes");
-        let weights = self.weights.clone();
-        let g = weights.rows(gamma);
-        assert!(g.len() >= cols, "rms_norm: weight len");
-        let par = self.par.clone();
         let parts = self.parts(rows, rows * cols);
         let mut o = self.take(out);
         {
+            let g = self.weights.rows(gamma);
+            assert!(g.len() >= cols, "rms_norm: weight len");
             let xs = &self.bufs[x.id as usize][x.off..];
-            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
+            let run_rows = |first: usize, chunk: &mut [f32]| {
                 for (i, row) in chunk.chunks_mut(cols).enumerate() {
                     let src = &xs[(first + i) * cols..(first + i + 1) * cols];
                     let mut sum = 0.0f32;
@@ -1225,7 +1257,12 @@ impl Ops for CpuOps {
                         row[c] = src[c] * inv * g[c];
                     }
                 }
-            });
+            };
+            if parts == 1 || self.par.threads() == 1 {
+                run_rows(0, &mut o[out.off..out.off + rows * cols]);
+            } else {
+                rows_mut(self.par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &run_rows);
+            }
         }
         self.give(out, o);
         self.note("rms_norm", t0);
@@ -1254,19 +1291,25 @@ impl Ops for CpuOps {
     fn swiglu(&mut self, x: Buf, out: Buf, rows: usize, cols: usize) {
         let t0 = self.clock();
         assert!(x.id != out.id && crate::extents::fits(x.len, rows, 2 * cols) && crate::extents::fits(out.len, rows, cols), "swiglu: shapes");
-        let par = self.par.clone();
+        let ks = self.ks;
         let parts = self.parts(rows, rows * cols);
         let mut o = self.take(out);
         {
             let xs = &self.bufs[x.id as usize][x.off..];
-            rows_mut(par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &|first, chunk| {
+            let run_rows = |first: usize, chunk: &mut [f32]| {
                 for (r, row) in chunk.chunks_mut(cols).enumerate() {
                     let src = &xs[(first + r) * 2 * cols..(first + r + 1) * 2 * cols];
+                    (ks.epilogue)(&src[..cols], None, Act::Silu, 0.0, row);
                     for c in 0..cols {
-                        row[c] = kernels::silu(src[c]) * src[cols + c];
+                        row[c] *= src[cols + c];
                     }
                 }
-            });
+            };
+            if parts == 1 || self.par.threads() == 1 {
+                run_rows(0, &mut o[out.off..out.off + rows * cols]);
+            } else {
+                rows_mut(self.par.as_ref(), &mut o[out.off..out.off + rows * cols], cols, rows, parts, &run_rows);
+            }
         }
         self.give(out, o);
         self.note("swiglu", t0);
@@ -1346,31 +1389,87 @@ impl Ops for CpuOps {
         assert!(causal.is_none_or(|p0| p0 + rows <= n_kv), "gqa: causal rows past the keys");
         let group = heads / kv_heads;
         let ks = self.ks;
-        let par = self.par.clone();
         let mut o = self.take(out);
-        {
+        if rows == 1 {
+            let hi = match causal {
+                Some(p0) => p0 + 1,
+                None => n_kv,
+            };
+            let dst = &mut o[out.off..out.off + d];
+            if hi == 0 {
+                dst.fill(0.0);
+            } else {
+                let qs = &self.bufs[q.id as usize][q.off..q.off + d];
+                let kb = &self.bufs[k.id as usize][k.off..];
+                let vb = &self.bufs[v.id as usize][v.off..];
+                if self.par.threads() == 1 || heads * hi * dk < (1 << 16) {
+                    SCRATCH.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let [sc, meta] = &mut *s;
+                        sc.resize(heads * hi, 0.0);
+                        meta.resize(2 * heads, 0.0);
+                        let (mx, tot) = meta[..2 * heads].split_at_mut(heads);
+                        gqa_row_chunk(ks, qs, kb, vb, kv_stride, heads, kv_heads, dk, 0, hi, &mut sc[..heads * hi], mx, tot, dst);
+                        for h in 0..heads {
+                            let inv = 1.0 / tot[h];
+                            let oh = &mut dst[h * dk..(h + 1) * dk];
+                            for e in 0..dk {
+                                oh[e] *= inv;
+                            }
+                        }
+                    });
+                } else {
+                    // Per-KV-head parallel GQA: exact 0..hi summation order
+                    // (thread-count invariant), shares K/V reads across GQA
+                    // head groups, and avoids per-head heap allocations.
+                    let par = self.par.clone();
+                    let slots = Slots::new(dst, &vec![group * dk; kv_heads]);
+                    par.run(kv_heads, &|kvh| {
+                        let Some(out_g) = slots.take(kvh) else { return };
+                        let h0 = kvh * group;
+                        if group == 1 {
+                            mha_row(ks, &qs[h0 * dk..(h0 + 1) * dk], kb, vb, kv_stride, kvh * dk, hi, out_g);
+                        } else {
+                            SCRATCH.with(|s| {
+                                let mut s = s.borrow_mut();
+                                let [sc, meta] = &mut *s;
+                                sc.resize(group * hi, 0.0);
+                                meta.resize(2 * group, 0.0);
+                                let (mx, tot) = meta[..2 * group].split_at_mut(group);
+                                gqa_group_row(ks, &qs[h0 * dk..(h0 + group) * dk], kb, vb, kv_stride, kvh * dk, group, hi, &mut sc[..group * hi], mx, tot, out_g);
+                            });
+                        }
+                    });
+                }
+            }
+        } else {
+            let par = self.par.clone();
             let qs = &self.bufs[q.id as usize][q.off..];
             let kb = &self.bufs[k.id as usize][k.off..];
             let vb = &self.bufs[v.id as usize][v.off..];
             let units = rows * heads;
-            let slots = Slots::new(&mut o[out.off..out.off + rows * d], &vec![dk; units]);
-            let one = |u: usize| {
-                let Some(dst) = slots.take(u) else { return };
-                let (r, h) = (u / heads, u % heads);
-                let kvh = h / group;
-                let hi = match causal {
-                    Some(p0) => p0 + r + 1,
-                    None => n_kv,
-                };
-                mha_row(ks, &qs[r * q_stride + h * dk..r * q_stride + (h + 1) * dk], kb, vb, kv_stride, kvh * dk, hi, dst);
-            };
-            // Small (a decoder step): a pool round costs more than the work.
             if units * n_kv * dk < (1 << 16) || par.threads() == 1 {
                 for u in 0..units {
-                    one(u);
+                    let (r, h) = (u / heads, u % heads);
+                    let kvh = h / group;
+                    let hi = match causal {
+                        Some(p0) => p0 + r + 1,
+                        None => n_kv,
+                    };
+                    mha_row(ks, &qs[r * q_stride + h * dk..r * q_stride + (h + 1) * dk], kb, vb, kv_stride, kvh * dk, hi, &mut o[out.off + u * dk..out.off + (u + 1) * dk]);
                 }
             } else {
-                par.run(units, &one);
+                let slots = Slots::new(&mut o[out.off..out.off + rows * d], &vec![dk; units]);
+                par.run(units, &|u| {
+                    let Some(dst) = slots.take(u) else { return };
+                    let (r, h) = (u / heads, u % heads);
+                    let kvh = h / group;
+                    let hi = match causal {
+                        Some(p0) => p0 + r + 1,
+                        None => n_kv,
+                    };
+                    mha_row(ks, &qs[r * q_stride + h * dk..r * q_stride + (h + 1) * dk], kb, vb, kv_stride, kvh * dk, hi, dst);
+                });
             }
         }
         self.give(out, o);
@@ -1969,12 +2068,130 @@ fn mul_acc(ks: &KernelSet, a: &[f32], b: &[f32], y: &mut [f32]) {
     (ks.mul_acc)(a, b, y)
 }
 
+/// One query across all `heads` over key chunk `[j0, j1)`, reading K and V
+/// sequentially per frame so every cache line is consumed across all heads
+/// with no power-of-2 stride aliasing. Writes per-head `mx`, `tot`, and
+/// unnormalized weighted sum `acc`.
+#[allow(clippy::too_many_arguments)]
+fn gqa_row_chunk(
+    ks: &KernelSet,
+    qs: &[f32],
+    kb: &[f32],
+    vb: &[f32],
+    kv_stride: usize,
+    heads: usize,
+    kv_heads: usize,
+    dk: usize,
+    j0: usize,
+    j1: usize,
+    sc: &mut [f32],
+    mx: &mut [f32],
+    tot: &mut [f32],
+    acc: &mut [f32],
+) {
+    let len = j1 - j0;
+    let group = heads / kv_heads;
+    let d_kv = kv_heads * dk;
+    let scale = 1.0 / (dk as f32).sqrt();
+    mx[..heads].fill(f32::NEG_INFINITY);
+    acc[..heads * dk].fill(0.0);
+    for idx in 0..len {
+        let j = j0 + idx;
+        let k_row = &kb[j * kv_stride..j * kv_stride + d_kv];
+        for kvh in 0..kv_heads {
+            let kj = &k_row[kvh * dk..(kvh + 1) * dk];
+            for g in 0..group {
+                let h = kvh * group + g;
+                let s = (ks.dot)(&qs[h * dk..(h + 1) * dk], kj) * scale;
+                sc[h * len + idx] = s;
+                if s > mx[h] {
+                    mx[h] = s;
+                }
+            }
+        }
+    }
+    for h in 0..heads {
+        tot[h] = (ks.exp_sum)(&mut sc[h * len..(h + 1) * len], mx[h]);
+    }
+    for idx in 0..len {
+        let j = j0 + idx;
+        let v_row = &vb[j * kv_stride..j * kv_stride + d_kv];
+        for kvh in 0..kv_heads {
+            let vj = &v_row[kvh * dk..(kvh + 1) * dk];
+            for g in 0..group {
+                let h = kvh * group + g;
+                (ks.axpy)(sc[h * len + idx], vj, &mut acc[h * dk..(h + 1) * dk]);
+            }
+        }
+    }
+}
+
+/// One GQA KV head shared across `group` query heads over keys `[0, hi)`.
+#[allow(clippy::too_many_arguments)]
+fn gqa_group_row(
+    ks: &KernelSet,
+    qs: &[f32],
+    kb: &[f32],
+    vb: &[f32],
+    stride: usize,
+    off: usize,
+    group: usize,
+    hi: usize,
+    sc: &mut [f32],
+    mx: &mut [f32],
+    tot: &mut [f32],
+    out: &mut [f32],
+) {
+    let dk = out.len() / group;
+    let scale = 1.0 / (dk as f32).sqrt();
+    mx[..group].fill(f32::NEG_INFINITY);
+    for j in 0..hi {
+        let kj = &kb[j * stride + off..j * stride + off + dk];
+        for g in 0..group {
+            let s = (ks.dot)(&qs[g * dk..(g + 1) * dk], kj) * scale;
+            sc[g * hi + j] = s;
+            if s > mx[g] {
+                mx[g] = s;
+            }
+        }
+    }
+    for g in 0..group {
+        tot[g] = (ks.exp_sum)(&mut sc[g * hi..(g + 1) * hi], mx[g]);
+    }
+    out.fill(0.0);
+    for j in 0..hi {
+        let vj = &vb[j * stride + off..j * stride + off + dk];
+        for g in 0..group {
+            (ks.axpy)(sc[g * hi + j], vj, &mut out[g * dk..(g + 1) * dk]);
+        }
+    }
+    for g in 0..group {
+        let inv = 1.0 / tot[g];
+        let og = &mut out[g * dk..(g + 1) * dk];
+        for e in 0..dk {
+            og[e] *= inv;
+        }
+    }
+}
+
 /// One query of one head over keys `[0, hi)`: softmax(q . k_j / sqrt(dk)) . v.
 /// Keys and values of that head start at `off` in each `stride`-long row.
 pub fn mha_row(ks: &KernelSet, q: &[f32], k: &[f32], v: &[f32], stride: usize, off: usize, hi: usize, out: &mut [f32]) {
+    if let Some(fast) = ks.mha_row_fast {
+        if fast(q, k, v, stride, off, hi, ks.exp_sum, out) {
+            return;
+        }
+    }
     let dk = q.len();
     let scale = 1.0 / (dk as f32).sqrt();
-    let mut sc = vec![0.0f32; hi];
+    let mut stack = [0.0f32; 512];
+    let mut heap = Vec::new();
+    let sc: &mut [f32] = if hi <= stack.len() {
+        &mut stack[..hi]
+    } else {
+        heap.resize(hi, 0.0);
+        &mut heap[..]
+    };
     let mut mx = f32::NEG_INFINITY;
     for j in 0..hi {
         let s = (ks.dot)(q, &k[j * stride + off..j * stride + off + dk]) * scale;
@@ -1983,7 +2200,7 @@ pub fn mha_row(ks: &KernelSet, q: &[f32], k: &[f32], v: &[f32], stride: usize, o
             mx = s;
         }
     }
-    let total = (ks.exp_sum)(&mut sc, mx);
+    let total = (ks.exp_sum)(sc, mx);
     out.fill(0.0);
     for j in 0..hi {
         (ks.axpy)(sc[j], &v[j * stride + off..j * stride + off + dk], out);

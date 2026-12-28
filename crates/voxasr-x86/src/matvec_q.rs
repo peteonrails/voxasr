@@ -13,7 +13,7 @@ use voxasr_core::kquant::{Q4K_PANEL_BYTES, Q6K_PANEL_BYTES, QK_K};
 
 /// Inline `vpdpbusd` wrapper (matches `avx512.rs` to avoid external-LLVM
 /// stdarch signature mismatches).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512vnni")]
 unsafe fn dpbusd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
     std::arch::asm!(

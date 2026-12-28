@@ -243,7 +243,7 @@ fn tile_q8(xq: &[u8], xd: &[f32], w: &[u8], y: &mut [f32]) {
 
 /// Inline `vpdpbusd` wrapper: avoids a stdarch/LLVM intrinsic signature
 /// mismatch on external-LLVM rustc toolchains (e.g. NixOS nixpkgs).
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512vnni")]
 unsafe fn dpbusd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
     std::arch::asm!(
@@ -258,7 +258,7 @@ unsafe fn dpbusd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
 
 /// Inline `vpdpbusd` with EVEX `{1to16}` 32-bit broadcast memory operand at a
 /// compile-time byte offset from `base` so LLVM emits zero `lea`/`add` insns.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512vnni")]
 unsafe fn dpbusd_bcst_off<const OFF: usize>(mut acc: __m512i, a: __m512i, base: *const u8) -> __m512i {
     std::arch::asm!(
@@ -274,7 +274,7 @@ unsafe fn dpbusd_bcst_off<const OFF: usize>(mut acc: __m512i, a: __m512i, base: 
 
 /// Inline `vpxord` with EVEX `{1to16}` 32-bit broadcast memory operand: loads,
 /// broadcasts, and flips sign bits in a single instruction.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn xor_bcst_off<const OFF: usize>(flip: __m512i, base: *const u8) -> __m512i {
     let out: __m512i;
@@ -290,7 +290,7 @@ unsafe fn xor_bcst_off<const OFF: usize>(flip: __m512i, base: *const u8) -> __m5
 }
 
 /// Inline `vpdpwssd` with EVEX `{1to16}` 32-bit broadcast memory operand.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "avx512f,avx512vnni")]
 unsafe fn dpwssd_bcst_off<const OFF: usize>(mut acc: __m512i, a: __m512i, base: *const u8) -> __m512i {
     std::arch::asm!(

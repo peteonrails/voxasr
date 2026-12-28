@@ -43,11 +43,14 @@ pub struct EncLayer {
     pub ff2_down_b: Option<Weight>,
 }
 
+pub enum SelfQkv {
+    Stacked(Weight),
+    Split { q: Weight, k: Weight, v: Weight },
+}
+
 pub struct DecLayer {
     pub norm_self: Weight,
-    pub self_q: Weight,
-    pub self_k: Weight,
-    pub self_v: Weight,
+    pub self_qkv: SelfQkv,
     pub self_out: Weight,
     pub self_q_norm: Weight,
     pub self_k_norm: Weight,
@@ -130,6 +133,8 @@ pub struct Plan {
     pub enc_rope: Buf,
     pub enc: Buf,
     pub cross_tmp: Buf,
+    pub cross_norm: Buf,
+    pub cross_stride: usize,
     pub cross_k: Vec<Buf>,
     pub cross_v: Vec<Buf>,
     pub self_k: Vec<Buf>,
@@ -137,6 +142,7 @@ pub struct Plan {
     pub dec_rope: Buf,
     pub dec_x: Buf,
     pub dec_h: Buf,
+    pub dec_qkv: Buf,
     pub dec_q: Buf,
     pub dec_k_tmp: Buf,
     pub dec_k_norm: Buf,
@@ -348,11 +354,24 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     let mut dec_layers = Vec::with_capacity(dec_n_layers);
     for li in 0..dec_n_layers {
         let p = |s: &str| format!("dec.blocks.{}.{}", li, s);
+        let qn = p("self_attn.q.weight");
+        let kn = p("self_attn.k.weight");
+        let vn = p("self_attn.v.weight");
+        let iq = g.expect(&qn, &[d64, d64])?;
+        let ik = g.expect(&kn, &[d64, d_kv64])?;
+        let iv = g.expect(&vn, &[d64, d_kv64])?;
+        let self_qkv = if g.tensors[iq].dtype == g.tensors[ik].dtype && g.tensors[iq].dtype == g.tensors[iv].dtype {
+            SelfQkv::Stacked(mat_from(g, src, ops, &qn, &[iq, ik, iv], d + 2 * d_kv, d)?)
+        } else {
+            SelfQkv::Split {
+                q: mat(g, src, ops, &qn, &[d64, d64], d, d)?,
+                k: mat(g, src, ops, &kn, &[d64, d_kv64], d_kv, d)?,
+                v: mat(g, src, ops, &vn, &[d64, d_kv64], d_kv, d)?,
+            }
+        };
         dec_layers.push(DecLayer {
             norm_self: vecw(g, src, ops, &p("norm_self.weight"), d)?,
-            self_q: mat(g, src, ops, &p("self_attn.q.weight"), &[d64, d64], d, d)?,
-            self_k: mat(g, src, ops, &p("self_attn.k.weight"), &[d64, d_kv64], d_kv, d)?,
-            self_v: mat(g, src, ops, &p("self_attn.v.weight"), &[d64, d_kv64], d_kv, d)?,
+            self_qkv,
             self_out: mat(g, src, ops, &p("self_attn.out.weight"), &[d64, d64], d, d)?,
             self_q_norm: vecw(g, src, ops, &p("self_attn.q_norm.weight"), dk)?,
             self_k_norm: vecw(g, src, ops, &p("self_attn.k_norm.weight"), dk)?,
@@ -512,6 +531,9 @@ impl CohereV2 {
         let d = self.d;
         let d_kv = self.kv_heads * self.dk;
         let d_cross = self.cross_heads * self.dk;
+        // Pad power-of-2 cross-attention row strides by 16 floats (64 bytes)
+        // to break L1D cache set aliasing (e.g. 1024 floats = exact 4 KB stride).
+        let cross_stride = if d_cross >= 512 && d_cross.is_power_of_two() { d_cross + 16 } else { d_cross };
         let a = ops.arena_create();
         let alias = |b: Buf, len: usize| Buf { id: b.id, len, off: b.off };
         let w3 = t.min(SUB_CHUNK + 1);
@@ -523,8 +545,8 @@ impl CohereV2 {
             let mut self_k = Vec::with_capacity(self.dec_layers.len());
             let mut self_v = Vec::with_capacity(self.dec_layers.len());
             for _ in 0..self.dec_layers.len() {
-                cross_k.push(ops.buffer(a, t * d_cross)?);
-                cross_v.push(ops.buffer(a, t * d_cross)?);
+                cross_k.push(ops.buffer(a, t * cross_stride)?);
+                cross_v.push(ops.buffer(a, t * cross_stride)?);
                 self_k.push(ops.buffer(a, self.max_seq * d_kv)?);
                 self_v.push(ops.buffer(a, self.max_seq * d_kv)?);
             }
@@ -558,6 +580,8 @@ impl CohereV2 {
                 enc_rope,
                 enc: ops.buffer(a, t * d)?,
                 cross_tmp: ops.buffer(a, t * d_cross)?,
+                cross_norm: ops.buffer(a, t * d_cross)?,
+                cross_stride,
                 cross_k,
                 cross_v,
                 self_k,
@@ -565,6 +589,7 @@ impl CohereV2 {
                 dec_rope,
                 dec_x: ops.buffer(a, rows * d)?,
                 dec_h: ops.buffer(a, rows * d)?,
+                dec_qkv: ops.buffer(a, rows * (d + 2 * d_kv))?,
                 dec_q: ops.buffer(a, rows * d)?,
                 dec_k_tmp: ops.buffer(a, rows * d_kv)?,
                 dec_k_norm: ops.buffer(a, rows * d_kv)?,
@@ -659,11 +684,19 @@ impl CohereV2 {
     }
 
     pub fn queue_cross(&self, ops: &mut dyn Ops, plan: &Plan, enc_out: Buf, t: usize) {
+        let d_cross = self.cross_heads * self.dk;
         ops.matmul(enc_out, &self.proj, None, plan.enc, t, Act::None, 0.0);
         for (li, l) in self.dec_layers.iter().enumerate() {
             ops.matmul(plan.enc, &l.cross_k, None, plan.cross_tmp, t, Act::None, 0.0);
-            ops.rms_norm(plan.cross_tmp, plan.cross_k[li], t * self.cross_heads, self.dk, &l.cross_k_norm, self.dec_eps);
-            ops.matmul(plan.enc, &l.cross_v, None, plan.cross_v[li], t, Act::None, 0.0);
+            if plan.cross_stride == d_cross {
+                ops.rms_norm(plan.cross_tmp, plan.cross_k[li], t * self.cross_heads, self.dk, &l.cross_k_norm, self.dec_eps);
+                ops.matmul(plan.enc, &l.cross_v, None, plan.cross_v[li], t, Act::None, 0.0);
+            } else {
+                ops.rms_norm(plan.cross_tmp, plan.cross_norm, t * self.cross_heads, self.dk, &l.cross_k_norm, self.dec_eps);
+                ops.copy_cols(plan.cross_norm, plan.cross_k[li], t, d_cross, d_cross, plan.cross_stride, 0);
+                ops.matmul(plan.enc, &l.cross_v, None, plan.cross_tmp, t, Act::None, 0.0);
+                ops.copy_cols(plan.cross_tmp, plan.cross_v[li], t, d_cross, d_cross, plan.cross_stride, 0);
+            }
         }
     }
 
@@ -680,25 +713,46 @@ impl CohereV2 {
         let kv_heads = self.kv_heads;
         let dk = self.dk;
         let d_kv = kv_heads * dk;
-        let d_cross = self.cross_heads * dk;
         let eps = self.dec_eps;
         let rope = plan.dec_rope.view(p0 * dk);
         for (li, l) in self.dec_layers.iter().enumerate() {
             ops.rms_norm(plan.dec_x, plan.dec_h, rows, d, &l.norm_self, eps);
-            ops.matmul(plan.dec_h, &l.self_q, None, plan.dec_q, rows, Act::None, 0.0);
-            ops.matmul(plan.dec_h, &l.self_k, None, plan.dec_k_tmp, rows, Act::None, 0.0);
-            ops.matmul(plan.dec_h, &l.self_v, None, plan.self_v[li].view(p0 * d_kv), rows, Act::None, 0.0);
-            ops.rms_norm(plan.dec_q, plan.dec_att, rows * heads, dk, &l.self_q_norm, eps);
-            ops.rope(plan.dec_att, plan.dec_q, rows, heads, dk, rope);
-            ops.rms_norm(plan.dec_k_tmp, plan.dec_k_norm, rows * kv_heads, dk, &l.self_k_norm, eps);
-            ops.rope(plan.dec_k_norm, plan.self_k[li].view(p0 * d_kv), rows, kv_heads, dk, rope);
+            match &l.self_qkv {
+                SelfQkv::Stacked(w) => {
+                    let qkv_w = d + 2 * d_kv;
+                    ops.matmul(plan.dec_h, w, None, plan.dec_qkv, rows, Act::None, 0.0);
+                    ops.copy_cols(plan.dec_qkv.view(d + d_kv), plan.self_v[li].view(p0 * d_kv), rows, d_kv, qkv_w, d_kv, 0);
+                    if rows == 1 {
+                        ops.rms_norm(plan.dec_qkv, plan.dec_att, heads, dk, &l.self_q_norm, eps);
+                        ops.rope(plan.dec_att, plan.dec_q, 1, heads, dk, rope);
+                        ops.rms_norm(plan.dec_qkv.view(d), plan.dec_k_norm, kv_heads, dk, &l.self_k_norm, eps);
+                        ops.rope(plan.dec_k_norm, plan.self_k[li].view(p0 * d_kv), 1, kv_heads, dk, rope);
+                    } else {
+                        ops.copy_cols(plan.dec_qkv, plan.dec_q, rows, d, qkv_w, d, 0);
+                        ops.copy_cols(plan.dec_qkv.view(d), plan.dec_k_tmp, rows, d_kv, qkv_w, d_kv, 0);
+                        ops.rms_norm(plan.dec_q, plan.dec_att, rows * heads, dk, &l.self_q_norm, eps);
+                        ops.rope(plan.dec_att, plan.dec_q, rows, heads, dk, rope);
+                        ops.rms_norm(plan.dec_k_tmp, plan.dec_k_norm, rows * kv_heads, dk, &l.self_k_norm, eps);
+                        ops.rope(plan.dec_k_norm, plan.self_k[li].view(p0 * d_kv), rows, kv_heads, dk, rope);
+                    }
+                }
+                SelfQkv::Split { q, k, v } => {
+                    ops.matmul(plan.dec_h, q, None, plan.dec_q, rows, Act::None, 0.0);
+                    ops.matmul(plan.dec_h, k, None, plan.dec_k_tmp, rows, Act::None, 0.0);
+                    ops.matmul(plan.dec_h, v, None, plan.self_v[li].view(p0 * d_kv), rows, Act::None, 0.0);
+                    ops.rms_norm(plan.dec_q, plan.dec_att, rows * heads, dk, &l.self_q_norm, eps);
+                    ops.rope(plan.dec_att, plan.dec_q, rows, heads, dk, rope);
+                    ops.rms_norm(plan.dec_k_tmp, plan.dec_k_norm, rows * kv_heads, dk, &l.self_k_norm, eps);
+                    ops.rope(plan.dec_k_norm, plan.self_k[li].view(p0 * d_kv), rows, kv_heads, dk, rope);
+                }
+            }
             ops.gqa(plan.dec_q, d, plan.self_k[li], plan.self_v[li], d_kv, plan.dec_att, rows, p0 + rows, heads, kv_heads, dk, Some(p0));
             ops.matmul(plan.dec_att, &l.self_out, None, plan.dec_x, rows, Act::None, 1.0);
 
             ops.rms_norm(plan.dec_x, plan.dec_h, rows, d, &l.norm_cross, eps);
             ops.matmul(plan.dec_h, &l.cross_q, None, plan.dec_q, rows, Act::None, 0.0);
             ops.rms_norm(plan.dec_q, plan.dec_h, rows * heads, dk, &l.cross_q_norm, eps);
-            ops.gqa(plan.dec_h, d, plan.cross_k[li], plan.cross_v[li], d_cross, plan.dec_att, rows, t, heads, self.cross_heads, dk, None);
+            ops.gqa(plan.dec_h, d, plan.cross_k[li], plan.cross_v[li], plan.cross_stride, plan.dec_att, rows, t, heads, self.cross_heads, dk, None);
             ops.matmul(plan.dec_att, &l.cross_out, None, plan.dec_x, rows, Act::None, 1.0);
 
             ops.rms_norm(plan.dec_x, plan.dec_h, rows, d, &l.norm_ff, eps);

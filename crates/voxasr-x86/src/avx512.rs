@@ -31,6 +31,11 @@ pub(crate) static SET: KernelSet = KernelSet {
     qk_rows: 8,
     tile_q4k,
     tile_q6k,
+    matvec4_q8: Some(crate::matvec_q::avx512_matvec4_q8),
+    matvec4_q4k: Some(crate::matvec_q::avx512_matvec4_q4k),
+    matvec4_q6k: Some(crate::matvec_q::avx512_matvec4_q6k),
+    quantize_row_q8k: Some(crate::matvec_q::avx512_quantize_row_q8k),
+    mha_row_fast: Some(crate::matvec_q::avx512_mha_row),
     dot,
     axpy,
     epilogue,
@@ -42,7 +47,18 @@ pub(crate) static SET: KernelSet = KernelSet {
 };
 
 /// The VNNI-less variant differs only in `tile_q8`.
-pub(crate) static SET_NO_VNNI: KernelSet = KernelSet { name: "avx512", q8_rows: 2, tile_q8: crate::avx2::tile_q8_pub, qk_rows: 2, tile_q4k: crate::avx2::tile_q4k_pub, tile_q6k: crate::avx2::tile_q6k_pub, ..SET };
+pub(crate) static SET_NO_VNNI: KernelSet = KernelSet {
+    name: "avx512",
+    q8_rows: 2,
+    tile_q8: crate::avx2::tile_q8_pub,
+    qk_rows: 2,
+    tile_q4k: crate::avx2::tile_q4k_pub,
+    tile_q6k: crate::avx2::tile_q6k_pub,
+    matvec4_q8: Some(crate::matvec_q::avx2_matvec4_q8),
+    matvec4_q4k: Some(crate::matvec_q::avx2_matvec4_q4k),
+    matvec4_q6k: Some(crate::matvec_q::avx2_matvec4_q6k),
+    ..SET
+};
 
 const PREFETCH_HALVES: usize = 512;
 

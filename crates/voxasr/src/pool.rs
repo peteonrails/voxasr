@@ -39,21 +39,28 @@ thread_local! {
 const OPEN: u64 = 1 << 31;
 const INSIDE: u64 = OPEN - 1;
 
+/// Cache-line padded wrapper (128 bytes to prevent spatial-prefetch false
+/// sharing across CCDs on modern x86 CPUs).
+#[repr(align(128))]
+struct Padded<T>(T);
+
 struct Shared {
-    /// The current job's id; workers compare it with the last they saw.
-    epoch: AtomicU64,
+    /// The current job's id; workers spin on this until a new job arrives.
+    epoch: Padded<AtomicU64>,
     /// id << 32 | OPEN while workers may join | workers inside.
-    gate: AtomicU64,
-    /// The published job: valid while the gate is open or anyone is inside.
+    gate: Padded<AtomicU64>,
+    /// Claim counter for dynamic work stealing.
+    next: Padded<AtomicUsize>,
+    /// Read-mostly job metadata written by caller before opening the gate.
     job: UnsafeCell<Option<&'static JobFn>>,
-    next: AtomicUsize,
     items: AtomicUsize,
     panicked: AtomicBool,
     stop: AtomicBool,
-    sleepers: AtomicUsize,
+    spin: Duration,
+    /// Sleeping worker count + park mutex/condvar on their own cache line.
+    sleepers: Padded<AtomicUsize>,
     park: Mutex<()>,
     wake: Condvar,
-    spin: Duration,
 }
 
 // `job` is written only by the caller holding `Pool::running`, while the
@@ -66,13 +73,18 @@ pub struct Pool {
     threads: usize,
     /// One job at a time; a second caller waits.
     running: Mutex<()>,
+    #[cfg(target_os = "linux")]
+    restore_affinity: Option<(std::thread::ThreadId, affinity::CpuSet)>,
 }
 
 /// Claim and run items of the current job until none are left.
 fn drain(s: &Shared, f: &JobFn) {
     let n = s.items.load(Ordering::Acquire);
     loop {
-        let i = s.next.fetch_add(1, Ordering::AcqRel);
+        if s.next.0.load(Ordering::Relaxed) >= n {
+            break;
+        }
+        let i = s.next.0.fetch_add(1, Ordering::Relaxed);
         if i >= n {
             break;
         }
@@ -84,54 +96,63 @@ fn drain(s: &Shared, f: &JobFn) {
 
 /// Join job `id` if its gate is still open.
 fn join(s: &Shared, id: u64) -> bool {
-    let mut g = s.gate.load(Ordering::Acquire);
+    let mut g = s.gate.0.load(Ordering::Acquire);
     loop {
         if g >> 32 != id || g & OPEN == 0 {
             return false;
         }
-        match s.gate.compare_exchange_weak(g, g + 1, Ordering::AcqRel, Ordering::Acquire) {
+        match s.gate.0.compare_exchange_weak(g, g + 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return true,
             Err(now) => g = now,
         }
     }
 }
 
-fn worker(s: Arc<Shared>) {
+fn worker(s: Arc<Shared>, #[cfg(target_os = "linux")] mask: Option<affinity::CpuSet>) {
+    #[cfg(target_os = "linux")]
+    if let Some(m) = mask {
+        affinity::set_current(&m);
+    }
     IN_JOB.with(|c| c.set(true));
-    let mut seen = s.epoch.load(Ordering::Acquire);
+    let mut seen = s.epoch.0.load(Ordering::Acquire);
     loop {
-        // Spin, then park, until a new job (or stop).
-        let start = Instant::now();
+        // Spin, then park, until a new job (or stop). Defer Instant::now()
+        // until the worker has actually spun idle for 1024 iterations so active
+        // inference pays no clock read between back-to-back jobs.
+        let mut start: Option<Instant> = None;
         let mut spins = 0u32;
-        while s.epoch.load(Ordering::Acquire) == seen && !s.stop.load(Ordering::Acquire) {
+        while s.epoch.0.load(Ordering::Acquire) == seen && !s.stop.load(Ordering::Acquire) {
             std::hint::spin_loop();
             spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(1024) && start.elapsed() >= s.spin {
-                let mut g = match s.park.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                s.sleepers.fetch_add(1, Ordering::SeqCst);
-                while s.epoch.load(Ordering::SeqCst) == seen && !s.stop.load(Ordering::SeqCst) {
-                    g = match s.wake.wait(g) {
+            if spins.is_multiple_of(1024) {
+                let t0 = *start.get_or_insert_with(Instant::now);
+                if t0.elapsed() >= s.spin {
+                    let mut g = match s.park.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
+                    s.sleepers.0.fetch_add(1, Ordering::SeqCst);
+                    while s.epoch.0.load(Ordering::SeqCst) == seen && !s.stop.load(Ordering::SeqCst) {
+                        g = match s.wake.wait(g) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                    s.sleepers.0.fetch_sub(1, Ordering::SeqCst);
                 }
-                s.sleepers.fetch_sub(1, Ordering::SeqCst);
             }
         }
         if s.stop.load(Ordering::Acquire) {
             return;
         }
-        seen = s.epoch.load(Ordering::Acquire);
+        seen = s.epoch.0.load(Ordering::Acquire);
         if join(&s, seen & 0xffff_ffff) {
             // Inside the gate: the caller keeps the job published until we leave.
             let job = unsafe { *s.job.get() };
             if let Some(f) = job {
                 drain(&s, f);
             }
-            s.gate.fetch_sub(1, Ordering::AcqRel);
+            s.gate.0.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -147,28 +168,44 @@ impl Pool {
     pub fn with_spin(threads: usize, spin: Duration) -> Pool {
         let threads = threads.max(1);
         let shared = Arc::new(Shared {
-            epoch: AtomicU64::new(0),
-            gate: AtomicU64::new(0),
+            epoch: Padded(AtomicU64::new(0)),
+            gate: Padded(AtomicU64::new(0)),
+            next: Padded(AtomicUsize::new(0)),
             job: UnsafeCell::new(None),
-            next: AtomicUsize::new(0),
             items: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            sleepers: AtomicUsize::new(0),
+            spin,
+            sleepers: Padded(AtomicUsize::new(0)),
             park: Mutex::new(()),
             wake: Condvar::new(),
-            spin,
         });
+        #[cfg(target_os = "linux")]
+        let (worker_mask, restore_affinity) = affinity::select_l3_domain(threads);
         let mut workers = Vec::new();
         for i in 1..threads {
             let s = shared.clone();
-            match std::thread::Builder::new().name(format!("voxasr-{}", i)).spawn(move || worker(s)) {
+            #[cfg(target_os = "linux")]
+            let m = worker_mask;
+            match std::thread::Builder::new().name(format!("voxasr-{}", i)).spawn(move || {
+                #[cfg(target_os = "linux")]
+                worker(s, m);
+                #[cfg(not(target_os = "linux"))]
+                worker(s);
+            }) {
                 Ok(h) => workers.push(h),
                 Err(_) => break,
             }
         }
         let threads = workers.len() + 1;
-        Pool { shared, workers, threads, running: Mutex::new(()) }
+        Pool {
+            shared,
+            workers,
+            threads,
+            running: Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            restore_affinity,
+        }
     }
 }
 
@@ -196,12 +233,12 @@ impl Parallel for Pool {
         let erased: &'static JobFn = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync + '_), &'static JobFn>(f) };
         unsafe { *s.job.get() = Some(erased) };
         s.items.store(n, Ordering::Release);
-        s.next.store(0, Ordering::Release);
+        s.next.0.store(0, Ordering::Release);
         s.panicked.store(false, Ordering::Release);
-        let id = (s.epoch.load(Ordering::Acquire) + 1) & 0xffff_ffff;
-        s.gate.store((id << 32) | OPEN, Ordering::Release);
-        s.epoch.store(id, Ordering::SeqCst);
-        if s.sleepers.load(Ordering::SeqCst) > 0 {
+        let id = (s.epoch.0.load(Ordering::Acquire) + 1) & 0xffff_ffff;
+        s.gate.0.store((id << 32) | OPEN, Ordering::Release);
+        s.epoch.0.store(id, Ordering::SeqCst);
+        if s.sleepers.0.load(Ordering::SeqCst) > 0 {
             let _p = match s.park.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -212,9 +249,9 @@ impl Parallel for Pool {
         drain(s, erased);
         IN_JOB.with(|c| c.set(false));
         // Shut the gate, then wait for those inside.
-        s.gate.fetch_and(!OPEN, Ordering::AcqRel);
+        s.gate.0.fetch_and(!OPEN, Ordering::AcqRel);
         let mut spins = 0u32;
-        while s.gate.load(Ordering::Acquire) & INSIDE != 0 {
+        while s.gate.0.load(Ordering::Acquire) & INSIDE != 0 {
             spins = spins.wrapping_add(1);
             if spins < 1 << 14 {
                 std::hint::spin_loop();
@@ -243,10 +280,145 @@ impl Drop for Pool {
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
+        #[cfg(target_os = "linux")]
+        if let Some((tid, orig)) = self.restore_affinity {
+            if std::thread::current().id() == tid {
+                affinity::set_current(&orig);
+            }
+        }
         // Joining workers destroys their thread-local CPU scratch buffers
         // (`voxasr_core::cpu::SCRATCH`) after any `Model::drop` trim has
         // already run; trim again so glibc releases those pages too.
         crate::source::release_free_memory();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod affinity {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::thread::ThreadId;
+
+    const WORDS: usize = 128 / std::mem::size_of::<usize>();
+    const MAX_CPUS: usize = WORDS * usize::BITS as usize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CpuSet([usize; WORDS]);
+
+    impl CpuSet {
+        fn empty() -> Self {
+            CpuSet([0; WORDS])
+        }
+        fn set(&mut self, cpu: usize) {
+            if cpu < MAX_CPUS {
+                let bits = usize::BITS as usize;
+                self.0[cpu / bits] |= 1usize << (cpu % bits);
+            }
+        }
+        fn contains(&self, cpu: usize) -> bool {
+            if cpu >= MAX_CPUS {
+                return false;
+            }
+            let bits = usize::BITS as usize;
+            (self.0[cpu / bits] & (1usize << (cpu % bits))) != 0
+        }
+    }
+
+    extern "C" {
+        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut CpuSet) -> i32;
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;
+    }
+
+    pub fn get_current() -> Option<CpuSet> {
+        let mut mask = CpuSet::empty();
+        let rc = unsafe { sched_getaffinity(0, std::mem::size_of::<CpuSet>(), &mut mask) };
+        if rc == 0 {
+            Some(mask)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_current(mask: &CpuSet) {
+        unsafe {
+            let _ = sched_setaffinity(0, std::mem::size_of::<CpuSet>(), mask);
+        }
+    }
+
+    fn parse_size_kb(s: &str) -> u64 {
+        let s = s.trim();
+        if let Some(n) = s.strip_suffix('K') {
+            n.parse().unwrap_or(0)
+        } else if let Some(n) = s.strip_suffix('M') {
+            n.parse::<u64>().unwrap_or(0) * 1024
+        } else if let Some(n) = s.strip_suffix('G') {
+            n.parse::<u64>().unwrap_or(0) * 1024 * 1024
+        } else {
+            s.parse().unwrap_or(0)
+        }
+    }
+
+    /// On multi-L3-domain CPUs (e.g. dual-CCD Ryzen / X3D or multi-socket),
+    /// keep a pool whose threads fit inside a single L3 cache domain on the
+    /// physical cores of the largest allowed L3 domain. Avoids cross-CCD
+    /// atomic bounce latency on short decode dispatches, SMT sibling
+    /// collisions, and spilling weights onto a smaller non-V-Cache CCD.
+    /// Always respects the thread's existing affinity mask and `VOXASR_NO_AFFINITY=1`.
+    pub fn select_l3_domain(threads: usize) -> (Option<CpuSet>, Option<(ThreadId, CpuSet)>) {
+        if threads <= 1 || std::env::var("VOXASR_NO_AFFINITY").map(|v| v == "1").unwrap_or(false) {
+            return (None, None);
+        }
+        let Some(orig) = get_current() else {
+            return (None, None);
+        };
+        // Keyed by shared_cpu_list string -> (l3_kb, map of (pkg, core) -> lowest cpu id).
+        let mut domains: BTreeMap<String, (u64, BTreeMap<(u32, u32), usize>)> = BTreeMap::new();
+        for cpu in 0..MAX_CPUS {
+            if !orig.contains(cpu) {
+                continue;
+            }
+            let base = format!("/sys/devices/system/cpu/cpu{}", cpu);
+            let Ok(shared) = fs::read_to_string(format!("{}/cache/index3/shared_cpu_list", base)) else {
+                continue;
+            };
+            let shared = shared.trim().to_string();
+            if shared.is_empty() {
+                continue;
+            }
+            let l3_kb = fs::read_to_string(format!("{}/cache/index3/size", base))
+                .map(|s| parse_size_kb(&s))
+                .unwrap_or(0);
+            let pkg: u32 = fs::read_to_string(format!("{}/topology/physical_package_id", base))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            let core: u32 = fs::read_to_string(format!("{}/topology/core_id", base))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(cpu as u32);
+            let entry = domains.entry(shared).or_insert_with(|| (l3_kb, BTreeMap::new()));
+            entry.0 = entry.0.max(l3_kb);
+            entry.1.entry((pkg, core)).or_insert(cpu);
+        }
+        // Only restrict when multiple L3 domains are visible and the best
+        // domain has enough physical cores for the whole pool.
+        if domains.len() < 2 {
+            return (None, None);
+        }
+        let best = domains
+            .into_values()
+            .filter(|(_, cores)| cores.len() >= threads)
+            .max_by_key(|(l3_kb, cores)| (*l3_kb, cores.len()));
+        let Some((_, cores)) = best else {
+            return (None, None);
+        };
+        let mut mask = CpuSet::empty();
+        for &cpu in cores.values() {
+            mask.set(cpu);
+        }
+        set_current(&mask);
+        (Some(mask), Some((std::thread::current().id(), orig)))
     }
 }
 

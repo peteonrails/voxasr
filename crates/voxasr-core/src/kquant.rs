@@ -168,6 +168,44 @@ pub fn quantize_rows_q8k(
     }
 }
 
+/// One row of `x` (`k` values, a multiple of 256) quantized to Q8_K.
+pub fn quantize_row_q8k(x: &[f32], q: &mut [u8], d: &mut [f32], s: &mut [i32]) {
+    let nb = x.len() / QK_K;
+    for blk in 0..nb {
+        let src = &x[blk * QK_K..(blk + 1) * QK_K];
+        let qo = &mut q[blk * QK_K..(blk + 1) * QK_K];
+        let so = &mut s[blk * 16..(blk + 1) * 16];
+        let mut amax = 0.0f32;
+        let mut max = 0.0f32;
+        for &v in src {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            qo.fill(0);
+            so.fill(0);
+            d[blk] = 0.0;
+            continue;
+        }
+        let iscale = -127.0 / max;
+        for g in 0..16 {
+            let mut sum = 0i32;
+            for i in 0..16 {
+                let idx = 16 * g + i;
+                let v = (iscale * src[idx]).round_ties_even() as i32;
+                let qb = v.min(127) as i8;
+                qo[idx] = qb as u8;
+                sum += qb as i32;
+            }
+            so[g] = sum;
+        }
+        d[blk] = 1.0 / iscale;
+    }
+}
+
 /// The Q8_K-quantized values of a row as f32 (`q * d`), for checks.
 pub fn q8k_values(q: &[u8], d: f32, out: &mut [f32]) {
     for i in 0..out.len() {

@@ -170,10 +170,8 @@ fn host(g: &Gguf, src: &dyn TensorSource, name: &str, n: usize) -> Result<Vec<f3
 
 /// Bytes per row of `cols` values of GGUF type `ty`.
 fn row_bytes(ty: u32, cols: usize, name: &str) -> Result<usize, String> {
-    match ty {
-        TYPE_F32 => Ok(cols * 4),
-        TYPE_F16 => Ok(cols * 2),
-        TYPE_Q8_0 if cols % 32 == 0 => Ok(cols / 32 * 34),
+    match gguf::block_info(ty) {
+        Some((qk, bs)) if cols % qk == 0 => Ok((cols / qk) * bs),
         _ => Err(format!("{}: unsupported type {} for {} columns", name, ty, cols)),
     }
 }
@@ -183,11 +181,27 @@ fn upload(sink: &mut dyn WeightSink, ty: u32, bytes: &[u8], rows: usize, cols: u
     let r = match ty {
         TYPE_F16 => sink.weight_f16(&[bytes], rows, cols),
         TYPE_Q8_0 => sink.weight_q8_0(&[bytes], rows, cols),
+        gguf::TYPE_BF16 if cols % 2 == 0 => {
+            let mut f16 = Vec::with_capacity(rows * cols * 2);
+            gguf::convert_bf16_to_f16(bytes, &mut f16);
+            sink.weight_f16(&[&f16], rows, cols)
+        }
+        t if gguf::is_q8_convertible(t) && cols % 32 == 0 => {
+            let mut q8 = Vec::with_capacity(rows * (cols / 32) * 34);
+            gguf::convert_to_q8_0(t, bytes, &mut q8).map_err(|e| format!("{}: {}", name, e))?;
+            sink.weight_q8_0(&[&q8], rows, cols)
+        }
+        gguf::TYPE_Q4_K | gguf::TYPE_Q5_K | gguf::TYPE_Q6_K if cols % 256 == 0 => {
+            let dt = match ty {
+                gguf::TYPE_Q4_K => crate::ops::DType::Q4K,
+                gguf::TYPE_Q5_K => crate::ops::DType::Q5K,
+                _ => crate::ops::DType::Q6K,
+            };
+            sink.weight_kquant(&[bytes], rows, cols, dt)
+        }
         _ => {
-            let mut v = Vec::with_capacity(rows * cols);
-            for c in bytes.as_chunks::<4>().0 {
-                v.push(f32::from_le_bytes(*c));
-            }
+            let mut v = vec![0.0f32; rows * cols];
+            gguf::dequant_slice(ty, bytes, &mut v).map_err(|e| format!("{}: {}", name, e))?;
             sink.weight_f32(&v, rows, cols)
         }
     };

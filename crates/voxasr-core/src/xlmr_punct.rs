@@ -46,6 +46,7 @@ enum WordEmb {
     Q8_0 { data: Vec<u8>, cols: usize },
     F16 { data: Vec<u16>, cols: usize },
     F32 { data: Vec<f32>, cols: usize },
+    Other { data: Vec<u8>, dtype: u32, cols: usize },
 }
 
 impl WordEmb {
@@ -74,7 +75,16 @@ impl WordEmb {
                 let data = gguf::to_f32(g, src, idx)?;
                 Ok(Self::F32 { data, cols })
             }
-            other => Err(format!("{}: unsupported embedding dtype {}", name, other)),
+            other => {
+                let (qk, _) = gguf::block_info(other).ok_or_else(|| format!("{}: unsupported embedding dtype {}", name, other))?;
+                if cols % qk == 0 {
+                    let data = g.tensor_vec(src, idx)?;
+                    Ok(Self::Other { data, dtype: other, cols })
+                } else {
+                    let data = gguf::to_f32(g, src, idx)?;
+                    Ok(Self::F32 { data, cols })
+                }
+            }
         }
     }
 
@@ -101,6 +111,16 @@ impl WordEmb {
             Self::F32 { data, cols } => {
                 let row_slice = &data[row * cols..(row + 1) * cols];
                 for (o, &v) in dst.iter_mut().zip(row_slice.iter()) {
+                    *o += v;
+                }
+            }
+            Self::Other { data, dtype, cols } => {
+                let (qk, bs) = gguf::block_info(*dtype).expect("WordEmb validated dtype");
+                let row_bytes = (*cols / qk) * bs;
+                let mut tmp = vec![0.0f32; *cols];
+                gguf::dequant_slice(*dtype, &data[row * row_bytes..(row + 1) * row_bytes], &mut tmp)
+                    .expect("WordEmb validated row shape");
+                for (o, &v) in dst.iter_mut().zip(tmp.iter()) {
                     *o += v;
                 }
             }

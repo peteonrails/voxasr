@@ -99,16 +99,12 @@ impl<'a> Cur<'a> {
 
 /// ggml type ids, block size in values and in bytes.
 fn ggml_type(t: i32) -> Option<(u32, usize, usize)> {
-    match t {
-        0 => Some((gguf::TYPE_F32, 1, 4)),
-        1 => Some((gguf::TYPE_F16, 1, 2)),
-        2 => Some((2, 32, 18)),
-        3 => Some((3, 32, 20)),
-        6 => Some((6, 32, 22)),
-        7 => Some((7, 32, 24)),
-        8 => Some((gguf::TYPE_Q8_0, 32, 34)),
-        _ => None,
+    if t < 0 {
+        return None;
     }
+    let dt = t as u32;
+    let (qk, bs) = gguf::block_info(dt)?;
+    Some((dt, qk, bs))
 }
 
 fn header_part(b: &[u8]) -> Result<(Hparams, Vec<f32>, usize, usize, Vec<Vec<u8>>, usize), String> {
@@ -577,7 +573,7 @@ pub fn tokenize(vocab: &Vocab, text: &[u8]) -> Vec<usize> {
     out
 }
 
-/// A matrix's rows on the host, for embedding lookups (F32, F16 or Q8_0).
+/// A matrix's rows on the host, for embedding lookups.
 pub struct EmbedRows {
     bytes: Vec<u8>,
     dtype: u32,
@@ -585,31 +581,27 @@ pub struct EmbedRows {
 }
 
 impl EmbedRows {
+    fn load(g: &Gguf, src: &dyn TensorSource, index: usize, cols: usize, name: &str) -> Result<Self, String> {
+        let dtype = g.tensors[index].dtype;
+        let (qk, _) = gguf::block_info(dtype).ok_or_else(|| format!("{}: unsupported type {}", name, dtype))?;
+        if cols % qk == 0 {
+            Ok(EmbedRows { bytes: g.tensor_vec(src, index)?, dtype, cols })
+        } else {
+            let vals = gguf::to_f32(g, src, index)?;
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(EmbedRows { bytes, dtype: gguf::TYPE_F32, cols })
+        }
+    }
+
     pub fn row(&self, r: usize, out: &mut [f32]) {
         let c = self.cols;
-        match self.dtype {
-            gguf::TYPE_F32 => {
-                for i in 0..c {
-                    let b = 4 * (r * c + i);
-                    out[i] = f32::from_le_bytes([self.bytes[b], self.bytes[b + 1], self.bytes[b + 2], self.bytes[b + 3]]);
-                }
-            }
-            gguf::TYPE_F16 => {
-                for i in 0..c {
-                    let b = 2 * (r * c + i);
-                    out[i] = gguf::f16_to_f32((self.bytes[b] as u16) | ((self.bytes[b + 1] as u16) << 8));
-                }
-            }
-            _ => {
-                let row = &self.bytes[r * c / 32 * 34..(r + 1) * c / 32 * 34];
-                for (bi, blk) in row.chunks(34).enumerate() {
-                    let d = gguf::f16_to_f32((blk[0] as u16) | ((blk[1] as u16) << 8));
-                    for i in 0..32 {
-                        out[bi * 32 + i] = d * (blk[2 + i] as i8 as f32);
-                    }
-                }
-            }
-        }
+        let (qk, bs) = gguf::block_info(self.dtype).expect("EmbedRows validated dtype");
+        let row_bytes = (c / qk) * bs;
+        let slice = &self.bytes[r * row_bytes..(r + 1) * row_bytes];
+        gguf::dequant_slice(self.dtype, slice, &mut out[..c]).expect("EmbedRows validated row shape");
     }
 }
 
@@ -750,11 +742,7 @@ pub fn load(h: &Header, src: &dyn TensorSource, sink: &mut dyn WeightSink) -> Re
     let ln_post = norm(g, src, sink, "encoder.ln_post", d)?;
     let dec_pos = vec_of(g, src, "decoder.positional_embedding", hp.n_text_ctx * d)?;
     let ti = tensor(g, "decoder.token_embedding.weight", hp.n_vocab * d)?;
-    let et = g.tensors[ti].dtype;
-    if !matches!(et, gguf::TYPE_F32 | gguf::TYPE_F16 | gguf::TYPE_Q8_0) {
-        return Err(String::from("decoder.token_embedding.weight: unsupported type"));
-    }
-    let embed = EmbedRows { bytes: g.tensor_vec(src, ti)?, dtype: et, cols: d };
+    let embed = EmbedRows::load(g, src, ti, d, "decoder.token_embedding.weight")?;
     let head = mat(g, src, sink, &[String::from("decoder.token_embedding.weight")], hp.n_vocab, d)?;
     let mut dec = Vec::with_capacity(hp.n_text_layer);
     for l in 0..hp.n_text_layer {

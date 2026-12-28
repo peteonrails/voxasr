@@ -62,54 +62,26 @@ impl HostRows {
     pub fn from_gguf(g: &Gguf, src: &dyn TensorSource, name: &str, rows: usize, cols: usize) -> Result<Self, String> {
         let i = g.expect(name, &[cols as u64, rows as u64])?;
         let dtype = g.tensors[i].dtype;
-        if !matches!(dtype, gguf::TYPE_F32 | gguf::TYPE_F16 | gguf::TYPE_Q8_0 | gguf::TYPE_Q4_K | gguf::TYPE_Q5_K | gguf::TYPE_Q6_K) {
-            return Err(format!("{}: unsupported type", name));
+        let (qk, _) = gguf::block_info(dtype).ok_or_else(|| format!("{}: unsupported type {}", name, dtype))?;
+        if cols % qk == 0 {
+            Ok(HostRows { bytes: g.tensor_vec(src, i)?, dtype, cols })
+        } else {
+            let vals = gguf::to_f32(g, src, i)?;
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(HostRows { bytes, dtype: gguf::TYPE_F32, cols })
         }
-        Ok(HostRows { bytes: g.tensor_vec(src, i)?, dtype, cols })
     }
 
     /// Row `r`, dequantized as `gguf::to_f32` would.
     pub fn row(&self, r: usize, out: &mut [f32]) {
         let c = self.cols;
-        match self.dtype {
-            gguf::TYPE_F32 => {
-                for i in 0..c {
-                    let b = 4 * (r * c + i);
-                    out[i] = f32::from_le_bytes([self.bytes[b], self.bytes[b + 1], self.bytes[b + 2], self.bytes[b + 3]]);
-                }
-            }
-            gguf::TYPE_F16 => {
-                for i in 0..c {
-                    let b = 2 * (r * c + i);
-                    out[i] = gguf::f16_to_f32((self.bytes[b] as u16) | ((self.bytes[b + 1] as u16) << 8));
-                }
-            }
-            gguf::TYPE_Q8_0 => {
-                let row = &self.bytes[r * c / 32 * 34..(r + 1) * c / 32 * 34];
-                for (bi, blk) in row.chunks(34).enumerate() {
-                    let d = gguf::f16_to_f32((blk[0] as u16) | ((blk[1] as u16) << 8));
-                    for i in 0..32 {
-                        out[bi * 32 + i] = d * (blk[2 + i] as i8 as f32);
-                    }
-                }
-            }
-            _ => {
-                let bs = match self.dtype {
-                    gguf::TYPE_Q4_K => crate::kquant::Q4K_BLOCK,
-                    gguf::TYPE_Q5_K => crate::kquant::Q5K_BLOCK,
-                    _ => crate::kquant::Q6K_BLOCK,
-                };
-                let row = &self.bytes[r * c / 256 * bs..(r + 1) * c / 256 * bs];
-                for (bi, blk) in row.chunks(bs).enumerate() {
-                    let o = &mut out[bi * 256..(bi + 1) * 256];
-                    match self.dtype {
-                        gguf::TYPE_Q4_K => crate::kquant::dequant_q4k(blk, o),
-                        gguf::TYPE_Q5_K => crate::kquant::dequant_q5k(blk, o),
-                        _ => crate::kquant::dequant_q6k(blk, o),
-                    }
-                }
-            }
-        }
+        let (qk, bs) = gguf::block_info(self.dtype).expect("HostRows validated dtype");
+        let row_bytes = (c / qk) * bs;
+        let slice = &self.bytes[r * row_bytes..(r + 1) * row_bytes];
+        gguf::dequant_slice(self.dtype, slice, &mut out[..c]).expect("HostRows validated row shape");
     }
 }
 
@@ -267,12 +239,7 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     let proj = mat(g, src, ops, "enc_dec_proj.weight", &[d_enc as u64, d64], d, d_enc)?;
     let proj_b = vecw(g, src, ops, "enc_dec_proj.bias", d)?;
     let embed = mat(g, src, ops, "dec.embed.token.weight", &[d64, v64], vocab_n, d)?;
-    let ei = g.expect("dec.embed.token.weight", &[d64, v64])?;
-    let et = g.tensors[ei].dtype;
-    if !matches!(et, gguf::TYPE_F32 | gguf::TYPE_F16 | gguf::TYPE_Q8_0 | gguf::TYPE_Q4_K | gguf::TYPE_Q5_K | gguf::TYPE_Q6_K) {
-        return Err(String::from("dec.embed.token.weight: unsupported type"));
-    }
-    let embed_rows = HostRows { bytes: g.tensor_vec(src, ei)?, dtype: et, cols: d };
+    let embed_rows = HostRows::from_gguf(g, src, "dec.embed.token.weight", vocab_n, d)?;
     let head = if g.get_bool("stt.cohere.head.tied_weights")? { embed } else { mat(g, src, ops, "head.weight", &[d64, v64], vocab_n, d)? };
     let pos = host(g, src, "dec.embed.pos_enc", &[d64, max_seq as u64])?;
     let mut layers = Vec::with_capacity(n_layers);

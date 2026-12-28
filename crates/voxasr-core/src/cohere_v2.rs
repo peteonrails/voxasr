@@ -167,6 +167,11 @@ fn stacked_pair(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, a: &
 }
 
 fn cat_bias_pair(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, a: &str, b: &str, n_each: usize) -> Result<Weight, String> {
+    g.expect(a, &[n_each as u64])?;
+    g.expect(b, &[n_each as u64])?;
+    if let Some(w) = ops.take_cached(1, 2 * n_each, crate::ops::DType::F32) {
+        return Ok(w);
+    }
     let mut all = host(g, src, a, &[n_each as u64])?;
     all.extend_from_slice(&host(g, src, b, &[n_each as u64])?);
     ops.weight_f32(&all, 1, 2 * n_each).map_err(|e| format!("{}: {}", a, e))
@@ -245,16 +250,21 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     let f3 = s2_len(s2_len(s2_len(n_mels)));
     let out_in = c * f3;
     let out_w = {
-        let raw = host(g, src, "enc.pre_encode.out.weight", &[out_in as u64, enc_d64])?;
-        let mut dst = vec![0.0f32; raw.len()];
-        for o in 0..enc_d {
-            for ch in 0..c {
-                for f in 0..f3 {
-                    dst[o * out_in + f * c + ch] = raw[o * out_in + ch * f3 + f];
+        g.expect("enc.pre_encode.out.weight", &[out_in as u64, enc_d64])?;
+        if let Some(w) = ops.take_cached(enc_d, out_in, crate::ops::DType::F32) {
+            w
+        } else {
+            let raw = host(g, src, "enc.pre_encode.out.weight", &[out_in as u64, enc_d64])?;
+            let mut dst = vec![0.0f32; raw.len()];
+            for o in 0..enc_d {
+                for ch in 0..c {
+                    for f in 0..f3 {
+                        dst[o * out_in + f * c + ch] = raw[o * out_in + ch * f3 + f];
+                    }
                 }
             }
+            ops.weight_f32(&dst, enc_d, out_in).map_err(|e| format!("enc.pre_encode.out.weight: {}", e))?
         }
-        ops.weight_f32(&dst, enc_d, out_in).map_err(|e| format!("enc.pre_encode.out.weight: {}", e))?
     };
     let sub = Subsampler {
         channels: c,
@@ -275,43 +285,76 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     let mut enc_layers = Vec::with_capacity(enc_n_layers);
     for li in 0..enc_n_layers {
         let p = |s: &str| format!("enc.blocks.{}.{}", li, s);
-        let bw = host(g, src, &p("conv.bn.weight"), &[enc_d64])?;
-        let bb = host(g, src, &p("conv.bn.bias"), &[enc_d64])?;
-        let bm = host(g, src, &p("conv.bn.running_mean"), &[enc_d64])?;
-        let bv = host(g, src, &p("conv.bn.running_var"), &[enc_d64])?;
-        let dwb = if conv_bias { host(g, src, &p("conv.depthwise.bias"), &[enc_d64])? } else { vec![0.0f32; enc_d] };
-        let mut scale = vec![0.0f32; enc_d];
-        let mut shift = vec![0.0f32; enc_d];
-        for j in 0..enc_d {
-            let s = bw[j] / (bv[j] + bn_eps).sqrt();
-            scale[j] = s;
-            shift[j] = bb[j] - bm[j] * s + dwb[j] * s;
-        }
         let ff1_gate_up_b = if mlp_bias { Some(cat_bias_pair(g, src, ops, &p("ff1.gate_proj.bias"), &p("ff1.up_proj.bias"), enc_d_ff)?) } else { None };
         let ff2_gate_up_b = if mlp_bias { Some(cat_bias_pair(g, src, ops, &p("ff2.gate_proj.bias"), &p("ff2.up_proj.bias"), enc_d_ff)?) } else { None };
+        let norm_ff1 = vecw(g, src, ops, &p("norm_ff1.weight"), enc_d)?;
+        let ff1_gate_up = stacked_pair(g, src, ops, &p("ff1.gate_proj.weight"), &p("ff1.up_proj.weight"), enc_d_ff, enc_d)?;
+        let ff1_down = mat(g, src, ops, &p("ff1.down_proj.weight"), &[enc_d_ff as u64, enc_d64], enc_d, enc_d_ff)?;
+        let ff1_down_b = opt_vec(g, src, ops, &p("ff1.down_proj.bias"), enc_d, mlp_bias)?;
+        let norm_attn = vecw(g, src, ops, &p("norm_attn.weight"), enc_d)?;
+        let q = mat(g, src, ops, &p("attn.linear_q.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?;
+        let q_b = opt_vec(g, src, ops, &p("attn.linear_q.bias"), enc_d, attn_bias)?;
+        let k = mat(g, src, ops, &p("attn.linear_k.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?;
+        let k_b = opt_vec(g, src, ops, &p("attn.linear_k.bias"), enc_d, attn_bias)?;
+        let v = mat(g, src, ops, &p("attn.linear_v.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?;
+        let v_b = opt_vec(g, src, ops, &p("attn.linear_v.bias"), enc_d, attn_bias)?;
+        let out = mat(g, src, ops, &p("attn.linear_out.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?;
+        let out_b = opt_vec(g, src, ops, &p("attn.linear_out.bias"), enc_d, attn_out_bias)?;
+        let q_norm = vecw(g, src, ops, &p("attn.q_norm.weight"), enc_dk)?;
+        let k_norm = vecw(g, src, ops, &p("attn.k_norm.weight"), enc_dk)?;
+        let norm_conv = vecw(g, src, ops, &p("norm_conv.weight"), enc_d)?;
+        let pw1 = mat(g, src, ops, &p("conv.pointwise1.weight"), &[enc_d64, 2 * enc_d64], 2 * enc_d, enc_d)?;
+        let pw1_b = opt_vec(g, src, ops, &p("conv.pointwise1.bias"), 2 * enc_d, conv_bias)?;
+        let dw = mat(g, src, ops, &p("conv.depthwise.weight"), &[kconv as u64, 1, enc_d64], enc_d, kconv)?;
+        let (bn_scale, bn_shift) = {
+            g.expect(&p("conv.bn.weight"), &[enc_d64])?;
+            g.expect(&p("conv.bn.bias"), &[enc_d64])?;
+            g.expect(&p("conv.bn.running_mean"), &[enc_d64])?;
+            g.expect(&p("conv.bn.running_var"), &[enc_d64])?;
+            if conv_bias {
+                g.expect(&p("conv.depthwise.bias"), &[enc_d64])?;
+            }
+            if let (Some(sc), Some(sh)) = (ops.take_cached(1, enc_d, crate::ops::DType::F32), ops.take_cached(1, enc_d, crate::ops::DType::F32)) {
+                (sc, sh)
+            } else {
+                let bw = host(g, src, &p("conv.bn.weight"), &[enc_d64])?;
+                let bb = host(g, src, &p("conv.bn.bias"), &[enc_d64])?;
+                let bm = host(g, src, &p("conv.bn.running_mean"), &[enc_d64])?;
+                let bv = host(g, src, &p("conv.bn.running_var"), &[enc_d64])?;
+                let dwb = if conv_bias { host(g, src, &p("conv.depthwise.bias"), &[enc_d64])? } else { vec![0.0f32; enc_d] };
+                let mut scale = vec![0.0f32; enc_d];
+                let mut shift = vec![0.0f32; enc_d];
+                for j in 0..enc_d {
+                    let s = bw[j] / (bv[j] + bn_eps).sqrt();
+                    scale[j] = s;
+                    shift[j] = bb[j] - bm[j] * s + dwb[j] * s;
+                }
+                (ops.weight_f32(&scale, 1, enc_d)?, ops.weight_f32(&shift, 1, enc_d)?)
+            }
+        };
         enc_layers.push(EncLayer {
-            norm_ff1: vecw(g, src, ops, &p("norm_ff1.weight"), enc_d)?,
-            ff1_gate_up: stacked_pair(g, src, ops, &p("ff1.gate_proj.weight"), &p("ff1.up_proj.weight"), enc_d_ff, enc_d)?,
+            norm_ff1,
+            ff1_gate_up,
             ff1_gate_up_b,
-            ff1_down: mat(g, src, ops, &p("ff1.down_proj.weight"), &[enc_d_ff as u64, enc_d64], enc_d, enc_d_ff)?,
-            ff1_down_b: opt_vec(g, src, ops, &p("ff1.down_proj.bias"), enc_d, mlp_bias)?,
-            norm_attn: vecw(g, src, ops, &p("norm_attn.weight"), enc_d)?,
-            q: mat(g, src, ops, &p("attn.linear_q.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?,
-            q_b: opt_vec(g, src, ops, &p("attn.linear_q.bias"), enc_d, attn_bias)?,
-            k: mat(g, src, ops, &p("attn.linear_k.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?,
-            k_b: opt_vec(g, src, ops, &p("attn.linear_k.bias"), enc_d, attn_bias)?,
-            v: mat(g, src, ops, &p("attn.linear_v.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?,
-            v_b: opt_vec(g, src, ops, &p("attn.linear_v.bias"), enc_d, attn_bias)?,
-            out: mat(g, src, ops, &p("attn.linear_out.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?,
-            out_b: opt_vec(g, src, ops, &p("attn.linear_out.bias"), enc_d, attn_out_bias)?,
-            q_norm: vecw(g, src, ops, &p("attn.q_norm.weight"), enc_dk)?,
-            k_norm: vecw(g, src, ops, &p("attn.k_norm.weight"), enc_dk)?,
-            norm_conv: vecw(g, src, ops, &p("norm_conv.weight"), enc_d)?,
-            pw1: mat(g, src, ops, &p("conv.pointwise1.weight"), &[enc_d64, 2 * enc_d64], 2 * enc_d, enc_d)?,
-            pw1_b: opt_vec(g, src, ops, &p("conv.pointwise1.bias"), 2 * enc_d, conv_bias)?,
-            dw: mat(g, src, ops, &p("conv.depthwise.weight"), &[kconv as u64, 1, enc_d64], enc_d, kconv)?,
-            bn_scale: ops.weight_f32(&scale, 1, enc_d)?,
-            bn_shift: ops.weight_f32(&shift, 1, enc_d)?,
+            ff1_down,
+            ff1_down_b,
+            norm_attn,
+            q,
+            q_b,
+            k,
+            k_b,
+            v,
+            v_b,
+            out,
+            out_b,
+            q_norm,
+            k_norm,
+            norm_conv,
+            pw1,
+            pw1_b,
+            dw,
+            bn_scale,
+            bn_shift,
             pw2: mat(g, src, ops, &p("conv.pointwise2.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?,
             pw2_b: opt_vec(g, src, ops, &p("conv.pointwise2.bias"), enc_d, conv_bias)?,
             norm_ff2: vecw(g, src, ops, &p("norm_ff2.weight"), enc_d)?,

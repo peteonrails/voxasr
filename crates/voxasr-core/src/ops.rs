@@ -135,6 +135,12 @@ pub trait WeightSink {
     fn weight_in_file(&mut self, _file_offset: usize, _rows: usize, _cols: usize, _dtype: DType) -> Option<Weight> {
         None
     }
+    /// If this sink replays pre-packed weights (e.g. from a panel cache),
+    /// claim the next weight without requiring the caller to read or convert
+    /// tensor bytes from the source. Normal packing sinks return `None`.
+    fn take_cached(&mut self, _rows: usize, _cols: usize, _dtype: DType) -> Option<Weight> {
+        None
+    }
 }
 
 pub trait Ops {

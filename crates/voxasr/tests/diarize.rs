@@ -600,3 +600,95 @@ fn nemotron3_diar_prod_dims_q8_0_cpu_and_vulkan() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn nemotron3_diar_panel_cache_roundtrip() {
+    use std::sync::Arc;
+    use voxasr::core::cpu::{CpuCacheReplay, CpuLoader, CpuOps};
+    use voxasr::core::diarize::Mode;
+    use voxasr::core::gguf::{self, MemSource, TensorSource};
+    use voxasr::core::mel::Frontend;
+    use voxasr::core::nemotron3_diar::{self, Config, Stream};
+    use voxasr::core::ops::DType;
+    use voxasr::core::par::Serial;
+
+    let raw = synthetic_nemotron3_diar_gguf();
+    let g = gguf::parse(&raw).expect("parse synthetic nemotron3_diar");
+    let src = MemSource(raw.clone());
+    let par: Arc<dyn voxasr::core::par::Parallel> = Arc::new(Serial);
+
+    // 1. Cold pack via CpuLoader and verify BF16 weights upcast losslessly to F32.
+    let mut loader = CpuLoader::new(par.clone());
+    let def_orig = nemotron3_diar::load(&g, &src, &mut loader).expect("load orig");
+    assert_eq!(def_orig.pre_encode_proj_w.dtype, DType::F32);
+    assert_eq!(def_orig.blocks[0].attn_qkv_w.dtype, DType::F32);
+    assert_eq!(def_orig.upsample_w.dtype, DType::F16);
+    let weights_orig = loader.finish();
+
+    // 2. Replay via CpuCacheReplay with a source that only allows reading the 3
+    // host-side f32 arrays (frontend.window, frontend.mel_filterbank, diar.sil_emb),
+    // proving all matrix/norm/bias weights short-circuit through take_cached.
+    struct HostOnlySource {
+        inner: MemSource,
+        allowed: Vec<(u64, u64)>,
+    }
+    impl TensorSource for HostOnlySource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+            let end = offset + dst.len() as u64;
+            if self.allowed.iter().any(|&(a, b)| offset >= a && end <= b) {
+                self.inner.read_at(offset, dst)
+            } else {
+                Err(format!("unexpected weight tensor read at {}..{} on cache hit", offset, end))
+            }
+        }
+    }
+    let allowed: Vec<(u64, u64)> = ["frontend.window", "frontend.mel_filterbank", "diar.sil_emb"]
+        .iter()
+        .map(|name| {
+            let i = g.find(name).unwrap();
+            let t = &g.tensors[i];
+            (t.start as u64, (t.start + t.nbytes) as u64)
+        })
+        .collect();
+    let host_only = HostOnlySource { inner: MemSource(raw), allowed };
+
+    let mut replay = CpuCacheReplay::new(weights_orig.clone());
+    let def_cached = nemotron3_diar::load(&g, &host_only, &mut replay).expect("replay nemotron3_diar");
+    let weights_cached = replay.finish().expect("replay finish");
+
+    // 3. Run streaming diarization on both and assert bit-exact parity.
+    let pcm: Vec<f32> = (0..25_600).map(|i| 0.3 * (i as f32 * 0.04).sin()).collect();
+    let ks = voxasr::available_kernels()[0];
+    let run_one = |def: &nemotron3_diar::Nemotron3Diar, weights: Arc<voxasr::core::cpu::CpuWeights>| -> Vec<f32> {
+        let m = &def.mel;
+        let mut fe = Frontend::new(voxasr::core::mel::MelConfig {
+            sample_rate: m.sample_rate,
+            n_fft: m.n_fft,
+            win_length: m.win_length,
+            hop: m.hop,
+            n_mels: m.n_mels,
+            f_min: m.f_min,
+            f_max: m.f_max,
+            preemph: m.preemph,
+            normalize: m.normalize,
+        })
+        .unwrap();
+        fe.set_tables(Some(&def.mel_filters), Some(&def.mel_window)).unwrap();
+        let cfg = Config { mode: Mode::FixedGrid, params: def.params(voxasr::Preset::Default), threshold: 0.5 };
+        let mut ops = CpuOps::new(weights, ks, par.clone());
+        let plan = def.plan(&mut ops, &cfg.params).unwrap();
+        let mut st = Stream::new(def, cfg, 1);
+        let mut out = st.feed(def, &fe, &mut ops, &plan, par.as_ref(), &pcm).unwrap().probs;
+        out.extend(st.flush(def, &fe, &mut ops, &plan, par.as_ref()).unwrap().probs);
+        out
+    };
+    let p_orig = run_one(&def_orig, weights_orig);
+    let p_cached = run_one(&def_cached, weights_cached);
+    assert_eq!(p_orig.len(), p_cached.len());
+    for (i, (a, b)) in p_orig.iter().zip(&p_cached).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "nemotron3_diar cache mismatch at {}: {} vs {}", i, a, b);
+    }
+}

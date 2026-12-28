@@ -26,7 +26,8 @@ use voxasr_core::canary::{self, Canary};
 use voxasr_core::cohere::{self, Cohere, DecPlan};
 use voxasr_core::cohere_v2::{self, CohereV2};
 use voxasr_core::conformer::{encoder_len, rel_positions, Plan, Positions};
-use voxasr_core::cpu::{CpuLoader, CpuOps, CpuWeights};
+use voxasr_core::cpu::{CpuCacheReplay, CpuLoader, CpuOps, CpuWeights};
+use voxasr_core::ops::WeightSink;
 use voxasr_core::dolphin::{self, Dolphin};
 use voxasr_core::ecapa::{self, Ecapa};
 use voxasr_core::gigaam::{self, GigaAm};
@@ -350,12 +351,11 @@ impl Runtime {
         }
         let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
         let tl = Instant::now();
-        {
-            let src = FileSource::open(path).map_err(Error::Model)?;
-            let g = gguf::read_header(&src).map_err(Error::Model)?;
-            if let Arch::Ecapa = arch(&g)? {
-                return self.load_ecapa(path);
-            }
+        let src_file = FileSource::open(path).map_err(Error::Model)?;
+        let g = gguf::read_header(&src_file).map_err(Error::Model)?;
+        let a = arch(&g)?;
+        if let Arch::Ecapa = a {
+            return self.load_ecapa_with_header(path, g);
         }
         // One Vulkan instance for the listing and the device: `devices()`
         // alone would create one and drop it, and the device open below
@@ -364,45 +364,72 @@ impl Runtime {
         let selected = self.select(choice)?;
         let (backend, def, device, info, model_id) = match selected {
             Selected::Cpu | Selected::Hexagon(_) | Selected::Metal(_) => {
-                let src = MmapSource::open(path).map_err(Error::Model)?;
-                let g = gguf::read_header(&src).map_err(Error::Model)?;
+                drop(src_file);
                 if trace {
-                    eprintln!("load: map and parse {:.1} ms", ms(tl));
+                    eprintln!("load: parse header {:.1} ms", ms(tl));
                 }
-                let mut loader = CpuLoader::new(self.load_par.clone()).with_advise(crate::source::advise_hugepages);
-                let def = match arch(&g)? {
-                    Arch::Parakeet => Def::Parakeet(parakeet::load_on(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
-                    Arch::GigaAm => Def::GigaAm(gigaam::load(&g, &src, &mut loader, true, self.load_par.as_ref()).map_err(Error::Model)?),
-                    Arch::SenseVoice => Def::SenseVoice(sensevoice::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Paraformer => Def::Paraformer(paraformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Omnilingual => Def::Omnilingual(omnilingual::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Dolphin => Def::Dolphin(dolphin::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Nemotron3Diar => Def::Nemotron3Diar(nemotron3_diar::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Canary => Def::Canary(canary::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::CohereV2 => Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Moonshine => Def::Moonshine(moonshine::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Qwen3Asr => Def::Qwen3Asr(qwen3_asr::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Voxtral => Def::Voxtral(voxtral::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::KyutaiStt => Def::KyutaiStt(kyutai_stt::load(&g, &src, &mut loader).map_err(Error::Model)?),
-                    Arch::Ecapa => unreachable!("ECAPA loads on the host"),
+                let load_arch = |g: &Gguf, src: &dyn TensorSource, sink: &mut dyn WeightSink| -> Result<Def, Error> {
+                    Ok(match a {
+                        Arch::Parakeet => Def::Parakeet(parakeet::load_on(g, src, sink, true, self.load_par.as_ref()).map_err(Error::Model)?),
+                        Arch::GigaAm => Def::GigaAm(gigaam::load(g, src, sink, true, self.load_par.as_ref()).map_err(Error::Model)?),
+                        Arch::SenseVoice => Def::SenseVoice(sensevoice::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Paraformer => Def::Paraformer(paraformer::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Omnilingual => Def::Omnilingual(omnilingual::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Dolphin => Def::Dolphin(dolphin::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Sortformer => Def::Sortformer(sortformer::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Nemotron3Diar => Def::Nemotron3Diar(nemotron3_diar::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Canary => Def::Canary(canary::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Cohere => Def::Cohere(cohere::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::CohereV2 => Def::CohereV2(cohere_v2::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Moonshine => Def::Moonshine(moonshine::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Qwen3Asr => Def::Qwen3Asr(qwen3_asr::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Voxtral => Def::Voxtral(voxtral::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::KyutaiStt => Def::KyutaiStt(kyutai_stt::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::Ecapa => unreachable!("ECAPA loads on the host"),
+                    })
                 };
-                let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
-                if trace {
-                    eprintln!("load: weights packed {:.1} ms", ms(tl));
-                }
-                // Unmapping 1.2 GB of populated pages takes tens of ms: do it
-                // off the caller's path.
-                let _ = std::thread::Builder::new().name(String::from("voxasr-unmap")).spawn(move || drop(src));
-                (Backend::Cpu(loader.finish()), def, format!("cpu ({})", self.ks.name), info(&g, g.file_len as u64), id)
+                // Try the read-only mmap panel cache first; fall back seamlessly
+                // to full in-memory packing on miss or mismatch.
+                let hit = crate::cache::load_cached(path).and_then(|(cached_w, cached_id)| {
+                    let src = MmapSource::open(path).ok()?.with_shared_bytes(true);
+                    let mut replay = CpuCacheReplay::new(cached_w);
+                    let def = load_arch(&g, &src, &mut replay).ok()?;
+                    let weights = replay.finish().ok()?;
+                    Some((weights, def, cached_id))
+                });
+                let (weights, def, id) = if let Some((weights, def, id)) = hit {
+                    if trace {
+                        eprintln!("load: panel cache hit {:.1} ms", ms(tl));
+                    }
+                    (weights, def, id)
+                } else {
+                    let src = MmapSource::open(path).map_err(Error::Model)?;
+                    src.advise_willneed();
+                    if trace {
+                        eprintln!("load: map and advise {:.1} ms", ms(tl));
+                    }
+                    let mut loader = CpuLoader::new(self.load_par.clone()).with_advise(crate::source::advise_hugepages);
+                    let def = load_arch(&g, &src, &mut loader)?;
+                    let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
+                    let weights = loader.finish();
+                    if trace {
+                        eprintln!("load: weights packed {:.1} ms", ms(tl));
+                    }
+                    crate::cache::save_cached(path, &weights, id);
+                    if trace {
+                        eprintln!("load: panel cache saved {:.1} ms", ms(tl));
+                    }
+                    // Unmapping populated pages takes tens of ms: do it off the caller's path.
+                    let _ = std::thread::Builder::new().name(String::from("voxasr-unmap")).spawn(move || drop(src));
+                    (weights, def, id)
+                };
+                (Backend::Cpu(weights), def, format!("cpu ({})", self.ks.name), info(&g, g.file_len as u64), id)
             }
             Selected::Vulkan(desc) => {
                 // Only the header is read on the host; the tensor data goes
                 // from the file to the GPU in one pass (VkLoader::load_bulk).
-                let src = FileSource::open(path).map_err(Error::Model)?;
-                let g = gguf::read_header(&src).map_err(Error::Model)?;
+                let src = src_file;
                 let instance = self.instance().map_err(Error::Device)?;
                 let ctx = DeviceCtx::open(instance, desc.index).map_err(Error::Device)?;
                 if trace {
@@ -411,7 +438,6 @@ impl Runtime {
                 // Before any weight: see `arena_reserve`.
                 let reserve = ctx.buffer(arena_reserve(), false).ok();
                 let mut loader = VkLoader::new(&ctx)?;
-                let a = arch(&g)?;
                 let skip_host_emb = |name: &str| match a {
                     Arch::XlmrPunct => name == "emb.word.weight",
                     Arch::Voxtral => name == "dec.embed_tokens.weight",
@@ -546,9 +572,8 @@ impl Runtime {
 
     /// An ECAPA-TDNN speaker-embedding model. Small models run on the host
     /// whatever device was asked for.
-    fn load_ecapa(&self, path: &str) -> Result<Arc<Model>, Error> {
+    fn load_ecapa_with_header(&self, path: &str, g: Gguf) -> Result<Arc<Model>, Error> {
         let src = MmapSource::open(path).map_err(Error::Model)?;
-        let g = gguf::read_header(&src).map_err(Error::Model)?;
         let mut loader = CpuLoader::new(self.load_par.clone());
         let def = ecapa::load(&g, &src, &mut loader).map_err(Error::Model)?;
         let model_id = gguf::model_id(&g, &src).map_err(Error::Model)?;

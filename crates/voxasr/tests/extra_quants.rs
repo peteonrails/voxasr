@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 use voxasr::{available_kernels, Runtime};
-use voxasr_core::cpu::{CpuLoader, CpuOps};
+use voxasr_core::cpu::{CpuCacheReplay, CpuLoader, CpuOps};
 use voxasr_core::gguf::{
-    self, parse, to_f32, MemSource, TYPE_BF16, TYPE_Q2_K, TYPE_Q3_K, TYPE_Q4_0, TYPE_Q4_1, TYPE_Q5_0, TYPE_Q5_1,
+    self, parse, to_f32, MemSource, TensorSource, TYPE_BF16, TYPE_Q2_K, TYPE_Q3_K, TYPE_Q4_0, TYPE_Q4_1, TYPE_Q5_0, TYPE_Q5_1,
 };
 use voxasr_core::kernels::f32_to_f16;
 use voxasr_core::load::mat;
@@ -283,4 +283,85 @@ fn gguf_type_for_name(name: &str) -> u32 {
         "Q3_K" => gguf::TYPE_Q3_K,
         _ => unreachable!(),
     }
+}
+
+struct NoReadSource(u64);
+
+impl TensorSource for NoReadSource {
+    fn len(&self) -> u64 {
+        self.0
+    }
+    fn read_at(&self, _offset: u64, _dst: &mut [u8]) -> Result<(), String> {
+        Err(String::from("unexpected tensor read on panel cache hit"))
+    }
+}
+
+#[test]
+fn extra_quants_cpu_cache_replay_skips_reads_and_matches_exact() {
+    let (rows, cols) = (64usize, 512usize);
+    let mut tensor_blobs: Vec<Vec<u8>> = Vec::new();
+    for (i, &(dtype, _, _, _)) in CASES.iter().enumerate() {
+        tensor_blobs.push(make_quant_bytes(dtype, rows * cols, 0xaa00 + i as u32 * 149));
+    }
+    let dims = [cols as u64, rows as u64];
+    let entries: Vec<(&str, &[u64], u32, &[u8])> = CASES
+        .iter()
+        .zip(&tensor_blobs)
+        .map(|(&(_, name, _, _), blob)| (name, &dims[..], gguf_type_for_name(name), blob.as_slice()))
+        .collect();
+    let raw = build_gguf(&entries);
+    let g = parse(&raw).unwrap();
+    let file_len = raw.len() as u64;
+    let src = MemSource(raw);
+    let par: Arc<dyn voxasr_core::par::Parallel> = Arc::new(Serial);
+
+    // 1. Pack via CpuLoader (cache miss path).
+    let mut loader = CpuLoader::new(par.clone());
+    let mut orig_weights = Vec::new();
+    for &(_, name, want_dt, _) in CASES {
+        let w = mat(&g, &src, &mut loader, name, &dims, rows, cols).unwrap();
+        assert_eq!(w.dtype, want_dt);
+        orig_weights.push(w);
+    }
+    let packed = loader.finish();
+
+    // 2. Replay via CpuCacheReplay with NoReadSource: must hit take_cached on every
+    // extra-quant weight without touching any tensor bytes.
+    let no_read = NoReadSource(file_len);
+    let mut replay = CpuCacheReplay::new(packed.clone());
+    let mut replay_weights = Vec::new();
+    for &(_, name, want_dt, _) in CASES {
+        let w = mat(&g, &no_read, &mut replay, name, &dims, rows, cols).unwrap();
+        assert_eq!(w.dtype, want_dt);
+        replay_weights.push(w);
+    }
+    let replayed = replay.finish().unwrap();
+
+    // 3. Verify bit-exact matmul parity between original and replayed weights.
+    let ks = available_kernels()[0];
+    let m = 7usize;
+    let x: Vec<f32> = (0..m * cols).map(|i| ((i * 23 % 89) as f32 - 44.0) * 0.025).collect();
+    let mut ops_orig = CpuOps::new(packed, ks, par.clone());
+    let mut ops_rep = CpuOps::new(replayed, ks, par);
+    let a1 = ops_orig.arena_create();
+    let a2 = ops_rep.arena_create();
+    let x1 = ops_orig.buffer(a1, x.len()).unwrap();
+    let o1 = ops_orig.buffer(a1, m * rows).unwrap();
+    let x2 = ops_rep.buffer(a2, x.len()).unwrap();
+    let o2 = ops_rep.buffer(a2, m * rows).unwrap();
+    ops_orig.write(x1, &x).unwrap();
+    ops_rep.write(x2, &x).unwrap();
+    for (idx, &(_, name, _, _)) in CASES.iter().enumerate() {
+        ops_orig.matmul(x1, &orig_weights[idx], None, o1, m, Act::None, 0.0);
+        ops_rep.matmul(x2, &replay_weights[idx], None, o2, m, Act::None, 0.0);
+        let mut g1 = vec![0.0f32; m * rows];
+        let mut g2 = vec![0.0f32; m * rows];
+        ops_orig.read(o1, &mut g1).unwrap();
+        ops_rep.read(o2, &mut g2).unwrap();
+        for (k, (u, v)) in g1.iter().zip(&g2).enumerate() {
+            assert_eq!(u.to_bits(), v.to_bits(), "{}: mismatch at {}", name, k);
+        }
+    }
+    ops_orig.arena_free(a1);
+    ops_rep.arena_free(a2);
 }

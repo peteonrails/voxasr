@@ -24,7 +24,7 @@ use crate::diarize::{Mode, Turn, Update};
 use crate::gguf::{self, Gguf, TensorSource, TYPE_BF16};
 use crate::load::{host, key_usize, mat_from, norm, vecw};
 use crate::mel::{Frontend, MelConfig};
-use crate::ops::{Act, ArenaId, Buf, EngineError, Ops, Weight, WeightSink};
+use crate::ops::{Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
 use crate::par::Parallel;
 use crate::sortformer::Preset;
 
@@ -341,6 +341,9 @@ impl Nemotron3Diar {
 fn diar_mat(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, dims: &[u64], rows: usize, cols: usize) -> Result<Weight, String> {
     let i = g.expect(name, dims)?;
     if g.tensors[i].dtype == TYPE_BF16 {
+        if let Some(w) = ops.take_cached(rows, cols, DType::F32) {
+            return Ok(w);
+        }
         let v = gguf::to_f32(g, src, i)?;
         return ops.weight_f32(&v, rows, cols).map_err(|e| format!("{}: {}", name, e));
     }

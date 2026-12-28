@@ -50,9 +50,28 @@ pub struct DecLayer {
     pub ff_out_b: Weight,
 }
 
+enum HostBytes {
+    Owned(Vec<u8>),
+    Shared {
+        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        start: usize,
+        len: usize,
+    },
+}
+
+impl HostBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            HostBytes::Owned(v) => v,
+            HostBytes::Shared { backing, start, len } => &backing.as_ref().as_ref()[*start..*start + *len],
+        }
+    }
+}
+
 /// A matrix's rows on the host, as stored, for embedding lookups.
 pub struct HostRows {
-    bytes: Vec<u8>,
+    bytes: HostBytes,
     dtype: u32,
     cols: usize,
 }
@@ -61,26 +80,33 @@ impl HostRows {
     /// Load a `[rows][cols]` tensor's raw bytes from GGUF for host embedding lookups.
     pub fn from_gguf(g: &Gguf, src: &dyn TensorSource, name: &str, rows: usize, cols: usize) -> Result<Self, String> {
         let i = g.expect(name, &[cols as u64, rows as u64])?;
-        let dtype = g.tensors[i].dtype;
+        let t = &g.tensors[i];
+        let dtype = t.dtype;
         let (qk, _) = gguf::block_info(dtype).ok_or_else(|| format!("{}: unsupported type {}", name, dtype))?;
         if cols % qk == 0 {
-            Ok(HostRows { bytes: g.tensor_vec(src, i)?, dtype, cols })
+            let bytes = if let Some((backing, start)) = src.shared_bytes(t.start as u64, t.nbytes) {
+                HostBytes::Shared { backing, start, len: t.nbytes }
+            } else {
+                HostBytes::Owned(g.tensor_vec(src, i)?)
+            };
+            Ok(HostRows { bytes, dtype, cols })
         } else {
             let vals = gguf::to_f32(g, src, i)?;
             let mut bytes = Vec::with_capacity(vals.len() * 4);
             for v in vals {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
-            Ok(HostRows { bytes, dtype: gguf::TYPE_F32, cols })
+            Ok(HostRows { bytes: HostBytes::Owned(bytes), dtype: gguf::TYPE_F32, cols })
         }
     }
 
     /// Row `r`, dequantized as `gguf::to_f32` would.
     pub fn row(&self, r: usize, out: &mut [f32]) {
         let c = self.cols;
+        let bytes = self.bytes.as_slice();
         let (qk, bs) = gguf::block_info(self.dtype).expect("HostRows validated dtype");
         let row_bytes = (c / qk) * bs;
-        let slice = &self.bytes[r * row_bytes..(r + 1) * row_bytes];
+        let slice = &bytes[r * row_bytes..(r + 1) * row_bytes];
         gguf::dequant_slice(self.dtype, slice, &mut out[..c]).expect("HostRows validated row shape");
     }
 }

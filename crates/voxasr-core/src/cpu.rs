@@ -41,6 +41,8 @@ pub struct Span {
 pub enum CpuMat {
     /// Row-major f32 (vectors and matrices only used by element-wise ops).
     Rows(Vec<f32>),
+    /// Row-major f32 stored in the `f32s` arena (e.g. from a read-only cache).
+    RowsArena(Span),
     /// f32 panels `[np][k][16]`.
     F32 { n: usize, k: usize, np: usize, at: Span },
     /// binary16 panels `[np][k][16]`.
@@ -60,30 +62,51 @@ pub enum CpuMat {
 /// and large enough that most of it lies in whole 2 MB pages.
 const CHUNK_BYTES: usize = 64 << 20;
 
-/// Packed matrices of one element type, in large chunks, each matrix
-/// starting on a 64-byte boundary.
-pub struct Arena<T> {
-    chunks: Vec<Vec<T>>,
-    /// Elements used in the last chunk (from its aligned start).
-    used: usize,
-    /// Each chunk's first 64-byte aligned element.
-    start: Vec<usize>,
+/// Read-only contiguous backing storage for an [`Arena`].
+///
+/// The facade crate implements this over a read-only `mmap` panel cache while
+/// `voxasr-core` stays 100% safe Rust. Implementations must guarantee that
+/// the slice starts on a 64-byte boundary so panel offsets remain 64-byte
+/// aligned.
+pub trait ArenaBacking<T>: Send + Sync {
+    fn as_slice(&self) -> &[T];
+}
+
+/// Packed matrices of one element type, either in owned 64-byte-aligned heap
+/// chunks or in a read-only shared backing (e.g. a memory-mapped panel cache).
+pub enum Arena<T> {
+    Owned {
+        chunks: Vec<Vec<T>>,
+        /// Elements used in the last chunk (from its aligned start).
+        used: usize,
+        /// Each chunk's first 64-byte aligned element.
+        start: Vec<usize>,
+    },
+    Backed(Arc<dyn ArenaBacking<T>>),
 }
 
 impl<T: Default + Clone> Arena<T> {
     fn new() -> Arena<T> {
-        Arena { chunks: Vec::new(), used: 0, start: Vec::new() }
+        Arena::Owned { chunks: Vec::new(), used: 0, start: Vec::new() }
+    }
+
+    /// Construct a read-only arena backed by `backing`.
+    pub fn from_backing(backing: Arc<dyn ArenaBacking<T>>) -> Arena<T> {
+        Arena::Backed(backing)
     }
 
     fn alloc(&mut self, len: usize, advise: Option<Advise>) -> Span {
+        let Arena::Owned { chunks, used, start } = self else {
+            panic!("Arena::alloc on read-only backed arena");
+        };
         let size = std::mem::size_of::<T>();
         let align = 64 / size;
-        let room = match self.chunks.last() {
-            Some(c) => c.len() - self.start[self.chunks.len() - 1],
+        let room = match chunks.last() {
+            Some(c) => c.len() - start[chunks.len() - 1],
             None => 0,
         };
-        let at = (self.used + align - 1) / align * align;
-        if self.chunks.is_empty() || at + len > room {
+        let at = (*used + align - 1) / align * align;
+        if chunks.is_empty() || at + len > room {
             let n = (CHUNK_BYTES / size).max(len) + align;
             let v = vec![T::default(); n];
             if let Some(a) = advise {
@@ -91,24 +114,59 @@ impl<T: Default + Clone> Arena<T> {
             }
             let addr = v.as_ptr() as usize;
             let first = ((64 - addr % 64) % 64) / size;
-            self.chunks.push(v);
-            self.start.push(first);
-            self.used = len;
-            return Span { chunk: self.chunks.len() - 1, off: first, len };
+            chunks.push(v);
+            start.push(first);
+            *used = len;
+            return Span { chunk: chunks.len() - 1, off: first, len };
         }
-        self.used = at + len;
-        let c = self.chunks.len() - 1;
-        Span { chunk: c, off: self.start[c] + at, len }
+        *used = at + len;
+        let c = chunks.len() - 1;
+        Span { chunk: c, off: start[c] + at, len }
     }
 
+    #[inline]
     pub fn slice(&self, s: Span) -> &[T] {
-        &self.chunks[s.chunk][s.off..s.off + s.len]
+        match self {
+            Arena::Owned { chunks, .. } => &chunks[s.chunk][s.off..s.off + s.len],
+            Arena::Backed(b) => &b.as_slice()[s.off..s.off + s.len],
+        }
     }
 
     fn slice_mut(&mut self, s: Span) -> &mut [T] {
-        &mut self.chunks[s.chunk][s.off..s.off + s.len]
+        let Arena::Owned { chunks, .. } = self else {
+            panic!("Arena::slice_mut on read-only backed arena");
+        };
+        &mut chunks[s.chunk][s.off..s.off + s.len]
     }
 }
+
+/// Bytes per serialized [`CpuMat`] record in a panel cache table.
+pub const CACHE_MAT_RECORD_BYTES: usize = 32;
+
+/// Signature of the CPU panel packing layout (PANEL, Q8/K-quant block sizes).
+/// Included in panel cache headers so any layout change automatically
+/// invalidates stale caches.
+pub const PANEL_CACHE_LAYOUT_SIG: u64 = ((PANEL as u64) & 0xff)
+    | (((Q8_BLOCK_BYTES as u64) & 0x3fff) << 8)
+    | (((kquant::Q4K_PANEL_BYTES as u64) & 0x3fff) << 22)
+    | (((kquant::Q5K_PANEL_BYTES as u64) & 0x3fff) << 36)
+    | (((kquant::Q6K_PANEL_BYTES as u64) & 0x3fff) << 50);
+
+/// Serialized descriptor table and arena element counts for saving [`CpuWeights`].
+pub struct WeightCacheLayout {
+    pub table: Vec<u8>,
+    pub n_mats: usize,
+    pub f32_len: usize,
+    pub f16_len: usize,
+    pub q8_len: usize,
+}
+
+#[inline]
+fn align_up(v: usize, align: usize) -> usize {
+    (v + align - 1) / align * align
+}
+
+const ZEROS_64: [u8; 64] = [0u8; 64];
 
 pub struct CpuWeights {
     pub mats: Vec<CpuMat>,
@@ -124,6 +182,7 @@ impl CpuWeights {
         for m in &self.mats {
             b += match m {
                 CpuMat::Rows(v) => v.len() * 4,
+                CpuMat::RowsArena(at) => at.len * 4,
                 CpuMat::F32 { at, .. } => at.len * 4,
                 CpuMat::F16 { at, .. } => at.len * 2,
                 CpuMat::Q8 { at, .. } | CpuMat::Q4K { at, .. } | CpuMat::Q5K { at, .. } | CpuMat::Q6K { at, .. } => at.len,
@@ -132,11 +191,327 @@ impl CpuWeights {
         b
     }
 
+    #[inline]
     pub fn rows(&self, w: &Weight) -> &[f32] {
         match &self.mats[w.id as usize] {
             CpuMat::Rows(v) => v,
+            CpuMat::RowsArena(at) => self.f32s.slice(*at),
             _ => &[],
         }
+    }
+
+    /// Compute the 64-byte-aligned panel cache layout and descriptor table.
+    pub fn cache_layout(&self) -> WeightCacheLayout {
+        let mut table = Vec::with_capacity(self.mats.len() * CACHE_MAT_RECORD_BYTES);
+        let mut f32_off = 0usize;
+        let mut f16_off = 0usize;
+        let mut q8_off = 0usize;
+        let mut push_rec = |kind: u8, n: usize, k: usize, np: usize, off: usize, len: usize| {
+            table.push(kind);
+            table.extend_from_slice(&[0u8; 3]);
+            table.extend_from_slice(&(n as u32).to_le_bytes());
+            table.extend_from_slice(&(k as u32).to_le_bytes());
+            table.extend_from_slice(&(np as u32).to_le_bytes());
+            table.extend_from_slice(&(off as u64).to_le_bytes());
+            table.extend_from_slice(&(len as u64).to_le_bytes());
+        };
+        for m in &self.mats {
+            match m {
+                CpuMat::Rows(v) => {
+                    f32_off = align_up(f32_off, 16);
+                    push_rec(0, 0, 0, 0, f32_off, v.len());
+                    f32_off += v.len();
+                }
+                CpuMat::RowsArena(at) => {
+                    f32_off = align_up(f32_off, 16);
+                    push_rec(0, 0, 0, 0, f32_off, at.len);
+                    f32_off += at.len;
+                }
+                CpuMat::F32 { n, k, np, at } => {
+                    f32_off = align_up(f32_off, 16);
+                    push_rec(1, *n, *k, *np, f32_off, at.len);
+                    f32_off += at.len;
+                }
+                CpuMat::F16 { n, k, np, at } => {
+                    f16_off = align_up(f16_off, 32);
+                    push_rec(2, *n, *k, *np, f16_off, at.len);
+                    f16_off += at.len;
+                }
+                CpuMat::Q8 { n, k, np, at } => {
+                    q8_off = align_up(q8_off, 64);
+                    push_rec(3, *n, *k, *np, q8_off, at.len);
+                    q8_off += at.len;
+                }
+                CpuMat::Q4K { n, k, np, at } => {
+                    q8_off = align_up(q8_off, 64);
+                    push_rec(4, *n, *k, *np, q8_off, at.len);
+                    q8_off += at.len;
+                }
+                CpuMat::Q5K { n, k, np, at } => {
+                    q8_off = align_up(q8_off, 64);
+                    push_rec(5, *n, *k, *np, q8_off, at.len);
+                    q8_off += at.len;
+                }
+                CpuMat::Q6K { n, k, np, at } => {
+                    q8_off = align_up(q8_off, 64);
+                    push_rec(6, *n, *k, *np, q8_off, at.len);
+                    q8_off += at.len;
+                }
+            }
+        }
+        WeightCacheLayout { table, n_mats: self.mats.len(), f32_len: f32_off, f16_len: f16_off, q8_len: q8_off }
+    }
+
+    /// Stream the `f32s` arena (all `Rows`, `RowsArena`, and `F32` panels)
+    /// in native-endian byte order, matching [`Self::cache_layout`].
+    pub fn write_f32_arena<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
+        let mut written = 0usize;
+        let mut buf = Vec::with_capacity(16384 * 4);
+        for m in &self.mats {
+            let slice: &[f32] = match m {
+                CpuMat::Rows(v) => v,
+                CpuMat::RowsArena(at) => self.f32s.slice(*at),
+                CpuMat::F32 { at, .. } => self.f32s.slice(*at),
+                _ => continue,
+            };
+            let aligned = align_up(written, 16);
+            let pad = (aligned - written) * 4;
+            if pad > 0 {
+                out.write_all(&ZEROS_64[..pad])?;
+            }
+            written = aligned;
+            for chunk in slice.chunks(16384) {
+                buf.clear();
+                for &x in chunk {
+                    buf.extend_from_slice(&x.to_ne_bytes());
+                }
+                out.write_all(&buf)?;
+            }
+            written += slice.len();
+        }
+        Ok(())
+    }
+
+    /// Stream the `f16s` arena in native-endian byte order, matching [`Self::cache_layout`].
+    pub fn write_f16_arena<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
+        let mut written = 0usize;
+        let mut buf = Vec::with_capacity(32768 * 2);
+        for m in &self.mats {
+            let CpuMat::F16 { at, .. } = m else { continue };
+            let slice = self.f16s.slice(*at);
+            let aligned = align_up(written, 32);
+            let pad = (aligned - written) * 2;
+            if pad > 0 {
+                out.write_all(&ZEROS_64[..pad])?;
+            }
+            written = aligned;
+            for chunk in slice.chunks(32768) {
+                buf.clear();
+                for &x in chunk {
+                    buf.extend_from_slice(&x.to_ne_bytes());
+                }
+                out.write_all(&buf)?;
+            }
+            written += slice.len();
+        }
+        Ok(())
+    }
+
+    /// Stream the `q8s` arena (all `Q8`, `Q4K`, `Q5K`, `Q6K` panels), matching [`Self::cache_layout`].
+    pub fn write_q8_arena<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
+        let mut written = 0usize;
+        for m in &self.mats {
+            let at = match m {
+                CpuMat::Q8 { at, .. } | CpuMat::Q4K { at, .. } | CpuMat::Q5K { at, .. } | CpuMat::Q6K { at, .. } => *at,
+                _ => continue,
+            };
+            let slice = self.q8s.slice(at);
+            let aligned = align_up(written, 64);
+            let pad = aligned - written;
+            if pad > 0 {
+                out.write_all(&ZEROS_64[..pad])?;
+            }
+            written = aligned;
+            out.write_all(slice)?;
+            written += slice.len();
+        }
+        Ok(())
+    }
+
+    /// Reconstruct [`CpuWeights`] from a serialized descriptor table and
+    /// read-only backed arenas. Validates every span's alignment, shape, and
+    /// bounds before returning.
+    pub fn from_cache(
+        table: &[u8],
+        f32s: Arc<dyn ArenaBacking<f32>>,
+        f16s: Arc<dyn ArenaBacking<u16>>,
+        q8s: Arc<dyn ArenaBacking<u8>>,
+    ) -> Result<Arc<CpuWeights>, String> {
+        if table.len() % CACHE_MAT_RECORD_BYTES != 0 {
+            return Err(String::from("panel cache: truncated table"));
+        }
+        let n_mats = table.len() / CACHE_MAT_RECORD_BYTES;
+        let f32_total = f32s.as_slice().len();
+        let f16_total = f16s.as_slice().len();
+        let q8_total = q8s.as_slice().len();
+        let mut mats = Vec::with_capacity(n_mats);
+        for rec in table.chunks_exact(CACHE_MAT_RECORD_BYTES) {
+            let kind = rec[0];
+            if rec[1] != 0 || rec[2] != 0 || rec[3] != 0 {
+                return Err(String::from("panel cache: non-zero padding in table"));
+            }
+            let n = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+            let k = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+            let np = u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+            let off_u64 = u64::from_le_bytes([rec[16], rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23]]);
+            let len_u64 = u64::from_le_bytes([rec[24], rec[25], rec[26], rec[27], rec[28], rec[29], rec[30], rec[31]]);
+            let off = usize::try_from(off_u64).map_err(|_| String::from("panel cache: offset overflow"))?;
+            let len = usize::try_from(len_u64).map_err(|_| String::from("panel cache: length overflow"))?;
+            let at = Span { chunk: 0, off, len };
+            let check_span = |total: usize, align: usize| -> Result<(), String> {
+                if off % align != 0 {
+                    return Err(String::from("panel cache: unaligned span"));
+                }
+                match off.checked_add(len) {
+                    Some(end) if end <= total => Ok(()),
+                    _ => Err(String::from("panel cache: span out of bounds")),
+                }
+            };
+            let mat = match kind {
+                0 => {
+                    if n != 0 || k != 0 || np != 0 {
+                        return Err(String::from("panel cache: bad rows descriptor"));
+                    }
+                    check_span(f32_total, 16)?;
+                    CpuMat::RowsArena(at)
+                }
+                1 => {
+                    if !packs(n, k) || np != kernels::panel_count(n) || np.checked_mul(k).and_then(|v| v.checked_mul(PANEL)) != Some(len) {
+                        return Err(String::from("panel cache: bad f32 descriptor"));
+                    }
+                    check_span(f32_total, 16)?;
+                    CpuMat::F32 { n, k, np, at }
+                }
+                2 => {
+                    if !packs(n, k) || np != kernels::panel_count(n) || np.checked_mul(k).and_then(|v| v.checked_mul(PANEL)) != Some(len) {
+                        return Err(String::from("panel cache: bad f16 descriptor"));
+                    }
+                    check_span(f16_total, 32)?;
+                    CpuMat::F16 { n, k, np, at }
+                }
+                3 => {
+                    if !packs(n, k) || k % 32 != 0 || np != kernels::panel_count(n) || np.checked_mul(k / 32).and_then(|v| v.checked_mul(Q8_BLOCK_BYTES)) != Some(len) {
+                        return Err(String::from("panel cache: bad q8 descriptor"));
+                    }
+                    check_span(q8_total, 64)?;
+                    CpuMat::Q8 { n, k, np, at }
+                }
+                4 | 5 | 6 => {
+                    let pbytes = match kind {
+                        4 => kquant::Q4K_PANEL_BYTES,
+                        5 => kquant::Q5K_PANEL_BYTES,
+                        _ => kquant::Q6K_PANEL_BYTES,
+                    };
+                    if !packs(n, k) || k % kquant::QK_K != 0 || np != kernels::panel_count(n) || np.checked_mul(k / kquant::QK_K).and_then(|v| v.checked_mul(pbytes)) != Some(len) {
+                        return Err(String::from("panel cache: bad kquant descriptor"));
+                    }
+                    check_span(q8_total, 64)?;
+                    match kind {
+                        4 => CpuMat::Q4K { n, k, np, at },
+                        5 => CpuMat::Q5K { n, k, np, at },
+                        _ => CpuMat::Q6K { n, k, np, at },
+                    }
+                }
+                _ => return Err(format!("panel cache: unknown mat kind {}", kind)),
+            };
+            mats.push(mat);
+        }
+        Ok(Arc::new(CpuWeights {
+            mats,
+            f32s: Arena::from_backing(f32s),
+            f16s: Arena::from_backing(f16s),
+            q8s: Arena::from_backing(q8s),
+        }))
+    }
+}
+
+/// Replays pre-packed [`CpuWeights`] through a model loader's [`WeightSink`]
+/// calls without reading or repacking tensor bytes from the model file.
+pub struct CpuCacheReplay {
+    weights: Arc<CpuWeights>,
+    next: usize,
+}
+
+impl CpuCacheReplay {
+    pub fn new(weights: Arc<CpuWeights>) -> CpuCacheReplay {
+        CpuCacheReplay { weights, next: 0 }
+    }
+
+    pub fn finish(self) -> Result<Arc<CpuWeights>, String> {
+        if self.next != self.weights.mats.len() {
+            return Err(format!("panel cache: consumed {} weights, expected {}", self.next, self.weights.mats.len()));
+        }
+        Ok(self.weights)
+    }
+
+    fn claim(&mut self, rows: usize, cols: usize, dtype: DType) -> Result<Weight, EngineError> {
+        let id = self.next;
+        let Some(mat) = self.weights.mats.get(id) else {
+            return Err(EngineError::Failed(String::from("panel cache: weight count mismatch")));
+        };
+        if !packs(rows, cols) {
+            let expected_len = rows.checked_mul(cols).ok_or_else(|| EngineError::Failed(String::from("panel cache: size overflow")))?;
+            let ok = match mat {
+                CpuMat::Rows(v) => v.len() == expected_len,
+                CpuMat::RowsArena(at) => at.len == expected_len,
+                _ => false,
+            };
+            if !ok {
+                return Err(EngineError::Failed(String::from("panel cache: rows weight mismatch")));
+            }
+            self.next += 1;
+            return Ok(Weight { id: id as u32, rows, cols, dtype: DType::F32 });
+        }
+        let ok = match (dtype, mat) {
+            (DType::F32, CpuMat::F32 { n, k, .. }) => *n == rows && *k == cols,
+            (DType::F16, CpuMat::F16 { n, k, .. }) => *n == rows && *k == cols,
+            (DType::Q8_0, CpuMat::Q8 { n, k, .. }) => *n == rows && *k == cols,
+            (DType::Q4K, CpuMat::Q4K { n, k, .. }) => *n == rows && *k == cols,
+            (DType::Q5K, CpuMat::Q5K { n, k, .. }) => *n == rows && *k == cols,
+            (DType::Q6K, CpuMat::Q6K { n, k, .. }) => *n == rows && *k == cols,
+            _ => false,
+        };
+        if !ok {
+            return Err(EngineError::Failed(String::from("panel cache: packed weight mismatch")));
+        }
+        self.next += 1;
+        Ok(Weight { id: id as u32, rows, cols, dtype })
+    }
+}
+
+impl WeightSink for CpuCacheReplay {
+    fn take_cached(&mut self, rows: usize, cols: usize, dtype: DType) -> Option<Weight> {
+        self.claim(rows, cols, dtype).ok()
+    }
+
+    fn weight_f16(&mut self, _parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        self.claim(rows, cols, DType::F16)
+    }
+
+    fn weight_f32(&mut self, _data: &[f32], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        self.claim(rows, cols, DType::F32)
+    }
+
+    fn weight_q8_0(&mut self, _parts: &[&[u8]], rows: usize, cols: usize) -> Result<Weight, EngineError> {
+        self.claim(rows, cols, DType::Q8_0)
+    }
+
+    fn weight_kquant(&mut self, _parts: &[&[u8]], rows: usize, cols: usize, dtype: DType) -> Result<Weight, EngineError> {
+        self.claim(rows, cols, dtype)
+    }
+
+    fn weight_in_file(&mut self, _file_offset: usize, rows: usize, cols: usize, dtype: DType) -> Option<Weight> {
+        self.claim(rows, cols, dtype).ok()
     }
 }
 
@@ -509,7 +884,8 @@ impl CpuOps {
             return;
         }
         let weights = self.weights.clone();
-        if let CpuMat::Rows(wr) = &weights.mats[w.id as usize] {
+        if matches!(weights.mats[w.id as usize], CpuMat::Rows(_) | CpuMat::RowsArena(_)) {
+            let wr = weights.rows(w);
             let ks = self.ks;
             let mut tmp = vec![0.0f32; n];
             for r in 0..m {
@@ -539,7 +915,7 @@ impl CpuOps {
             CpuMat::Q4K { n, k, np, at } => (*n, *k, *np, Wsrc::Q4K(weights.q8s.slice(*at))),
             CpuMat::Q5K { n, k, np, at } => (*n, *k, *np, Wsrc::Q5K(weights.q8s.slice(*at))),
             CpuMat::Q6K { n, k, np, at } => (*n, *k, *np, Wsrc::Q6K(weights.q8s.slice(*at))),
-            CpuMat::Rows(_) => unreachable!(),
+            CpuMat::Rows(_) | CpuMat::RowsArena(_) => unreachable!(),
         };
         let ks = self.ks;
         let par = self.par.clone();
@@ -1185,7 +1561,7 @@ impl Ops for CpuOps {
             return;
         }
         match &self.weights.mats[w.id as usize] {
-            CpuMat::Rows(_) => {
+            CpuMat::Rows(_) | CpuMat::RowsArena(_) => {
                 // Small matrices: a dot product per output.
                 let weights = self.weights.clone();
                 let wr = weights.rows(w);

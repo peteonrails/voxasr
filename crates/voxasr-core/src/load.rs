@@ -27,6 +27,21 @@ pub fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name
     let same = idx.iter().all(|&i| g.tensors[i].dtype == ty);
     let adjacent = idx.windows(2).all(|p| g.tensors[p[0]].start + g.tensors[p[0]].nbytes == g.tensors[p[1]].start);
     let dtype = dtype_of(ty);
+    let kquant = ty == TYPE_Q4_K || ty == TYPE_Q5_K || ty == TYPE_Q6_K;
+    let effective_dt = if same && (ty == TYPE_F16 || ty == TYPE_Q8_0 || (kquant && cols % 256 == 0)) {
+        dtype.unwrap()
+    } else if same && ty == TYPE_BF16 && cols % 2 == 0 {
+        DType::F16
+    } else if same && gguf::is_q8_convertible(ty) && cols % 32 == 0 {
+        DType::Q8_0
+    } else if idx.iter().all(|&i| gguf::block_info(g.tensors[i].dtype).is_some()) {
+        DType::F32
+    } else {
+        return Err(format!("{}: unsupported type {}", name, ty));
+    };
+    if let Some(w) = ops.take_cached(rows, cols, effective_dt) {
+        return Ok(w);
+    }
     if same && adjacent && ty != TYPE_F32 {
         if let Some(dt) = dtype {
             if let Some(w) = ops.weight_in_file(g.tensors[idx[0]].start, rows, cols, dt) {
@@ -34,7 +49,6 @@ pub fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name
             }
         }
     }
-    let kquant = ty == TYPE_Q4_K || ty == TYPE_Q5_K || ty == TYPE_Q6_K;
     if same && (ty == TYPE_F16 || ty == TYPE_Q8_0 || (kquant && cols % 256 == 0)) {
         let mut owned: Vec<Vec<u8>> = Vec::new();
         let mut borrowed: Vec<&[u8]> = Vec::new();
@@ -103,6 +117,9 @@ pub fn mat(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &st
 
 pub fn vecw(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, n: usize) -> Result<Weight, String> {
     let i = g.expect(name, &[n as u64])?;
+    if let Some(w) = ops.take_cached(1, n, DType::F32) {
+        return Ok(w);
+    }
     let v = gguf::to_f32(g, src, i)?;
     ops.weight_f32(&v, 1, n).map_err(|e| format!("{}: {}", name, e))
 }
@@ -206,23 +223,28 @@ pub fn encoder_with(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, 
     let f3 = if causal_sub { f3_causal } else { f3_sym };
     let out_in = c * f3;
     let out_w = {
-        // Reorder input columns from (channel, freq) to (freq, channel).
-        let src = host(g, src, "enc.pre_encode.out.weight", &[out_in as u64, d64])?;
-        let mut dst = vec![0.0f32; src.len()];
-        let mut o = 0;
-        while o < d {
-            let mut ch = 0;
-            while ch < c {
-                let mut f = 0;
-                while f < f3 {
-                    dst[o * out_in + f * c + ch] = src[o * out_in + ch * f3 + f];
-                    f += 1;
+        g.expect("enc.pre_encode.out.weight", &[out_in as u64, d64])?;
+        if let Some(w) = ops.take_cached(d, out_in, DType::F32) {
+            w
+        } else {
+            // Reorder input columns from (channel, freq) to (freq, channel).
+            let src = host(g, src, "enc.pre_encode.out.weight", &[out_in as u64, d64])?;
+            let mut dst = vec![0.0f32; src.len()];
+            let mut o = 0;
+            while o < d {
+                let mut ch = 0;
+                while ch < c {
+                    let mut f = 0;
+                    while f < f3 {
+                        dst[o * out_in + f * c + ch] = src[o * out_in + ch * f3 + f];
+                        f += 1;
+                    }
+                    ch += 1;
                 }
-                ch += 1;
+                o += 1;
             }
-            o += 1;
+            ops.weight_f32(&dst, d, out_in).map_err(|e| format!("enc.pre_encode.out.weight: {}", e))?
         }
-        ops.weight_f32(&dst, d, out_in).map_err(|e| format!("enc.pre_encode.out.weight: {}", e))?
     };
     let sub = Subsampler {
         channels: c,
@@ -251,10 +273,17 @@ pub fn encoder_with(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, 
         let vi = g.expect(&format!("{}.attn.linear_v.weight", p), &[d64, d64])?;
         let qkv = mat_from(g, src, ops, &format!("{}.attn.qkv", p), &[qi, ki, vi], 3 * d, d)?;
         let qkv_b = if b {
-            let mut all = host(g, src, &format!("{}.attn.linear_q.bias", p), &[d64])?;
-            all.extend_from_slice(&host(g, src, &format!("{}.attn.linear_k.bias", p), &[d64])?);
-            all.extend_from_slice(&host(g, src, &format!("{}.attn.linear_v.bias", p), &[d64])?);
-            Some(ops.weight_f32(&all, 1, 3 * d).map_err(|e| format!("{}.attn.qkv bias: {}", p, e))?)
+            g.expect(&format!("{}.attn.linear_q.bias", p), &[d64])?;
+            g.expect(&format!("{}.attn.linear_k.bias", p), &[d64])?;
+            g.expect(&format!("{}.attn.linear_v.bias", p), &[d64])?;
+            if let Some(w) = ops.take_cached(1, 3 * d, DType::F32) {
+                Some(w)
+            } else {
+                let mut all = host(g, src, &format!("{}.attn.linear_q.bias", p), &[d64])?;
+                all.extend_from_slice(&host(g, src, &format!("{}.attn.linear_k.bias", p), &[d64])?);
+                all.extend_from_slice(&host(g, src, &format!("{}.attn.linear_v.bias", p), &[d64])?);
+                Some(ops.weight_f32(&all, 1, 3 * d).map_err(|e| format!("{}.attn.qkv bias: {}", p, e))?)
+            }
         } else {
             None
         };
@@ -264,24 +293,35 @@ pub fn encoder_with(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, 
                 dw_b: opt_vec(g, src, ops, &format!("{}.conv.depthwise.bias", p), d, b)?,
             }
         } else {
-            // Fold BatchNorm (eval mode) into a per-channel scale and shift; the
-            // depthwise conv's bias, when there is one, goes into the shift:
-            // BN(conv(x) + b) = conv(x) * scale + (b * scale + shift).
-            let bw = host(g, src, &format!("{}.conv.bn.weight", p), &[d64])?;
-            let bb = host(g, src, &format!("{}.conv.bn.bias", p), &[d64])?;
-            let bm = host(g, src, &format!("{}.conv.bn.running_mean", p), &[d64])?;
-            let bv = host(g, src, &format!("{}.conv.bn.running_var", p), &[d64])?;
-            let dwb = if b { host(g, src, &format!("{}.conv.depthwise.bias", p), &[d64])? } else { vec![0.0f32; d] };
-            let mut scale = vec![0.0f32; d];
-            let mut shift = vec![0.0f32; d];
-            let mut j = 0;
-            while j < d {
-                let s = bw[j] / (bv[j] + 1e-5).sqrt();
-                scale[j] = s;
-                shift[j] = bb[j] - bm[j] * s + dwb[j] * s;
-                j += 1;
+            g.expect(&format!("{}.conv.bn.weight", p), &[d64])?;
+            g.expect(&format!("{}.conv.bn.bias", p), &[d64])?;
+            g.expect(&format!("{}.conv.bn.running_mean", p), &[d64])?;
+            g.expect(&format!("{}.conv.bn.running_var", p), &[d64])?;
+            if b {
+                g.expect(&format!("{}.conv.depthwise.bias", p), &[d64])?;
             }
-            ConvNorm::Batch { scale: ops.weight_f32(&scale, 1, d)?, shift: ops.weight_f32(&shift, 1, d)? }
+            if let (Some(scale), Some(shift)) = (ops.take_cached(1, d, DType::F32), ops.take_cached(1, d, DType::F32)) {
+                ConvNorm::Batch { scale, shift }
+            } else {
+                // Fold BatchNorm (eval mode) into a per-channel scale and shift; the
+                // depthwise conv's bias, when there is one, goes into the shift:
+                // BN(conv(x) + b) = conv(x) * scale + (b * scale + shift).
+                let bw = host(g, src, &format!("{}.conv.bn.weight", p), &[d64])?;
+                let bb = host(g, src, &format!("{}.conv.bn.bias", p), &[d64])?;
+                let bm = host(g, src, &format!("{}.conv.bn.running_mean", p), &[d64])?;
+                let bv = host(g, src, &format!("{}.conv.bn.running_var", p), &[d64])?;
+                let dwb = if b { host(g, src, &format!("{}.conv.depthwise.bias", p), &[d64])? } else { vec![0.0f32; d] };
+                let mut scale = vec![0.0f32; d];
+                let mut shift = vec![0.0f32; d];
+                let mut j = 0;
+                while j < d {
+                    let s = bw[j] / (bv[j] + 1e-5).sqrt();
+                    scale[j] = s;
+                    shift[j] = bb[j] - bm[j] * s + dwb[j] * s;
+                    j += 1;
+                }
+                ConvNorm::Batch { scale: ops.weight_f32(&scale, 1, d)?, shift: ops.weight_f32(&shift, 1, d)? }
+            }
         };
         let layer = ConformerLayer {
             norm_ff1: norm(g, src, ops, &format!("{}.norm_ff1", p), d)?,

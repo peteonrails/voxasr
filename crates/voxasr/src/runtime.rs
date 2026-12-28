@@ -37,6 +37,7 @@ use voxasr_core::kernels::KernelSet;
 use voxasr_core::kyutai_stt::{self, KyutaiStt};
 use voxasr_core::mel::{Frontend, MelConfig};
 use voxasr_core::moonshine::{self, Moonshine};
+use voxasr_core::nemotron3_diar::{self, Nemotron3Diar};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
 use voxasr_core::paraformer::{self, Paraformer};
@@ -377,6 +378,7 @@ impl Runtime {
                     Arch::Omnilingual => Def::Omnilingual(omnilingual::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Dolphin => Def::Dolphin(dolphin::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Sortformer => Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?),
+                    Arch::Nemotron3Diar => Def::Nemotron3Diar(nemotron3_diar::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Canary => Def::Canary(canary::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::Cohere => Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?),
                     Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?),
@@ -453,6 +455,7 @@ impl Runtime {
                     Arch::Omnilingual => (Def::Omnilingual(omnilingual::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Dolphin => (Def::Dolphin(dolphin::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Sortformer => (Def::Sortformer(sortformer::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::Nemotron3Diar => (Def::Nemotron3Diar(nemotron3_diar::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Canary => (Def::Canary(canary::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Cohere => (Def::Cohere(cohere::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
@@ -479,12 +482,13 @@ impl Runtime {
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
                 Def::Canary(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) | Def::Nemotron3Diar(_) => {}
             }
         }
         let mel = match &def {
             Def::Parakeet(p) => Some(&p.mel),
             Def::Sortformer(s) => Some(&s.mel),
+            Def::Nemotron3Diar(n) => Some(&n.mel),
             Def::Cohere(c) => Some(&c.mel),
             Def::Canary(c) => Some(&c.mel),
             Def::CohereV2(c) => Some(&c.mel),
@@ -529,6 +533,9 @@ impl Runtime {
             frontend.pad_frame = true;
             frontend.set_tables(c.mel_filters.as_deref(), c.mel_window.as_deref()).map_err(Error::Model)?;
         }
+        if let (Def::Nemotron3Diar(n), Some(frontend)) = (&def, frontend.as_mut()) {
+            frontend.set_tables(Some(&n.mel_filters), Some(&n.mel_window)).map_err(Error::Model)?;
+        }
         // The CPU path always keeps the host head: it decodes there.
         let host_decoder = host_decoder || matches!(backend, Backend::Cpu(_));
         if trace {
@@ -566,6 +573,7 @@ fn type_name(t: u32) -> String {
     match t {
         gguf::TYPE_F32 => String::from("F32"),
         gguf::TYPE_F16 => String::from("F16"),
+        gguf::TYPE_BF16 => String::from("BF16"),
         gguf::TYPE_Q8_0 => String::from("Q8_0"),
         gguf::TYPE_Q4_K => String::from("Q4_K"),
         gguf::TYPE_Q5_K => String::from("Q5_K"),
@@ -588,7 +596,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
     ModelInfo {
         architecture: g.get_str("general.architecture").unwrap_or("?").to_string(),
         head: match g.get_str("general.architecture") {
-            Ok("sortformer") => String::from("diarizer"),
+            Ok("sortformer") | Ok("nemotron3_diar") => String::from("diarizer"),
             Ok("canary") | Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") | Ok("voxtral") => String::from("transformer"),
             Ok("qwen3_asr") => String::from("llm"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
@@ -620,6 +628,7 @@ enum Arch {
     Omnilingual,
     Dolphin,
     Sortformer,
+    Nemotron3Diar,
     Canary,
     Cohere,
     CohereV2,
@@ -640,6 +649,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "omnilingual" => Ok(Arch::Omnilingual),
         "dolphin" => Ok(Arch::Dolphin),
         "sortformer" => Ok(Arch::Sortformer),
+        "nemotron3_diar" => Ok(Arch::Nemotron3Diar),
         "canary" => Ok(Arch::Canary),
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
@@ -664,6 +674,7 @@ pub(crate) enum Def {
     Omnilingual(Omnilingual),
     Dolphin(Dolphin),
     Sortformer(Sortformer),
+    Nemotron3Diar(Nemotron3Diar),
     Canary(Canary),
     Cohere(Cohere),
     CohereV2(CohereV2),
@@ -784,7 +795,16 @@ impl Model {
     /// Whether the model diarizes (`diarizer`), rather than transcribing
     /// (`session`) or embedding (`embedder`).
     pub fn is_diarizer(&self) -> bool {
-        matches!(self.def, Def::Sortformer(_))
+        matches!(self.def, Def::Sortformer(_) | Def::Nemotron3Diar(_))
+    }
+
+    /// Maximum speaker slots supported by a diarizer model (`None` otherwise).
+    pub fn max_speakers(&self) -> Option<usize> {
+        match &self.def {
+            Def::Sortformer(s) => Some(s.n_spk),
+            Def::Nemotron3Diar(n) => Some(n.n_spk),
+            _ => None,
+        }
     }
 
     /// Whether the model gives speaker embeddings (`embedder`).
@@ -863,7 +883,7 @@ impl Model {
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
             Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => {}
-            Def::Sortformer(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
+            Def::Sortformer(_) | Def::Nemotron3Diar(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
             Def::XlmrPunct(_) => return Err(Error::Model(String::from("a punctuation model has no transcription session (use punctuator)"))),

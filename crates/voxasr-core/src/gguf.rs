@@ -17,6 +17,7 @@ pub const TYPE_Q8_0: u32 = 8;
 pub const TYPE_Q4_K: u32 = 12;
 pub const TYPE_Q5_K: u32 = 13;
 pub const TYPE_Q6_K: u32 = 14;
+pub const TYPE_BF16: u32 = 30;
 
 pub enum Value {
     UInt(u64),
@@ -234,7 +235,7 @@ impl<'a> Cursor<'a> {
 pub fn type_size(dtype: u32, n: u64) -> Option<u64> {
     match dtype {
         TYPE_F32 => n.checked_mul(4),
-        TYPE_F16 => n.checked_mul(2),
+        TYPE_F16 | TYPE_BF16 => n.checked_mul(2),
         TYPE_Q8_0 => {
             if n % 32 != 0 {
                 None
@@ -550,7 +551,12 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
 }
 
-/// Decode a tensor of F32, F16, Q8_0, Q4_K, Q5_K or Q6_K into f32 values.
+/// IEEE bfloat16 to single, exact for every input.
+pub fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+/// Decode a tensor of F32, F16, BF16, Q8_0, Q4_K, Q5_K or Q6_K into f32 values.
 pub fn to_f32(g: &Gguf, src: &dyn TensorSource, index: usize) -> Result<Vec<f32>, String> {
     let t = &g.tensors[index];
     let owned: Vec<u8>;
@@ -579,6 +585,13 @@ pub fn to_f32(g: &Gguf, src: &dyn TensorSource, index: usize) -> Result<Vec<f32>
         while i < n {
             let b = 2 * i;
             out.push(f16_to_f32((bytes[b] as u16) | ((bytes[b + 1] as u16) << 8)));
+            i += 1;
+        }
+    } else if t.dtype == TYPE_BF16 {
+        let mut i = 0;
+        while i < n {
+            let b = 2 * i;
+            out.push(bf16_to_f32((bytes[b] as u16) | ((bytes[b + 1] as u16) << 8)));
             i += 1;
         }
     } else if t.dtype == TYPE_Q8_0 {

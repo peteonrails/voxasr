@@ -13,7 +13,7 @@
 //!   voxasr --bench-ops [--device D]                time each op at encoder sizes
 //!   voxasr --reload N <model.gguf> <audio.wav>     load, transcribe and drop N times;
 //!                                                  report RSS, open files and VRAM
-//!   voxasr diarize [options] <model.gguf> <wav>    speaker turns (Sortformer); see diarize.rs
+//!   voxasr diarize [options] <model.gguf> <wav>    speaker turns (Sortformer / Nemotron-3-Diarization); see diarize.rs
 //!   voxasr embed <model.gguf> <audio.wav> [--ranges S:E,...]
 //!   voxasr embed <model.gguf> --clips <list>       speaker embeddings (ECAPA-TDNN);
 //!                                                  see `voxasr embed --help`
@@ -53,7 +53,7 @@ use voxasr::{ms, Error, KernelChoice, Model, Runtime, RuntimeOptions, Transcript
 fn usage() -> ! {
     eprintln!("usage: voxasr [--device auto|cpu|vulkan|vulkan:N|metal|hexagon|npu] [--threads N] [--kernels K] [--runs N] [--timings] [--mem] [--words] [--fallback] [--language L] <model.gguf> <audio.wav>...");
     eprintln!("       voxasr --list-devices | --inspect <model> | --vram-ballast <MiB> <seconds> | --selftest | --compare <model> <wav>... | --bench-ops | --reload N <model> <wav>");
-    eprintln!("       voxasr diarize [options] <model.gguf> <wav>         (speaker turns, Sortformer)");
+    eprintln!("       voxasr diarize [options] <model.gguf> <wav>         (speaker turns, Sortformer / Nemotron-3-Diarization)");
     eprintln!("       voxasr embed <model.gguf> <wav> [--ranges S:E,...]   (see voxasr embed --help)");
     std::process::exit(2);
 }

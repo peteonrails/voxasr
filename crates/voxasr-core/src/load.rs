@@ -4,7 +4,7 @@
 //! the Parakeet and Sortformer GGUFs share.
 
 use crate::conformer::{ConformerLayer, ConvNorm, Encoder, Norm, Subsampler};
-use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
+use crate::gguf::{self, Gguf, TensorSource, TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 use crate::ops::{DType, Weight, WeightSink};
 
 pub fn dtype_of(t: u32) -> Option<DType> {
@@ -59,6 +59,13 @@ pub fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name
             _ => ops.weight_kquant(&borrowed, rows, cols, dtype.unwrap_or(DType::Q4K)),
         };
         return r.map_err(|e| format!("{}: {}", name, e));
+    }
+    if same && ty == TYPE_BF16 {
+        let mut all: Vec<f32> = Vec::with_capacity(rows * cols);
+        for &i in idx {
+            all.extend_from_slice(&gguf::to_f32(g, src, i)?);
+        }
+        return ops.weight_f32(&all, rows, cols).map_err(|e| format!("{}: {}", name, e));
     }
     if dtype.is_none() {
         return Err(format!("{}: unsupported type {}", name, ty));

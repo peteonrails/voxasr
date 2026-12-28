@@ -537,12 +537,48 @@ impl CpuOps {
         {
             let xs = &x[..m * k];
             if m == 1 {
-                if let Wsrc::F32(data) = w {
-                    matvec(ks, par.as_ref(), xs, data, n, k, np, bias, act, accumulate, &mut o[..n]);
-                    if let Some((a, b)) = post {
-                        affine(&mut o[..n], a, b);
+                match w {
+                    Wsrc::F32(data) => {
+                        matvec(ks, par.as_ref(), xs, data, n, k, np, bias, act, accumulate, &mut o[..n]);
+                        if let Some((a, b)) = post {
+                            affine(&mut o[..n], a, b);
+                        }
+                        return;
                     }
-                    return;
+                    Wsrc::Q8(data) => {
+                        let nb = k / 32;
+                        self.xq.resize(nb * 32, 0);
+                        self.xd.resize(nb, 0.0);
+                        (ks.quantize_rows_q8)(xs, 1, k, 1, 0, &mut self.xq, &mut self.xd);
+                        let (xq, xd) = (&self.xq[..nb * 32], &self.xd[..nb]);
+                        let g4 = 4 * nb * Q8_BLOCK_BYTES;
+                        matvec_by(ks, par.as_ref(), k, np, bias, act, accumulate, &mut o[..n], &|g, tmp| {
+                            (ks.matvec4_q8)(xq, xd, &data[g * g4..(g + 1) * g4], tmp);
+                        });
+                        if let Some((a, b)) = post {
+                            affine(&mut o[..n], a, b);
+                        }
+                        return;
+                    }
+                    Wsrc::Q4K(data) | Wsrc::Q6K(data) => {
+                        let q4 = matches!(w, Wsrc::Q4K(_));
+                        let nb = k / kquant::QK_K;
+                        self.xq.resize(nb * kquant::QK_K, 0);
+                        self.xd.resize(nb, 0.0);
+                        self.xs.resize(nb * 16, 0);
+                        (ks.quantize_rows_q8k)(xs, 1, k, 1, 0, &mut self.xq, &mut self.xd, &mut self.xs);
+                        let (xq, xd, xsum) = (&self.xq[..nb * kquant::QK_K], &self.xd[..nb], &self.xs[..nb * 16]);
+                        let g4 = 4 * nb * if q4 { kquant::Q4K_PANEL_BYTES } else { kquant::Q6K_PANEL_BYTES };
+                        let mv_fn = if q4 { ks.matvec4_q4k } else { ks.matvec4_q6k };
+                        matvec_by(ks, par.as_ref(), k, np, bias, act, accumulate, &mut o[..n], &|g, tmp| {
+                            mv_fn(xq, xd, xsum, &data[g * g4..(g + 1) * g4], tmp);
+                        });
+                        if let Some((a, b)) = post {
+                            affine(&mut o[..n], a, b);
+                        }
+                        return;
+                    }
+                    _ => {}
                 }
             }
             // How rows are tiled, and which kernel runs.
@@ -572,31 +608,57 @@ impl CpuOps {
             match path {
                 Path::Q8 => {
                     let nb = k / 32;
-                    self.xq.resize(ntiles * nb * rows_per * 32, 0);
-                    self.xd.resize(ntiles * nb * rows_per, 0.0);
-                    let (qs, ds) = (&mut self.xq, &mut self.xd);
-                    let qslots = Slots::new(&mut qs[..], &vec![nb * rows_per * 32; ntiles]);
-                    let dslots = Slots::new(&mut ds[..], &vec![nb * rows_per; ntiles]);
-                    par.run(ntiles, &|b| {
-                        if let (Some(q), Some(d)) = (qslots.take(b), dslots.take(b)) {
-                            kernels::quantize_rows_q8(xs, m, k, rows_per, b, q, d);
+                    let qtile = nb * rows_per * 32;
+                    let dtile = nb * rows_per;
+                    self.xq.resize(ntiles * qtile, 0);
+                    self.xd.resize(ntiles * dtile, 0.0);
+                    if ntiles == 1 || ntiles * k * rows_per <= SERIAL_PACK {
+                        for b in 0..ntiles {
+                            (ks.quantize_rows_q8)(xs, m, k, rows_per, b, &mut self.xq[b * qtile..(b + 1) * qtile], &mut self.xd[b * dtile..(b + 1) * dtile]);
                         }
-                    });
+                    } else {
+                        let (qs, ds) = (&mut self.xq, &mut self.xd);
+                        let qslots = Slots::new(&mut qs[..], &vec![qtile; ntiles]);
+                        let dslots = Slots::new(&mut ds[..], &vec![dtile; ntiles]);
+                        par.run(ntiles, &|b| {
+                            if let (Some(q), Some(d)) = (qslots.take(b), dslots.take(b)) {
+                                (ks.quantize_rows_q8)(xs, m, k, rows_per, b, q, d);
+                            }
+                        });
+                    }
                 }
                 Path::Qk => {
                     let nb = k / kquant::QK_K;
-                    self.xq.resize(ntiles * nb * rows_per * kquant::QK_K, 0);
-                    self.xd.resize(ntiles * nb * rows_per, 0.0);
-                    self.xs.resize(ntiles * nb * rows_per * 16, 0);
-                    let (qs, ds, ss) = (&mut self.xq, &mut self.xd, &mut self.xs);
-                    let qslots = Slots::new(&mut qs[..], &vec![nb * rows_per * kquant::QK_K; ntiles]);
-                    let dslots = Slots::new(&mut ds[..], &vec![nb * rows_per; ntiles]);
-                    let sslots = Slots::new(&mut ss[..], &vec![nb * rows_per * 16; ntiles]);
-                    par.run(ntiles, &|b| {
-                        if let (Some(q), Some(d), Some(s)) = (qslots.take(b), dslots.take(b), sslots.take(b)) {
-                            kquant::quantize_rows_q8k(xs, m, k, rows_per, b, q, d, s);
+                    let qtile = nb * rows_per * kquant::QK_K;
+                    let dtile = nb * rows_per;
+                    let stile = nb * rows_per * 16;
+                    self.xq.resize(ntiles * qtile, 0);
+                    self.xd.resize(ntiles * dtile, 0.0);
+                    self.xs.resize(ntiles * stile, 0);
+                    if ntiles == 1 || ntiles * k * rows_per <= SERIAL_PACK {
+                        for b in 0..ntiles {
+                            (ks.quantize_rows_q8k)(
+                                xs,
+                                m,
+                                k,
+                                rows_per,
+                                b,
+                                &mut self.xq[b * qtile..(b + 1) * qtile],
+                                &mut self.xd[b * dtile..(b + 1) * dtile],
+                                &mut self.xs[b * stile..(b + 1) * stile],
+                            );
                         }
-                    });
+                    } else {
+                        let (qs, ds, ss) = (&mut self.xq, &mut self.xd, &mut self.xs);
+                        let qslots = Slots::new(&mut qs[..], &vec![qtile; ntiles]);
+                        let dslots = Slots::new(&mut ds[..], &vec![dtile; ntiles]);
+                        let sslots = Slots::new(&mut ss[..], &vec![stile; ntiles]);
+                        par.run(ntiles, &|b| {
+                            if let (Some(q), Some(d), Some(s)) = (qslots.take(b), dslots.take(b), sslots.take(b)) {
+                                (ks.quantize_rows_q8k)(xs, m, k, rows_per, b, q, d, s);
+                            }
+                        });
+                    }
                 }
                 _ => {
                     self.xpack.resize(ntiles * k * rows_per, 0.0);
@@ -642,54 +704,93 @@ impl CpuOps {
                 SCRATCH.with(|s| {
                     let mut s = s.borrow_mut();
                     let [band, wide] = &mut *s;
-                    // band: [nt][nu][rows_per][16 * unit]
-                    band.clear();
-                    band.resize(nt * nu * tile, 0.0);
+                    let first = j * nt / ranges.len();
                     match (&path, &w) {
-                        (Path::Fused, Wsrc::F16(data)) => {
-                            for u in 0..nu {
-                                let p = u0 + u;
-                                let panel = &data[p * k * PANEL..(p + 1) * k * PANEL];
-                                for bi in 0..nt {
-                                    let b = b0 + bi;
-                                    let xt = &xp[b * k * rows_per..(b + 1) * k * rows_per];
-                                    let y = &mut band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
-                                    (ks.tile_f16)(xt, panel, y);
+                        (Path::Fused, Wsrc::F16(_)) | (Path::Q8, Wsrc::Q8(_)) | (Path::Qk, Wsrc::Q4K(_)) | (Path::Qk, Wsrc::Q6K(_)) => {
+                            // Stream panels in small strips with `[u_local][bi][tile]`
+                            // layout so `band` stays L2-resident and each `bi`
+                            // step is contiguous instead of striding across all `nu`.
+                            const NU_STRIP: usize = 16;
+                            let mut us = 0;
+                            while us < nu {
+                                let nu_s = NU_STRIP.min(nu - us);
+                                band.clear();
+                                band.resize(nu_s * nt * tile, 0.0);
+                                match (&path, &w) {
+                                    (Path::Fused, Wsrc::F16(data)) => {
+                                        for ul in 0..nu_s {
+                                            let p = u0 + us + ul;
+                                            let panel = &data[p * k * PANEL..(p + 1) * k * PANEL];
+                                            for bi in 0..nt {
+                                                let b = b0 + bi;
+                                                let xt = &xp[b * k * rows_per..(b + 1) * k * rows_per];
+                                                let y = &mut band[(ul * nt + bi) * tile..(ul * nt + bi + 1) * tile];
+                                                (ks.tile_f16)(xt, panel, y);
+                                            }
+                                        }
+                                    }
+                                    (Path::Q8, Wsrc::Q8(data)) => {
+                                        let nb = k / 32;
+                                        let plen = nb * Q8_BLOCK_BYTES;
+                                        for ul in 0..nu_s {
+                                            let p = u0 + us + ul;
+                                            let panel = &data[p * plen..(p + 1) * plen];
+                                            for bi in 0..nt {
+                                                let b = b0 + bi;
+                                                let q = &xq[b * nb * rows_per * 32..(b + 1) * nb * rows_per * 32];
+                                                let d = &xd[b * nb * rows_per..(b + 1) * nb * rows_per];
+                                                let y = &mut band[(ul * nt + bi) * tile..(ul * nt + bi + 1) * tile];
+                                                (ks.tile_q8)(q, d, panel, y);
+                                            }
+                                        }
+                                    }
+                                    (Path::Qk, Wsrc::Q4K(data)) | (Path::Qk, Wsrc::Q6K(data)) => {
+                                        let nb = k / kquant::QK_K;
+                                        let q4 = matches!(w, Wsrc::Q4K(_));
+                                        let plen = nb * if q4 { kquant::Q4K_PANEL_BYTES } else { kquant::Q6K_PANEL_BYTES };
+                                        let tile_fn = if q4 { ks.tile_q4k } else { ks.tile_q6k };
+                                        let (qn, dn, sn) = (nb * rows_per * kquant::QK_K, nb * rows_per, nb * rows_per * 16);
+                                        for ul in 0..nu_s {
+                                            let p = u0 + us + ul;
+                                            let panel = &data[p * plen..(p + 1) * plen];
+                                            for bi in 0..nt {
+                                                let b = b0 + bi;
+                                                let y = &mut band[(ul * nt + bi) * tile..(ul * nt + bi + 1) * tile];
+                                                tile_fn(&xq[b * qn..(b + 1) * qn], &xd[b * dn..(b + 1) * dn], &xsum[b * sn..(b + 1) * sn], panel, y);
+                                            }
+                                        }
+                                    }
+                                    _ => unreachable!(),
                                 }
-                            }
-                        }
-                        (Path::Q8, Wsrc::Q8(data)) => {
-                            let nb = k / 32;
-                            let plen = nb * Q8_BLOCK_BYTES;
-                            for u in 0..nu {
-                                let p = u0 + u;
-                                let panel = &data[p * plen..(p + 1) * plen];
-                                for bi in 0..nt {
+                                let c0 = (u0 + us) * unit * PANEL;
+                                for i in 0..nt {
+                                    let bi = (first + i) % nt;
                                     let b = b0 + bi;
-                                    let q = &xq[b * nb * rows_per * 32..(b + 1) * nb * rows_per * 32];
-                                    let d = &xd[b * nb * rows_per..(b + 1) * nb * rows_per];
-                                    let y = &mut band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
-                                    (ks.tile_q8)(q, d, panel, y);
+                                    let rows = rows_per.min(m - b * rows_per);
+                                    let mut piece = pieces.lock(b);
+                                    let Some(piece) = piece.as_mut() else { continue };
+                                    for ul in 0..nu_s {
+                                        let cs = c0 + ul * unit * PANEL;
+                                        if cs >= n {
+                                            break;
+                                        }
+                                        let w_cols = (unit * PANEL).min(n - cs);
+                                        let t = &band[(ul * nt + bi) * tile..(ul * nt + bi + 1) * tile];
+                                        epilogue(ks, t, unit * PANEL, rows, cs, w_cols, n, bias, act, accumulate, piece);
+                                        if let Some((a, sh)) = post {
+                                            for r in 0..rows {
+                                                affine(&mut piece[r * n + cs..r * n + cs + w_cols], &a[cs..cs + w_cols], &sh[cs..cs + w_cols]);
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        (Path::Qk, Wsrc::Q4K(data)) | (Path::Qk, Wsrc::Q6K(data)) => {
-                            let nb = k / kquant::QK_K;
-                            let q4 = matches!(w, Wsrc::Q4K(_));
-                            let plen = nb * if q4 { kquant::Q4K_PANEL_BYTES } else { kquant::Q6K_PANEL_BYTES };
-                            let tile_fn = if q4 { ks.tile_q4k } else { ks.tile_q6k };
-                            let (qn, dn, sn) = (nb * rows_per * kquant::QK_K, nb * rows_per, nb * rows_per * 16);
-                            for u in 0..nu {
-                                let p = u0 + u;
-                                let panel = &data[p * plen..(p + 1) * plen];
-                                for bi in 0..nt {
-                                    let b = b0 + bi;
-                                    let y = &mut band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
-                                    tile_fn(&xq[b * qn..(b + 1) * qn], &xd[b * dn..(b + 1) * dn], &xsum[b * sn..(b + 1) * sn], panel, y);
-                                }
+                                us += nu_s;
                             }
                         }
                         _ => {
+                            // band: [nt][nu][rows_per][16 * unit]
+                            band.clear();
+                            band.resize(nt * nu * tile, 0.0);
                             // Slices of k, so each row tile's slice stays in cache
                             // across the job's panel sets; chains stay in k order.
                             let mut c0 = 0;
@@ -729,29 +830,28 @@ impl CpuOps {
                                 }
                                 c0 += kk;
                             }
-                        }
-                    }
-                    // Write the band, a row tile at a time, each job starting
-                    // at its own tile so the jobs don't queue on one lock.
-                    let c0 = u0 * unit * PANEL;
-                    let first = j * nt / ranges.len();
-                    for i in 0..nt {
-                        let bi = (first + i) % nt;
-                        let b = b0 + bi;
-                        let rows = rows_per.min(m - b * rows_per);
-                        let mut piece = pieces.lock(b);
-                        let Some(piece) = piece.as_mut() else { continue };
-                        for u in 0..nu {
-                            let cs = c0 + u * unit * PANEL;
-                            if cs >= n {
-                                break;
-                            }
-                            let w = (unit * PANEL).min(n - cs);
-                            let t = &band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
-                            epilogue(ks, t, unit * PANEL, rows, cs, w, n, bias, act, accumulate, piece);
-                            if let Some((a, sh)) = post {
-                                for r in 0..rows {
-                                    affine(&mut piece[r * n + cs..r * n + cs + w], &a[cs..cs + w], &sh[cs..cs + w]);
+                            // Write the band, a row tile at a time, each job starting
+                            // at its own tile so the jobs don't queue on one lock.
+                            let c0 = u0 * unit * PANEL;
+                            for i in 0..nt {
+                                let bi = (first + i) % nt;
+                                let b = b0 + bi;
+                                let rows = rows_per.min(m - b * rows_per);
+                                let mut piece = pieces.lock(b);
+                                let Some(piece) = piece.as_mut() else { continue };
+                                for u in 0..nu {
+                                    let cs = c0 + u * unit * PANEL;
+                                    if cs >= n {
+                                        break;
+                                    }
+                                    let w = (unit * PANEL).min(n - cs);
+                                    let t = &band[(bi * nu + u) * tile..(bi * nu + u + 1) * tile];
+                                    epilogue(ks, t, unit * PANEL, rows, cs, w, n, bias, act, accumulate, piece);
+                                    if let Some((a, sh)) = post {
+                                        for r in 0..rows {
+                                            affine(&mut piece[r * n + cs..r * n + cs + w], &a[cs..cs + w], &sh[cs..cs + w]);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -801,8 +901,8 @@ pub fn matvec_q8w(ks: &KernelSet, par: &dyn Parallel, x: &[f32], q: &[i8], d: &[
 fn matvec_by(ks: &KernelSet, par: &dyn Parallel, k: usize, np: usize, bias: Option<&[f32]>, act: Act, accumulate: f32, y: &mut [f32], group: &(dyn Fn(usize, &mut [f32]) + Sync)) {
     let n = y.len();
     let groups = np / 4;
-    // Enough work per job to beat the dispatch: about 256k multiply-adds.
-    let jobs = par.threads().min(groups).min((groups * 64 * k) / 262144 + 1).max(1);
+    // Enough work per job to beat the dispatch: about 64k multiply-adds.
+    let jobs = par.threads().min(groups).min((groups * 64 * k) / 65536 + 1).max(1);
     let per = (groups + jobs - 1) / jobs;
     let mut sizes = Vec::with_capacity(jobs);
     let mut at = 0;

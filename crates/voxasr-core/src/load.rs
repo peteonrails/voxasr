@@ -4,7 +4,7 @@
 //! the Parakeet and Sortformer GGUFs share.
 
 use crate::conformer::{ConformerLayer, ConvNorm, Encoder, Norm, Subsampler};
-use crate::gguf::{self, Gguf, TensorSource, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
+use crate::gguf::{self, Gguf, TensorSource, TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 use crate::ops::{DType, Weight, WeightSink};
 
 pub fn dtype_of(t: u32) -> Option<DType> {
@@ -60,7 +60,33 @@ pub fn mat_from(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name
         };
         return r.map_err(|e| format!("{}: {}", name, e));
     }
-    if dtype.is_none() {
+    if same && ty == TYPE_BF16 && cols % 2 == 0 {
+        let mut f16 = Vec::with_capacity(rows * cols * 2);
+        for &i in idx {
+            let t = &g.tensors[i];
+            if let Some(b) = src.bytes(t.start as u64, t.nbytes) {
+                gguf::convert_bf16_to_f16(b, &mut f16);
+            } else {
+                let owned = g.tensor_vec(src, i)?;
+                gguf::convert_bf16_to_f16(&owned, &mut f16);
+            }
+        }
+        return ops.weight_f16(&[&f16], rows, cols).map_err(|e| format!("{}: {}", name, e));
+    }
+    if same && gguf::is_q8_convertible(ty) && cols % 32 == 0 {
+        let mut q8 = Vec::with_capacity(rows * (cols / 32) * 34);
+        for &i in idx {
+            let t = &g.tensors[i];
+            if let Some(b) = src.bytes(t.start as u64, t.nbytes) {
+                gguf::convert_to_q8_0(ty, b, &mut q8)?;
+            } else {
+                let owned = g.tensor_vec(src, i)?;
+                gguf::convert_to_q8_0(ty, &owned, &mut q8)?;
+            }
+        }
+        return ops.weight_q8_0(&[&q8], rows, cols).map_err(|e| format!("{}: {}", name, e));
+    }
+    if idx.iter().any(|&i| gguf::block_info(g.tensors[i].dtype).is_none()) {
         return Err(format!("{}: unsupported type {}", name, ty));
     }
     let mut all: Vec<f32> = Vec::with_capacity(rows * cols);

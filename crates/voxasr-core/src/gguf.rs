@@ -13,10 +13,17 @@
 
 pub const TYPE_F32: u32 = 0;
 pub const TYPE_F16: u32 = 1;
+pub const TYPE_Q4_0: u32 = 2;
+pub const TYPE_Q4_1: u32 = 3;
+pub const TYPE_Q5_0: u32 = 6;
+pub const TYPE_Q5_1: u32 = 7;
 pub const TYPE_Q8_0: u32 = 8;
+pub const TYPE_Q2_K: u32 = 10;
+pub const TYPE_Q3_K: u32 = 11;
 pub const TYPE_Q4_K: u32 = 12;
 pub const TYPE_Q5_K: u32 = 13;
 pub const TYPE_Q6_K: u32 = 14;
+pub const TYPE_BF16: u32 = 30;
 
 pub enum Value {
     UInt(u64),
@@ -230,31 +237,40 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Block geometry `(values_per_block, bytes_per_block)` for supported ggml
+/// types, verified against `ggml-common.h`.
+pub fn block_info(dtype: u32) -> Option<(usize, usize)> {
+    match dtype {
+        TYPE_F32 => Some((1, 4)),
+        TYPE_F16 | TYPE_BF16 => Some((1, 2)),
+        TYPE_Q4_0 => Some((32, 18)),
+        TYPE_Q4_1 => Some((32, 20)),
+        TYPE_Q5_0 => Some((32, 22)),
+        TYPE_Q5_1 => Some((32, 24)),
+        TYPE_Q8_0 => Some((32, 34)),
+        TYPE_Q2_K => Some((256, 84)),
+        TYPE_Q3_K => Some((256, 110)),
+        TYPE_Q4_K => Some((256, 144)),
+        TYPE_Q5_K => Some((256, 176)),
+        TYPE_Q6_K => Some((256, 210)),
+        _ => None,
+    }
+}
+
+/// Whether `dtype` is a legacy or low-bit K-quant converted to Q8_0 at load
+/// time when `cols % 32 == 0`.
+pub fn is_q8_convertible(dtype: u32) -> bool {
+    matches!(dtype, TYPE_Q4_0 | TYPE_Q4_1 | TYPE_Q5_0 | TYPE_Q5_1 | TYPE_Q2_K | TYPE_Q3_K)
+}
+
 /// Bytes taken by `n` elements of `dtype`, or None if unsupported/overflow.
 pub fn type_size(dtype: u32, n: u64) -> Option<u64> {
-    match dtype {
-        TYPE_F32 => n.checked_mul(4),
-        TYPE_F16 => n.checked_mul(2),
-        TYPE_Q8_0 => {
-            if n % 32 != 0 {
-                None
-            } else {
-                (n / 32).checked_mul(34)
-            }
-        }
-        TYPE_Q4_K | TYPE_Q5_K | TYPE_Q6_K => {
-            if n % 256 != 0 {
-                None
-            } else {
-                let bs = match dtype {
-                    TYPE_Q4_K => 144,
-                    TYPE_Q5_K => 176,
-                    _ => 210,
-                };
-                (n / 256).checked_mul(bs)
-            }
-        }
-        _ => None,
+    let (qk, bs) = block_info(dtype)?;
+    let qk = qk as u64;
+    if n % qk != 0 {
+        None
+    } else {
+        (n / qk).checked_mul(bs as u64)
     }
 }
 
@@ -550,7 +566,365 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
 }
 
-/// Decode a tensor of F32, F16, Q8_0, Q4_K, Q5_K or Q6_K into f32 values.
+/// Brain floating-point (bfloat16) to single, matching `ggml_compute_bf16_to_fp32`.
+pub fn bf16_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
+}
+
+/// Dequantize one ggml `block_q4_0` (18 bytes -> 32 f32), matching `dequantize_row_q4_0`.
+pub fn dequant_q4_0(blk: &[u8], out: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+    let qs = &blk[2..18];
+    for j in 0..16 {
+        let x0 = (qs[j] & 0x0f) as i32 - 8;
+        let x1 = (qs[j] >> 4) as i32 - 8;
+        out[j] = (x0 as f32) * d;
+        out[j + 16] = (x1 as f32) * d;
+    }
+}
+
+/// Dequantize one ggml `block_q4_1` (20 bytes -> 32 f32), matching `dequantize_row_q4_1`.
+pub fn dequant_q4_1(blk: &[u8], out: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+    let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+    let qs = &blk[4..20];
+    for j in 0..16 {
+        let x0 = (qs[j] & 0x0f) as i32;
+        let x1 = (qs[j] >> 4) as i32;
+        out[j] = (x0 as f32) * d + m;
+        out[j + 16] = (x1 as f32) * d + m;
+    }
+}
+
+/// Dequantize one ggml `block_q5_0` (22 bytes -> 32 f32), matching `dequantize_row_q5_0`.
+pub fn dequant_q5_0(blk: &[u8], out: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+    let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+    let qs = &blk[6..22];
+    for j in 0..16 {
+        let xh_0 = (((qh >> j) << 4) & 0x10) as u8;
+        let xh_1 = ((qh >> (j + 12)) & 0x10) as u8;
+        let x0 = ((qs[j] & 0x0f) | xh_0) as i32 - 16;
+        let x1 = ((qs[j] >> 4) | xh_1) as i32 - 16;
+        out[j] = (x0 as f32) * d;
+        out[j + 16] = (x1 as f32) * d;
+    }
+}
+
+/// Dequantize one ggml `block_q5_1` (24 bytes -> 32 f32), matching `dequantize_row_q5_1`.
+pub fn dequant_q5_1(blk: &[u8], out: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+    let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+    let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+    let qs = &blk[8..24];
+    for j in 0..16 {
+        let xh_0 = (((qh >> j) << 4) & 0x10) as u8;
+        let xh_1 = ((qh >> (j + 12)) & 0x10) as u8;
+        let x0 = ((qs[j] & 0x0f) | xh_0) as i32;
+        let x1 = ((qs[j] >> 4) | xh_1) as i32;
+        out[j] = (x0 as f32) * d + m;
+        out[j + 16] = (x1 as f32) * d + m;
+    }
+}
+
+/// Dequantize one ggml `block_q2_K` (84 bytes -> 256 f32), matching `dequantize_row_q2_K`.
+pub fn dequant_q2k(blk: &[u8], out: &mut [f32]) {
+    let scales = &blk[0..16];
+    let qs = &blk[16..80];
+    let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+    let min = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+    let mut is = 0usize;
+    let mut y = 0usize;
+    for n in 0..2 {
+        let q = &qs[n * 32..(n + 1) * 32];
+        let mut shift = 0u32;
+        for _ in 0..4 {
+            let sc = scales[is];
+            is += 1;
+            let dl = d * (sc & 0x0f) as f32;
+            let ml = min * (sc >> 4) as f32;
+            for l in 0..16 {
+                out[y] = dl * (((q[l] >> shift) & 3) as i8 as f32) - ml;
+                y += 1;
+            }
+            let sc = scales[is];
+            is += 1;
+            let dl = d * (sc & 0x0f) as f32;
+            let ml = min * (sc >> 4) as f32;
+            for l in 0..16 {
+                out[y] = dl * (((q[l + 16] >> shift) & 3) as i8 as f32) - ml;
+                y += 1;
+            }
+            shift += 2;
+        }
+    }
+}
+
+/// Dequantize one ggml `block_q3_K` (110 bytes -> 256 f32), matching `dequantize_row_q3_K`.
+pub fn dequant_q3k(blk: &[u8], out: &mut [f32]) {
+    let hm = &blk[0..32];
+    let qs = &blk[32..96];
+    let sc_bytes = &blk[96..108];
+    let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    let a0 = u32::from_le_bytes([sc_bytes[0], sc_bytes[1], sc_bytes[2], sc_bytes[3]]);
+    let a1 = u32::from_le_bytes([sc_bytes[4], sc_bytes[5], sc_bytes[6], sc_bytes[7]]);
+    let tmp = u32::from_le_bytes([sc_bytes[8], sc_bytes[9], sc_bytes[10], sc_bytes[11]]);
+    let aux = [
+        (a0 & KMASK2) | ((tmp & KMASK1) << 4),
+        (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4),
+        ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4),
+        ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4),
+    ];
+    let mut scales = [0i8; 16];
+    for (k, &w) in aux.iter().enumerate() {
+        let b = w.to_le_bytes();
+        for i in 0..4 {
+            scales[4 * k + i] = b[i] as i8;
+        }
+    }
+
+    let mut m: u8 = 1;
+    let mut is = 0usize;
+    let mut y = 0usize;
+    for n in 0..2 {
+        let q = &qs[n * 32..(n + 1) * 32];
+        let mut shift = 0u32;
+        for _ in 0..4 {
+            let dl = d_all * (scales[is] as i32 - 32) as f32;
+            is += 1;
+            for l in 0..16 {
+                let qv = ((q[l] >> shift) & 3) as i8 - if (hm[l] & m) != 0 { 0 } else { 4 };
+                out[y] = dl * (qv as f32);
+                y += 1;
+            }
+            let dl = d_all * (scales[is] as i32 - 32) as f32;
+            is += 1;
+            for l in 0..16 {
+                let qv = ((q[l + 16] >> shift) & 3) as i8 - if (hm[l + 16] & m) != 0 { 0 } else { 4 };
+                out[y] = dl * (qv as f32);
+                y += 1;
+            }
+            shift += 2;
+            m = m.wrapping_shl(1);
+        }
+    }
+}
+
+/// Dequantize `bytes` of `dtype` into `out` (whose length must be a multiple
+/// of the type's block size and match `bytes.len()`).
+pub fn dequant_slice(dtype: u32, bytes: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let (qk, bs) = block_info(dtype).ok_or_else(|| format!("type {} not supported", dtype))?;
+    let n = out.len();
+    if n % qk != 0 || bytes.len() != (n / qk) * bs {
+        return Err(format!("dequant_slice: size mismatch for type {}", dtype));
+    }
+    match dtype {
+        TYPE_F32 => {
+            for (i, c) in bytes.chunks_exact(4).enumerate() {
+                out[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        TYPE_F16 => {
+            for (i, c) in bytes.chunks_exact(2).enumerate() {
+                out[i] = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            }
+        }
+        TYPE_BF16 => {
+            for (i, c) in bytes.chunks_exact(2).enumerate() {
+                out[i] = bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            }
+        }
+        TYPE_Q4_0 => {
+            for (blk, dst) in bytes.chunks_exact(18).zip(out.chunks_exact_mut(32)) {
+                dequant_q4_0(blk, dst);
+            }
+        }
+        TYPE_Q4_1 => {
+            for (blk, dst) in bytes.chunks_exact(20).zip(out.chunks_exact_mut(32)) {
+                dequant_q4_1(blk, dst);
+            }
+        }
+        TYPE_Q5_0 => {
+            for (blk, dst) in bytes.chunks_exact(22).zip(out.chunks_exact_mut(32)) {
+                dequant_q5_0(blk, dst);
+            }
+        }
+        TYPE_Q5_1 => {
+            for (blk, dst) in bytes.chunks_exact(24).zip(out.chunks_exact_mut(32)) {
+                dequant_q5_1(blk, dst);
+            }
+        }
+        TYPE_Q8_0 => {
+            for (blk, dst) in bytes.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for i in 0..32 {
+                    dst[i] = d * ((blk[2 + i] as i8) as f32);
+                }
+            }
+        }
+        TYPE_Q2_K => {
+            for (blk, dst) in bytes.chunks_exact(84).zip(out.chunks_exact_mut(256)) {
+                dequant_q2k(blk, dst);
+            }
+        }
+        TYPE_Q3_K => {
+            for (blk, dst) in bytes.chunks_exact(110).zip(out.chunks_exact_mut(256)) {
+                dequant_q3k(blk, dst);
+            }
+        }
+        TYPE_Q4_K => {
+            for (blk, dst) in bytes.chunks_exact(144).zip(out.chunks_exact_mut(256)) {
+                crate::kquant::dequant_q4k(blk, dst);
+            }
+        }
+        TYPE_Q5_K => {
+            for (blk, dst) in bytes.chunks_exact(176).zip(out.chunks_exact_mut(256)) {
+                crate::kquant::dequant_q5k(blk, dst);
+            }
+        }
+        TYPE_Q6_K => {
+            for (blk, dst) in bytes.chunks_exact(210).zip(out.chunks_exact_mut(256)) {
+                crate::kquant::dequant_q6k(blk, dst);
+            }
+        }
+        _ => return Err(format!("type {} not supported", dtype)),
+    }
+    Ok(())
+}
+
+/// Pack 32 f32 values into one 34-byte ggml `block_q8_0`.
+pub fn pack_q8_0_block(vals: &[f32; 32], out: &mut [u8; 34]) {
+    let mut amax = 0.0f32;
+    for &v in vals {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let d_bits = crate::kernels::f32_to_f16(amax / 127.0);
+    out[0..2].copy_from_slice(&d_bits.to_le_bytes());
+    let d = f16_to_f32(d_bits);
+    if d == 0.0 || !d.is_finite() {
+        out[2..34].fill(0);
+        return;
+    }
+    let id = 1.0 / d;
+    for i in 0..32 {
+        out[2 + i] = ((vals[i] * id).round() as i32).clamp(-127, 127) as i8 as u8;
+    }
+}
+
+/// Append `bytes` of `BF16` converted to `F16` into `out`.
+pub fn convert_bf16_to_f16(bytes: &[u8], out: &mut Vec<u8>) {
+    out.reserve(bytes.len());
+    for c in bytes.chunks_exact(2) {
+        let f = bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+        out.extend_from_slice(&crate::kernels::f32_to_f16(f).to_le_bytes());
+    }
+}
+
+/// Convert raw `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, or `Q3_K` blocks into
+/// ggml `Q8_0` blocks (34 bytes per 32 values), appending into `out`.
+///
+/// `Q4_0` and `Q5_0` preserve their exact f16 scale and integer quants with
+/// zero rounding loss. `Q4_1`, `Q5_1`, `Q2_K`, and `Q3_K` dequantize per block
+/// on the stack and re-pack each 32-value slice into a Q8_0 block.
+pub fn convert_to_q8_0(dtype: u32, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    match dtype {
+        TYPE_Q4_0 => {
+            if bytes.len() % 18 != 0 {
+                return Err(String::from("convert_to_q8_0: misaligned Q4_0 bytes"));
+            }
+            out.reserve((bytes.len() / 18) * 34);
+            let mut q8 = [0u8; 34];
+            for blk in bytes.chunks_exact(18) {
+                q8[0] = blk[0];
+                q8[1] = blk[1];
+                let qs = &blk[2..18];
+                for j in 0..16 {
+                    q8[2 + j] = ((qs[j] & 0x0f) as i8 - 8) as u8;
+                    q8[2 + j + 16] = ((qs[j] >> 4) as i8 - 8) as u8;
+                }
+                out.extend_from_slice(&q8);
+            }
+        }
+        TYPE_Q5_0 => {
+            if bytes.len() % 22 != 0 {
+                return Err(String::from("convert_to_q8_0: misaligned Q5_0 bytes"));
+            }
+            out.reserve((bytes.len() / 22) * 34);
+            let mut q8 = [0u8; 34];
+            for blk in bytes.chunks_exact(22) {
+                q8[0] = blk[0];
+                q8[1] = blk[1];
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                for j in 0..16 {
+                    let xh_0 = (((qh >> j) << 4) & 0x10) as u8;
+                    let xh_1 = ((qh >> (j + 12)) & 0x10) as u8;
+                    q8[2 + j] = (((qs[j] & 0x0f) | xh_0) as i8 - 16) as u8;
+                    q8[2 + j + 16] = (((qs[j] >> 4) | xh_1) as i8 - 16) as u8;
+                }
+                out.extend_from_slice(&q8);
+            }
+        }
+        TYPE_Q4_1 => {
+            if bytes.len() % 20 != 0 {
+                return Err(String::from("convert_to_q8_0: misaligned Q4_1 bytes"));
+            }
+            out.reserve((bytes.len() / 20) * 34);
+            let mut tmp = [0.0f32; 32];
+            let mut q8 = [0u8; 34];
+            for blk in bytes.chunks_exact(20) {
+                dequant_q4_1(blk, &mut tmp);
+                pack_q8_0_block(&tmp, &mut q8);
+                out.extend_from_slice(&q8);
+            }
+        }
+        TYPE_Q5_1 => {
+            if bytes.len() % 24 != 0 {
+                return Err(String::from("convert_to_q8_0: misaligned Q5_1 bytes"));
+            }
+            out.reserve((bytes.len() / 24) * 34);
+            let mut tmp = [0.0f32; 32];
+            let mut q8 = [0u8; 34];
+            for blk in bytes.chunks_exact(24) {
+                dequant_q5_1(blk, &mut tmp);
+                pack_q8_0_block(&tmp, &mut q8);
+                out.extend_from_slice(&q8);
+            }
+        }
+        TYPE_Q2_K | TYPE_Q3_K => {
+            let bs = if dtype == TYPE_Q2_K { 84 } else { 110 };
+            if bytes.len() % bs != 0 {
+                return Err(format!("convert_to_q8_0: misaligned type {} bytes", dtype));
+            }
+            out.reserve((bytes.len() / bs) * 8 * 34);
+            let mut tmp = [0.0f32; 256];
+            let mut q8 = [0u8; 34];
+            let mut sub = [0.0f32; 32];
+            for blk in bytes.chunks_exact(bs) {
+                if dtype == TYPE_Q2_K {
+                    dequant_q2k(blk, &mut tmp);
+                } else {
+                    dequant_q3k(blk, &mut tmp);
+                }
+                for g in 0..8 {
+                    sub.copy_from_slice(&tmp[g * 32..(g + 1) * 32]);
+                    pack_q8_0_block(&sub, &mut q8);
+                    out.extend_from_slice(&q8);
+                }
+            }
+        }
+        _ => return Err(format!("convert_to_q8_0: unsupported type {}", dtype)),
+    }
+    Ok(())
+}
+
+/// Decode any supported GGUF tensor type into f32 values.
 pub fn to_f32(g: &Gguf, src: &dyn TensorSource, index: usize) -> Result<Vec<f32>, String> {
     let t = &g.tensors[index];
     let owned: Vec<u8>;
@@ -562,58 +936,8 @@ pub fn to_f32(g: &Gguf, src: &dyn TensorSource, index: usize) -> Result<Vec<f32>
         }
     };
     let n = t.n_elements();
-    let mut out: Vec<f32> = Vec::with_capacity(n);
-    if t.dtype == TYPE_F32 {
-        let mut i = 0;
-        while i < n {
-            let b = 4 * i;
-            let bits = (bytes[b] as u32)
-                | ((bytes[b + 1] as u32) << 8)
-                | ((bytes[b + 2] as u32) << 16)
-                | ((bytes[b + 3] as u32) << 24);
-            out.push(f32::from_bits(bits));
-            i += 1;
-        }
-    } else if t.dtype == TYPE_F16 {
-        let mut i = 0;
-        while i < n {
-            let b = 2 * i;
-            out.push(f16_to_f32((bytes[b] as u16) | ((bytes[b + 1] as u16) << 8)));
-            i += 1;
-        }
-    } else if t.dtype == TYPE_Q8_0 {
-        let mut blk = 0;
-        while blk < n / 32 {
-            let b = 34 * blk;
-            let d = f16_to_f32((bytes[b] as u16) | ((bytes[b + 1] as u16) << 8));
-            let mut i = 0;
-            while i < 32 {
-                out.push(d * ((bytes[b + 2 + i] as i8) as f32));
-                i += 1;
-            }
-            blk += 1;
-        }
-    } else if t.dtype == TYPE_Q4_K || t.dtype == TYPE_Q5_K || t.dtype == TYPE_Q6_K {
-        let bs = match t.dtype {
-            TYPE_Q4_K => 144,
-            TYPE_Q5_K => 176,
-            _ => 210,
-        };
-        out.resize(n, 0.0);
-        let mut blk = 0;
-        while blk < n / 256 {
-            let src = &bytes[bs * blk..bs * (blk + 1)];
-            let dst = &mut out[256 * blk..256 * (blk + 1)];
-            match t.dtype {
-                TYPE_Q4_K => crate::kquant::dequant_q4k(src, dst),
-                TYPE_Q5_K => crate::kquant::dequant_q5k(src, dst),
-                _ => crate::kquant::dequant_q6k(src, dst),
-            }
-            blk += 1;
-        }
-    } else {
-        return Err(format!("tensor {}: type {} not supported here", t.name, t.dtype));
-    }
+    let mut out = vec![0.0f32; n];
+    dequant_slice(t.dtype, bytes, &mut out).map_err(|_| format!("tensor {}: type {} not supported here", t.name, t.dtype))?;
     Ok(out)
 }
 
@@ -779,5 +1103,389 @@ mod tests {
         }
         let err = crate::selftest::rel_err(&want_f32, &got);
         assert!(err < 1e-2, "Q5_K vs f32 rel_err too high: {}", err);
+    }
+
+    fn fnv1a_floats(vals: &[f32]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &v in vals {
+            for b in v.to_bits().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn extra_quants_match_ggml_c_bit_for_bit() {
+        // BF16 exact bit checks matching ggml_compute_bf16_to_fp32.
+        assert_eq!(bf16_to_f32(0x0000).to_bits(), 0x0000_0000);
+        assert_eq!(bf16_to_f32(0x8000).to_bits(), 0x8000_0000);
+        assert_eq!(bf16_to_f32(0x3f80), 1.0);
+        assert_eq!(bf16_to_f32(0xc000), -2.0);
+        assert_eq!(bf16_to_f32(0x0001).to_bits(), 0x0001_0000);
+        assert!(bf16_to_f32(0x7f80).is_infinite() && bf16_to_f32(0x7f80).is_sign_positive());
+        assert!(bf16_to_f32(0xff80).is_infinite() && bf16_to_f32(0xff80).is_sign_negative());
+        assert!(bf16_to_f32(0x7fc0).is_nan());
+
+        // Exact reference vectors generated by ggml's C dequantize_row_* compiled
+        // with -fno-fast-math -ffp-contract=off against ggml-common.h.
+        let mut rng_state: u32 = 0x1357_9bdf;
+        let mut next_u8 = || -> u8 {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng_state >> 24) as u8
+        };
+        let scales16: [u16; 8] = [0x3555, 0xb800, 0x2c00, 0x3c00, 0x3100, 0xbc00, 0x2400, 0x0000];
+        let mins16: [u16; 8] = [0xb200, 0x3400, 0x0000, 0xb600, 0x2800, 0x3800, 0xb100, 0x2000];
+
+        // Q4_0: 4 blocks (128 floats)
+        let mut b40 = Vec::with_capacity(4 * 18);
+        for i in 0..4 {
+            b40.extend_from_slice(&scales16[i].to_le_bytes());
+            for _ in 0..16 {
+                b40.push(next_u8());
+            }
+        }
+        let mut y128 = vec![0.0f32; 128];
+        dequant_slice(TYPE_Q4_0, &b40, &mut y128).unwrap();
+        assert_eq!(fnv1a_floats(&y128), 0x510d_b170_80b4_2049);
+        assert_eq!(y128[0].to_bits(), 0x0000_0000);
+        assert_eq!(y128[16].to_bits(), 0xbf7f_f000);
+        assert_eq!(y128[127].to_bits(), 0x0000_0000);
+        // Lossless Q4_0 -> Q8_0 roundtrip (including negative d).
+        let mut q8 = Vec::new();
+        convert_to_q8_0(TYPE_Q4_0, &b40, &mut q8).unwrap();
+        let mut y_q8 = vec![0.0f32; 128];
+        dequant_slice(TYPE_Q8_0, &q8, &mut y_q8).unwrap();
+        assert!(y128.iter().zip(&y_q8).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        // Q4_1: 4 blocks (128 floats)
+        let mut b41 = Vec::with_capacity(4 * 20);
+        for i in 0..4 {
+            b41.extend_from_slice(&scales16[i].to_le_bytes());
+            b41.extend_from_slice(&mins16[i].to_le_bytes());
+            for _ in 0..16 {
+                b41.push(next_u8());
+            }
+        }
+        dequant_slice(TYPE_Q4_1, &b41, &mut y128).unwrap();
+        assert_eq!(fnv1a_floats(&y128), 0xd546_0bb9_3e9a_9829);
+        assert_eq!(y128[0].to_bits(), 0x3f4f_f000);
+        assert_eq!(y128[16].to_bits(), 0x4099_f600);
+        assert_eq!(y128[127].to_bits(), 0x3fd0_0000);
+
+        // Q5_0: 4 blocks (128 floats)
+        let mut b50 = Vec::with_capacity(4 * 22);
+        for i in 0..4 {
+            b50.extend_from_slice(&scales16[i].to_le_bytes());
+            for _ in 0..20 {
+                b50.push(next_u8());
+            }
+        }
+        dequant_slice(TYPE_Q5_0, &b50, &mut y128).unwrap();
+        assert_eq!(fnv1a_floats(&y128), 0x49bb_d159_744d_ca89);
+        assert_eq!(y128[0].to_bits(), 0xc03f_f400);
+        assert_eq!(y128[16].to_bits(), 0x402a_a000);
+        assert_eq!(y128[127].to_bits(), 0x0000_0000);
+        // Lossless Q5_0 -> Q8_0 roundtrip (including negative d).
+        q8.clear();
+        convert_to_q8_0(TYPE_Q5_0, &b50, &mut q8).unwrap();
+        dequant_slice(TYPE_Q8_0, &q8, &mut y_q8).unwrap();
+        assert!(y128.iter().zip(&y_q8).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        // Q5_1: 4 blocks (128 floats)
+        let mut b51 = Vec::with_capacity(4 * 24);
+        for i in 0..4 {
+            b51.extend_from_slice(&scales16[i].to_le_bytes());
+            b51.extend_from_slice(&mins16[i].to_le_bytes());
+            for _ in 0..20 {
+                b51.push(next_u8());
+            }
+        }
+        dequant_slice(TYPE_Q5_1, &b51, &mut y128).unwrap();
+        assert_eq!(fnv1a_floats(&y128), 0x7bb8_04d9_e0e5_24ae);
+        assert_eq!(y128[0].to_bits(), 0x40b9_f400);
+        assert_eq!(y128[16].to_bits(), 0x4099_f600);
+        assert_eq!(y128[127].to_bits(), 0x414a_0000);
+
+        // Q2_K: 2 super-blocks (512 floats)
+        let mut b2k = Vec::with_capacity(2 * 84);
+        for i in 0..2 {
+            for _ in 0..80 {
+                b2k.push(next_u8());
+            }
+            b2k.extend_from_slice(&scales16[i].to_le_bytes());
+            b2k.extend_from_slice(&mins16[i].to_le_bytes());
+        }
+        let mut y512 = vec![0.0f32; 512];
+        dequant_slice(TYPE_Q2_K, &b2k, &mut y512).unwrap();
+        assert_eq!(fnv1a_floats(&y512), 0x09c2_974d_c3ce_29ad);
+        assert_eq!(y512[0].to_bits(), 0x3fff_f000);
+        assert_eq!(y512[128].to_bits(), 0x4028_0000);
+        assert_eq!(y512[511].to_bits(), 0xc17c_0000);
+
+        // Q3_K: 2 super-blocks (512 floats)
+        let mut b3k = Vec::with_capacity(2 * 110);
+        for i in 0..2 {
+            for _ in 0..108 {
+                b3k.push(next_u8());
+            }
+            b3k.extend_from_slice(&scales16[i].to_le_bytes());
+        }
+        dequant_slice(TYPE_Q3_K, &b3k, &mut y512).unwrap();
+        assert_eq!(fnv1a_floats(&y512), 0xb3f7_5363_bdbf_3eaa);
+        assert_eq!(y512[0].to_bits(), 0x411f_f600);
+        assert_eq!(y512[128].to_bits(), 0xc0d5_4800);
+        assert_eq!(y512[511].to_bits(), 0x8000_0000);
+    }
+
+    fn build_gguf(tensors: &[(&str, &[u64], u32, &[u8])]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(b"GGUF");
+        f.extend_from_slice(&3u32.to_le_bytes());
+        f.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        f.extend_from_slice(&0u64.to_le_bytes());
+        let mut off = 0u64;
+        for (name, dims, dtype, data) in tensors {
+            let nb = name.as_bytes();
+            f.extend_from_slice(&(nb.len() as u64).to_le_bytes());
+            f.extend_from_slice(nb);
+            f.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in *dims {
+                f.extend_from_slice(&d.to_le_bytes());
+            }
+            f.extend_from_slice(&dtype.to_le_bytes());
+            f.extend_from_slice(&off.to_le_bytes());
+            let padded = (data.len() as u64 + 31) / 32 * 32;
+            off += padded;
+        }
+        while f.len() % 32 != 0 {
+            f.push(0);
+        }
+        for (_, _, _, data) in tensors {
+            f.extend_from_slice(data);
+            while f.len() % 32 != 0 {
+                f.push(0);
+            }
+        }
+        f
+    }
+
+    fn make_quant_bytes(dtype: u32, n: usize, seed: u32) -> Vec<u8> {
+        use crate::kernels::f32_to_f16;
+        let mut s = seed;
+        let mut next = || -> u32 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            s >> 8
+        };
+        let mut bytes = Vec::new();
+        match dtype {
+            TYPE_BF16 => {
+                for _ in 0..n {
+                    let v = ((next() % 2001) as f32 - 1000.0) * 1e-3;
+                    let bf = (v.to_bits() >> 16) as u16;
+                    bytes.extend_from_slice(&bf.to_le_bytes());
+                }
+            }
+            TYPE_Q4_0 => {
+                for _ in 0..n / 32 {
+                    let d = ((next() % 200) as f32 - 100.0) * 5e-4;
+                    bytes.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                    for _ in 0..16 {
+                        bytes.push((next() & 0xff) as u8);
+                    }
+                }
+            }
+            TYPE_Q4_1 => {
+                for _ in 0..n / 32 {
+                    let d = (next() % 100) as f32 * 5e-4 + 1e-4;
+                    let m = ((next() % 200) as f32 - 100.0) * 1e-3;
+                    bytes.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                    bytes.extend_from_slice(&f32_to_f16(m).to_le_bytes());
+                    for _ in 0..16 {
+                        bytes.push((next() & 0xff) as u8);
+                    }
+                }
+            }
+            TYPE_Q5_0 => {
+                for _ in 0..n / 32 {
+                    let d = ((next() % 200) as f32 - 100.0) * 2.5e-4;
+                    bytes.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                    for _ in 0..20 {
+                        bytes.push((next() & 0xff) as u8);
+                    }
+                }
+            }
+            TYPE_Q5_1 => {
+                for _ in 0..n / 32 {
+                    let d = (next() % 100) as f32 * 2.5e-4 + 1e-4;
+                    let m = ((next() % 200) as f32 - 100.0) * 1e-3;
+                    bytes.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                    bytes.extend_from_slice(&f32_to_f16(m).to_le_bytes());
+                    for _ in 0..20 {
+                        bytes.push((next() & 0xff) as u8);
+                    }
+                }
+            }
+            TYPE_Q2_K => {
+                for _ in 0..n / 256 {
+                    for _ in 0..80 {
+                        bytes.push((next() & 0xff) as u8);
+                    }
+                    let d = (next() % 100) as f32 * 1e-4 + 1e-4;
+                    let dm = (next() % 100) as f32 * 1e-4;
+                    bytes.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                    bytes.extend_from_slice(&f32_to_f16(dm).to_le_bytes());
+                }
+            }
+            TYPE_Q3_K => {
+                for _ in 0..n / 256 {
+                    for _ in 0..108 {
+                        bytes.push((next() & 0xff) as u8);
+                    }
+                    let d = (next() % 100) as f32 * 5e-5 + 5e-5;
+                    bytes.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                }
+            }
+            _ => unreachable!(),
+        }
+        bytes
+    }
+
+    #[test]
+    fn extra_quants_load_and_fallbacks() {
+        use crate::cohere::HostRows;
+        use crate::cpu::{CpuLoader, CpuOps};
+        use crate::kernels::PORTABLE;
+        use crate::load::{host, mat, mat_from, vecw};
+        use crate::ops::{Act, DType, Ops};
+        use crate::par::Serial;
+        use std::sync::Arc;
+
+        let types = [
+            (TYPE_BF16, DType::F16, 1e-3f32),
+            (TYPE_Q4_0, DType::Q8_0, 1.5e-2),
+            (TYPE_Q4_1, DType::Q8_0, 2e-2),
+            (TYPE_Q5_0, DType::Q8_0, 1.5e-2),
+            (TYPE_Q5_1, DType::Q8_0, 2e-2),
+            (TYPE_Q2_K, DType::Q8_0, 2e-2),
+            (TYPE_Q3_K, DType::Q8_0, 2e-2),
+        ];
+
+        for (ti, &(dtype, want_dt, tol)) in types.iter().enumerate() {
+            let (rows, cols) = (64usize, 256usize);
+            let w_bytes = make_quant_bytes(dtype, rows * cols, 0x1000 + ti as u32 * 97);
+            let q_bytes = make_quant_bytes(dtype, 32 * cols, 0x2000 + ti as u32 * 97);
+            let k_bytes = make_quant_bytes(dtype, 32 * cols, 0x3000 + ti as u32 * 97);
+            let v_bytes = make_quant_bytes(dtype, 32 * cols, 0x4000 + ti as u32 * 97);
+            let b_bytes = make_quant_bytes(dtype, 256, 0x5000 + ti as u32 * 97);
+            // Odd/non-multiple-of-32 matrix to exercise F32 fallback.
+            let (fb_rows, fb_cols) = if dtype == TYPE_BF16 { (16usize, 9usize) } else { (32usize, 16usize) };
+            let fb_bytes = make_quant_bytes(dtype, fb_rows * fb_cols, 0x6000 + ti as u32 * 97);
+
+            let raw = build_gguf(&[
+                ("w", &[cols as u64, rows as u64], dtype, &w_bytes),
+                ("q", &[cols as u64, 32], dtype, &q_bytes),
+                ("k", &[cols as u64, 32], dtype, &k_bytes),
+                ("v", &[cols as u64, 32], dtype, &v_bytes),
+                ("b", &[256], dtype, &b_bytes),
+                ("fb", &[fb_cols as u64, fb_rows as u64], dtype, &fb_bytes),
+            ]);
+            let g = parse(&raw).unwrap();
+            let src = MemSource(raw);
+
+            // vecw, host, HostRows
+            let h = host(&g, &src, "b", &[256]).unwrap();
+            assert_eq!(h.len(), 256);
+            let hr = HostRows::from_gguf(&g, &src, "w", rows, cols).unwrap();
+            let w_f32 = to_f32(&g, &src, 0).unwrap();
+            let mut row_buf = vec![0.0f32; cols];
+            hr.row(7, &mut row_buf);
+            assert!(row_buf.iter().zip(&w_f32[7 * cols..8 * cols]).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+            // Also verify HostRows when cols is not a multiple of block size (Q2_K/Q3_K with cols=16)
+            let hr_fb = HostRows::from_gguf(&g, &src, "fb", fb_rows, fb_cols).unwrap();
+            let fb_f32 = to_f32(&g, &src, 5).unwrap();
+            let mut fb_row = vec![0.0f32; fb_cols];
+            hr_fb.row(3, &mut fb_row);
+            assert!(fb_row.iter().zip(&fb_f32[3 * fb_cols..4 * fb_cols]).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+            let par: Arc<dyn crate::par::Parallel> = Arc::new(Serial);
+            let mut loader = CpuLoader::new(par.clone());
+            let w = mat(&g, &src, &mut loader, "w", &[cols as u64, rows as u64], rows, cols).unwrap();
+            assert_eq!(w.dtype, want_dt, "dtype {} loaded as {:?}", dtype, w.dtype);
+            let qkv = mat_from(&g, &src, &mut loader, "qkv", &[1, 2, 3], 96, cols).unwrap();
+            assert_eq!(qkv.dtype, want_dt);
+            let _vb = vecw(&g, &src, &mut loader, "b", 256).unwrap();
+            let fb = mat(&g, &src, &mut loader, "fb", &[fb_cols as u64, fb_rows as u64], fb_rows, fb_cols).unwrap();
+            assert_eq!(fb.dtype, DType::F32, "fallback dtype {} loaded as {:?}", dtype, fb.dtype);
+
+            let mut ops = CpuOps::new(loader.finish(), &PORTABLE, par);
+            let a = ops.arena_create();
+            let m = 4usize;
+            let x: Vec<f32> = (0..m * cols).map(|i| ((i * 23 % 97) as f32 - 48.0) * 0.02).collect();
+            let xb = ops.buffer(a, x.len()).unwrap();
+            let ob = ops.buffer(a, m * rows).unwrap();
+            ops.write(xb, &x).unwrap();
+            ops.matmul(xb, &w, None, ob, m, Act::None, 0.0);
+            let mut got = vec![0.0f32; m * rows];
+            ops.read(ob, &mut got).unwrap();
+
+            let mut want = vec![0.0f32; m * rows];
+            for r in 0..m {
+                for o in 0..rows {
+                    let mut sum = 0.0f64;
+                    for c in 0..cols {
+                        sum += x[r * cols + c] as f64 * w_f32[o * cols + c] as f64;
+                    }
+                    want[r * rows + o] = sum as f32;
+                }
+            }
+            let err = crate::selftest::rel_err(&want, &got);
+            assert!(err < tol, "dtype {} CPU matmul rel_err {} >= {}", dtype, err, tol);
+
+            // Check stacked QKV matmul too.
+            let qkv_ob = ops.buffer(a, m * 96).unwrap();
+            ops.matmul(xb, &qkv, None, qkv_ob, m, Act::None, 0.0);
+            let mut qkv_got = vec![0.0f32; m * 96];
+            ops.read(qkv_ob, &mut qkv_got).unwrap();
+            let mut qkv_w = to_f32(&g, &src, 1).unwrap();
+            qkv_w.extend_from_slice(&to_f32(&g, &src, 2).unwrap());
+            qkv_w.extend_from_slice(&to_f32(&g, &src, 3).unwrap());
+            let mut qkv_want = vec![0.0f32; m * 96];
+            for r in 0..m {
+                for o in 0..96 {
+                    let mut sum = 0.0f64;
+                    for c in 0..cols {
+                        sum += x[r * cols + c] as f64 * qkv_w[o * cols + c] as f64;
+                    }
+                    qkv_want[r * 96 + o] = sum as f32;
+                }
+            }
+            let qkv_err = crate::selftest::rel_err(&qkv_want, &qkv_got);
+            assert!(qkv_err < tol, "dtype {} stacked QKV rel_err {} >= {}", dtype, qkv_err, tol);
+
+            // Check F32 fallback matmul.
+            let xfb: Vec<f32> = (0..m * fb_cols).map(|i| ((i * 13 % 41) as f32 - 20.0) * 0.05).collect();
+            let xfbb = ops.buffer(a, xfb.len()).unwrap();
+            let ofbb = ops.buffer(a, m * fb_rows).unwrap();
+            ops.write(xfbb, &xfb).unwrap();
+            ops.matmul(xfbb, &fb, None, ofbb, m, Act::None, 0.0);
+            let mut fb_got = vec![0.0f32; m * fb_rows];
+            ops.read(ofbb, &mut fb_got).unwrap();
+            let mut fb_want = vec![0.0f32; m * fb_rows];
+            for r in 0..m {
+                for o in 0..fb_rows {
+                    let mut sum = 0.0f64;
+                    for c in 0..fb_cols {
+                        sum += xfb[r * fb_cols + c] as f64 * fb_f32[o * fb_cols + c] as f64;
+                    }
+                    fb_want[r * fb_rows + o] = sum as f32;
+                }
+            }
+            let fb_err = crate::selftest::rel_err(&fb_want, &fb_got);
+            assert!(fb_err < 1e-5, "dtype {} fallback rel_err {} >= 1e-5", dtype, fb_err);
+            ops.arena_free(a);
+        }
     }
 }

@@ -562,14 +562,21 @@ impl Runtime {
     }
 }
 
-fn type_name(t: u32) -> String {
+pub(crate) fn type_name(t: u32) -> String {
     match t {
         gguf::TYPE_F32 => String::from("F32"),
         gguf::TYPE_F16 => String::from("F16"),
+        gguf::TYPE_Q4_0 => String::from("Q4_0"),
+        gguf::TYPE_Q4_1 => String::from("Q4_1"),
+        gguf::TYPE_Q5_0 => String::from("Q5_0"),
+        gguf::TYPE_Q5_1 => String::from("Q5_1"),
         gguf::TYPE_Q8_0 => String::from("Q8_0"),
+        gguf::TYPE_Q2_K => String::from("Q2_K"),
+        gguf::TYPE_Q3_K => String::from("Q3_K"),
         gguf::TYPE_Q4_K => String::from("Q4_K"),
         gguf::TYPE_Q5_K => String::from("Q5_K"),
         gguf::TYPE_Q6_K => String::from("Q6_K"),
+        gguf::TYPE_BF16 => String::from("BF16"),
         _ => format!("type{}", t),
     }
 }

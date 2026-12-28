@@ -34,7 +34,7 @@ pub fn is_ggml_bin(path: &str) -> bool {
 }
 
 impl Runtime {
-    /// A Whisper model from a ggml `.bin` (F32, F16 or Q8_0 weights).
+    /// A Whisper model from a ggml `.bin` (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K..Q6_K weights).
     pub(crate) fn load_whisper(&self, path: &str, choice: &crate::device::Choice) -> Result<Arc<Model>, Error> {
         let trace = std::env::var("VOXASR_LOAD_TRACE").is_ok();
         let tl = Instant::now();
@@ -43,8 +43,8 @@ impl Runtime {
         if trace {
             eprintln!("load: header {:.1} ms", ms(tl));
         }
-        if !matches!(h.hp.ftype, 0 | 1 | 7) {
-            return Err(Error::Model(format!("whisper: weight type {} is not supported (F32, F16 and Q8_0 are)", h.hp.ftype)));
+        if !matches!(h.hp.ftype, 0 | 1 | 2 | 3 | 4 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 24) {
+            return Err(Error::Model(format!("whisper: weight type {} is not supported", h.hp.ftype)));
         }
         let id = gguf::model_id(&h.g, &src).map_err(Error::Model)?;
         let mut info = info_of(&h, src.len());
@@ -90,12 +90,7 @@ fn info_of(h: &whisper::Header, file_bytes: u64) -> ModelInfo {
     let mut params = 0u64;
     for t in &h.g.tensors {
         params += t.n_elements() as u64;
-        let name = match t.dtype {
-            gguf::TYPE_F32 => String::from("F32"),
-            gguf::TYPE_F16 => String::from("F16"),
-            gguf::TYPE_Q8_0 => String::from("Q8_0"),
-            x => format!("type{}", x),
-        };
+        let name = crate::runtime::type_name(t.dtype);
         match dtype_bytes.iter_mut().find(|e| e.0 == name) {
             Some(e) => e.1 += t.nbytes as u64,
             None => dtype_bytes.push((name, t.nbytes as u64)),

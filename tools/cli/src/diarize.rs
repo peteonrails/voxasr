@@ -1,4 +1,4 @@
-//! `voxasr diarize`: speaker turns from a Sortformer model.
+//! `voxasr diarize`: speaker turns from a Sortformer or Nemotron-3-Diarization model.
 //!
 //!   voxasr diarize [options] <model.gguf> <audio.wav>
 //!
@@ -6,7 +6,7 @@
 //!   --mode A|B             A: commit on each feed (default); B: fixed chunk grid (= batch)
 //!   --feed-ms N            feed the audio in slices of N ms (default 30000; 0 = one feed)
 //!   --min-chunk-ms N       mode A: shortest chunk a feed commits (default 2000)
-//!   --preset P             default | very_high | low
+//!   --preset P             default | very_high | low | very_low | ultra_low
 //!   --threshold T          slot activity threshold (default 0.5)
 //!   --rttm FILE            write the turns as RTTM (default: stdout)
 //!   --uri NAME             RTTM file id (default: the wav's stem)
@@ -102,8 +102,10 @@ pub fn main(args: &[String]) {
             "--preset" => {
                 p.preset = match next().as_str() {
                     "default" => Preset::Default,
-                    "very_high" => Preset::VeryHigh,
-                    "low" => Preset::Low,
+                    "very_high" | "very_high_latency" => Preset::VeryHigh,
+                    "low" | "low_latency" => Preset::Low,
+                    "very_low" | "very_low_latency" => Preset::VeryLow,
+                    "ultra_low" | "ultra_low_latency" => Preset::UltraLow,
                     _ => usage(),
                 }
             }
@@ -227,7 +229,7 @@ pub fn main(args: &[String]) {
         load_ms,
         run.wall_ms,
         audio_s * 1000.0 / run.wall_ms.max(1e-9),
-        run.probs.len() / 4,
+        run.probs.len() / d.n_speakers().max(1),
         run.first_frame.unwrap_or(0),
         used.len(),
         used.join(",")

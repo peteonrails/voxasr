@@ -66,12 +66,19 @@ pub struct StreamParams {
 /// model card's published latency presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
-    /// The GGUF's `stt.sortformer.stream.*` keys (chunk 188, cache 188, FIFO 0).
+    /// The GGUF's `stream.*` keys.
     Default,
     /// 30.4 s latency: chunk 340, right context 40, FIFO 40, update 300.
     VeryHigh,
-    /// 1.04 s latency: chunk 6, right context 7, FIFO 188, update 144.
+    /// 1.04 s latency (Sortformer: chunk 6, rc 7, FIFO 188, update 144;
+    /// Nemotron-3-Diarization: chunk 9, rc 4, FIFO 264, update 222).
     Low,
+    /// 0.64 s latency (Nemotron-3-Diarization: chunk 6, rc 2, FIFO 264, update 222;
+    /// Sortformer maps to Low).
+    VeryLow,
+    /// 0.32 s latency (Nemotron-3-Diarization: chunk 3, rc 1, FIFO 264, update 222;
+    /// Sortformer maps to Low).
+    UltraLow,
 }
 
 pub struct Sortformer {
@@ -128,7 +135,7 @@ impl Sortformer {
                 p.update_period = 300;
                 p.spkcache_len = 188;
             }
-            Preset::Low => {
+            Preset::Low | Preset::VeryLow | Preset::UltraLow => {
                 p.chunk_len = 6;
                 p.right_context = 7;
                 p.fifo_len = 188;

@@ -866,7 +866,7 @@ impl Model {
 
     /// Whether the model takes a language prompt (`Session::set_language`).
     pub fn has_language_prompt(&self) -> bool {
-        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Voxtral(_))
+        matches!(&self.def, Def::Parakeet(p) if p.prompt.is_some()) || matches!(&self.def, Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Qwen3Asr(_) | Def::Voxtral(_))
     }
 
     /// The mel frontend of a Parakeet or Sortformer model.
@@ -1279,6 +1279,10 @@ impl Session {
                     .map_err(Error::Model)?;
                 self.cohere_v2_language = language.map(String::from);
                 self.lang_prompt = Some(p);
+            }
+            Def::Qwen3Asr(q) => {
+                let s = q.suffix_tokens(language).map_err(Error::Model)?;
+                self.lang_prompt = Some(s);
             }
             Def::Voxtral(v) => {
                 let s = v.suffix_tokens(language).map_err(Error::Model)?;
@@ -1953,7 +1957,8 @@ impl Session {
         let (t_enc, audio_emb) = q.encode(ops, plan, &mel)?;
         let encode_ms = ms(t1);
         let t2 = Instant::now();
-        let tokens = q.decode(ops, plan, t_enc, &audio_emb)?;
+        let suffix = self.lang_prompt.as_deref().unwrap_or(&q.suffix_ids);
+        let tokens = q.decode_with_suffix(ops, plan, t_enc, &audio_emb, suffix)?;
         let text = q.detokenize(&tokens);
         let decode_ms = ms(t2);
         Ok(Transcript { text, tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })

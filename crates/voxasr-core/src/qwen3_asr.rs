@@ -7,12 +7,51 @@
 use crate::cohere::HostRows;
 use crate::cohere_v2::rope_table;
 use crate::gguf::{Gguf, TensorSource};
-use crate::load::{host, key_usize, mat, vecw};
-use crate::ops::{s2_len, Act, ArenaId, Buf, EngineError, Ops, Weight, WeightSink};
+use crate::kernels::f32_to_f16;
+use crate::load::{host, key_usize, mat, mat_from, vecw};
+use crate::ops::{s2_len, Act, ArenaId, Buf, DType, EngineError, Ops, Weight, WeightSink};
 use crate::par::Parallel;
 use crate::whisper_mel::{self, Mel, Tables};
 
 const PREFILL_CHUNK: usize = 128;
+
+/// Extra suffix slots reserved in decoder plans for forced-language prompts
+/// (`language <Name><asr_text>`, at most 4 tokens).
+const LANG_SUFFIX_SLACK: usize = 8;
+
+/// Qwen3-ASR's 30 supported languages: `(iso_code, english_name, bpe_pieces)`.
+const LANGUAGES: &[(&str, &str, &[&str])] = &[
+    ("zh", "Chinese", &["\u{0120}Chinese"]),
+    ("en", "English", &["\u{0120}English"]),
+    ("yue", "Cantonese", &["\u{0120}Canton", "ese"]),
+    ("ar", "Arabic", &["\u{0120}Arabic"]),
+    ("de", "German", &["\u{0120}German"]),
+    ("fr", "French", &["\u{0120}French"]),
+    ("es", "Spanish", &["\u{0120}Spanish"]),
+    ("pt", "Portuguese", &["\u{0120}Portuguese"]),
+    ("id", "Indonesian", &["\u{0120}Indonesian"]),
+    ("it", "Italian", &["\u{0120}Italian"]),
+    ("ko", "Korean", &["\u{0120}Korean"]),
+    ("ru", "Russian", &["\u{0120}Russian"]),
+    ("th", "Thai", &["\u{0120}Thai"]),
+    ("vi", "Vietnamese", &["\u{0120}Vietnamese"]),
+    ("ja", "Japanese", &["\u{0120}Japanese"]),
+    ("tr", "Turkish", &["\u{0120}Turkish"]),
+    ("hi", "Hindi", &["\u{0120}Hindi"]),
+    ("ms", "Malay", &["\u{0120}Malay"]),
+    ("nl", "Dutch", &["\u{0120}Dutch"]),
+    ("sv", "Swedish", &["\u{0120}Swedish"]),
+    ("da", "Danish", &["\u{0120}Danish"]),
+    ("fi", "Finnish", &["\u{0120}Finnish"]),
+    ("pl", "Polish", &["\u{0120}Polish"]),
+    ("cs", "Czech", &["\u{0120}Czech"]),
+    ("fil", "Filipino", &["\u{0120}Filipino"]),
+    ("fa", "Persian", &["\u{0120}Persian"]),
+    ("el", "Greek", &["\u{0120}Greek"]),
+    ("ro", "Romanian", &["\u{0120}Romanian"]),
+    ("hu", "Hungarian", &["\u{0120}Hungarian"]),
+    ("mk", "Macedonian", &["\u{0120}Maced", "onian"]),
+];
 
 pub struct EncLayer {
     pub attn_ln_w: Weight,
@@ -172,30 +211,171 @@ pub fn sinusoid_pos_emb(len: usize, channels: usize) -> Vec<f32> {
     out
 }
 
+fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 2);
+    for &x in v {
+        out.extend_from_slice(&f32_to_f16(x).to_le_bytes());
+    }
+    out
+}
+
+/// Reorder a Handy/PyTorch 4-D Conv2d kernel `[K_t=3, K_f=3, C_in, C_out]`
+/// (GGUF dim order, row-major `[C_out, C_in, K_f, K_t]`) into `voxasr`'s
+/// `unfold2d` layout `[C_out, row_w]` with columns `(kt * 3 + kf) * C_in + ci`,
+/// zero-padded to a multiple of 8.
+fn load_handy_conv2d(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, c_out: usize, c_in: usize, as_f16: bool) -> Result<Weight, String> {
+    let dims = [3u64, 3, c_in as u64, c_out as u64];
+    g.expect(name, &dims)?;
+    let row_w = (9 * c_in).div_ceil(8) * 8;
+    let dt = if as_f16 && row_w % 2 == 0 { DType::F16 } else { DType::F32 };
+    if let Some(w) = ops.take_cached(c_out, row_w, dt) {
+        return Ok(w);
+    }
+    let raw = host(g, src, name, &dims)?;
+    let mut dst = vec![0.0f32; c_out * row_w];
+    for co in 0..c_out {
+        let drow = &mut dst[co * row_w..(co + 1) * row_w];
+        for ci in 0..c_in {
+            let sbase = (co * c_in + ci) * 9;
+            for kf in 0..3 {
+                for kt in 0..3 {
+                    drow[(kt * 3 + kf) * c_in + ci] = raw[sbase + kf * 3 + kt];
+                }
+            }
+        }
+    }
+    if dt == DType::F16 {
+        let bytes = f32_to_f16_bytes(&dst);
+        ops.weight_f16(&[&bytes], c_out, row_w).map_err(|e| format!("{}: {}", name, e))
+    } else {
+        ops.weight_f32(&dst, c_out, row_w).map_err(|e| format!("{}: {}", name, e))
+    }
+}
+
+/// Reorder a Handy/PyTorch `enc.conv_out.weight` from input column layout
+/// `(channel, freq)` to `unfold2d`'s `(freq, channel)` layout.
+fn load_handy_conv_out(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, name: &str, enc_d: usize, ds_hidden: usize, f3: usize) -> Result<Weight, String> {
+    let conv_out_in = f3 * ds_hidden;
+    let dims = [conv_out_in as u64, enc_d as u64];
+    g.expect(name, &dims)?;
+    let dt = if conv_out_in % 2 == 0 { DType::F16 } else { DType::F32 };
+    if let Some(w) = ops.take_cached(enc_d, conv_out_in, dt) {
+        return Ok(w);
+    }
+    let raw = host(g, src, name, &dims)?;
+    let mut dst = vec![0.0f32; enc_d * conv_out_in];
+    for o in 0..enc_d {
+        let srow = &raw[o * conv_out_in..(o + 1) * conv_out_in];
+        let drow = &mut dst[o * conv_out_in..(o + 1) * conv_out_in];
+        for ch in 0..ds_hidden {
+            for f in 0..f3 {
+                drow[f * ds_hidden + ch] = srow[ch * f3 + f];
+            }
+        }
+    }
+    if dt == DType::F16 {
+        let bytes = f32_to_f16_bytes(&dst);
+        ops.weight_f16(&[&bytes], enc_d, conv_out_in).map_err(|e| format!("{}: {}", name, e))
+    } else {
+        ops.weight_f32(&dst, enc_d, conv_out_in).map_err(|e| format!("{}: {}", name, e))
+    }
+}
+
+/// Concatenate three 1-D F32 bias tensors (Q, K, V) into one `[3 * n]` vector.
+fn cat_bias3(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink, nq: &str, nk: &str, nv: &str, n: usize, label: &str) -> Result<Weight, String> {
+    let dims = [n as u64];
+    g.expect(nq, &dims)?;
+    g.expect(nk, &dims)?;
+    g.expect(nv, &dims)?;
+    if let Some(w) = ops.take_cached(1, 3 * n, DType::F32) {
+        return Ok(w);
+    }
+    let mut all = Vec::with_capacity(3 * n);
+    all.extend_from_slice(&host(g, src, nq, &dims)?);
+    all.extend_from_slice(&host(g, src, nk, &dims)?);
+    all.extend_from_slice(&host(g, src, nv, &dims)?);
+    ops.weight_f32(&all, 1, 3 * n).map_err(|e| format!("{}: {}", label, e))
+}
+
+fn find_token(vocab: &[String], piece: &str) -> Result<usize, String> {
+    vocab.iter().position(|t| t == piece).ok_or_else(|| format!("missing token '{}' in tokenizer.ggml.tokens", piece))
+}
+
+fn derive_handy_prompt(g: &Gguf, vocab: &[String]) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>, usize), String> {
+    let check_id = |id: usize, name: &str| -> Result<usize, String> {
+        if id < vocab.len() {
+            Ok(id)
+        } else {
+            Err(format!("token id {} for {} out of range (vocab {})", id, name, vocab.len()))
+        }
+    };
+    let im_start = find_token(vocab, "<|im_start|>")?;
+    let im_end = match g.get_u64("tokenizer.ggml.eos_token_id") {
+        Ok(id) => check_id(id as usize, "tokenizer.ggml.eos_token_id")?,
+        Err(_) => find_token(vocab, "<|im_end|>")?,
+    };
+    let endoftext = find_token(vocab, "<|endoftext|>")?;
+    let audio_start = match g.get_u64("stt.qwen3_asr.audio_start_token_id") {
+        Ok(id) => check_id(id as usize, "stt.qwen3_asr.audio_start_token_id")?,
+        Err(_) => find_token(vocab, "<|audio_start|>")?,
+    };
+    let audio_end = match g.get_u64("stt.qwen3_asr.audio_end_token_id") {
+        Ok(id) => check_id(id as usize, "stt.qwen3_asr.audio_end_token_id")?,
+        Err(_) => find_token(vocab, "<|audio_end|>")?,
+    };
+    let asr_text_id = find_token(vocab, "<asr_text>")?;
+    let nl = find_token(vocab, "\u{010a}")?;
+    let sys_tok = find_token(vocab, "system")?;
+    let usr_tok = find_token(vocab, "user")?;
+    let asst_tok = find_token(vocab, "assistant")?;
+
+    let prefix_ids = vec![im_start, sys_tok, nl, im_end, nl, im_start, usr_tok, nl, audio_start];
+    let suffix_ids = vec![audio_end, im_end, nl, im_start, asst_tok, nl];
+    let mut eos_ids = vec![im_end];
+    if endoftext != im_end {
+        eos_ids.push(endoftext);
+    }
+    Ok((prefix_ids, suffix_ids, eos_ids, asr_text_id))
+}
+
 pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Result<Qwen3Asr, String> {
     let arch = g.get_str("general.architecture")?;
     if arch != "qwen3_asr" {
         return Err(String::from("not a qwen3_asr model"));
     }
-    let k = |s: &str| key_usize(g, &format!("qwen3_asr.{}", s));
+    let handy = g.get("qwen3_asr.encoder.d_model").is_none() && g.get("stt.qwen3_asr.encoder.d_model").is_some();
+    let k = |s: &str| {
+        if handy {
+            key_usize(g, &format!("stt.qwen3_asr.{}", s))
+        } else {
+            key_usize(g, &format!("qwen3_asr.{}", s))
+        }
+    };
 
-    let sample_rate = k("audio.sample_rate").unwrap_or(16000);
-    let n_fft = k("audio.n_fft").unwrap_or(400);
-    let hop_length = k("audio.hop_length").unwrap_or(160);
-    let n_mels = k("audio.num_mel_bins").unwrap_or(128);
+    let sample_rate = if handy { key_usize(g, "stt.frontend.sample_rate") } else { k("audio.sample_rate") }.unwrap_or(16000);
+    let n_fft = if handy { key_usize(g, "stt.frontend.n_fft") } else { k("audio.n_fft") }.unwrap_or(400);
+    let hop_length = if handy { key_usize(g, "stt.frontend.hop_length") } else { k("audio.hop_length") }.unwrap_or(160);
+    let n_mels = if handy {
+        key_usize(g, "stt.frontend.num_mels").or_else(|_| k("encoder.num_mel_bins"))
+    } else {
+        k("audio.num_mel_bins")
+    }
+    .unwrap_or(128);
     let n_bins = n_fft / 2 + 1;
     let mel_filters = host(g, src, "frontend.mel_filterbank", &[n_bins as u64, n_mels as u64])?;
 
     let enc_d = k("encoder.d_model")?;
     let enc_n_layers = k("encoder.n_layers")?;
     let enc_heads = k("encoder.n_heads")?;
-    let enc_d_ff = k("encoder.d_ff")?;
-    let ds_hidden = k("encoder.downsample_hidden_size")?;
+    let enc_d_ff = if handy { k("encoder.ffn_dim") } else { k("encoder.d_ff") }?;
+    let ds_hidden = if handy { k("encoder.downsample_hidden") } else { k("encoder.downsample_hidden_size") }?;
     let enc_out_dim = k("encoder.output_dim")?;
     let n_window = k("encoder.n_window").unwrap_or(50);
     let n_window_infer = k("encoder.n_window_infer").unwrap_or(800);
     let max_source_pos = k("encoder.max_source_positions").unwrap_or(1500);
-    let enc_eps = g.get_f64("qwen3_asr.encoder.layer_norm_eps").unwrap_or(1e-5) as f32;
+    let enc_eps = g
+        .get_f64(if handy { "stt.qwen3_asr.encoder.layer_norm_eps" } else { "qwen3_asr.encoder.layer_norm_eps" })
+        .unwrap_or(1e-5) as f32;
 
     if enc_heads == 0 || enc_d % enc_heads != 0 || enc_d % 2 != 0 {
         return Err(String::from("bad qwen3_asr encoder hyperparameters"));
@@ -208,10 +388,16 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     let heads = k("decoder.n_heads")?;
     let kv_heads = k("decoder.n_kv_heads")?;
     let dk = k("decoder.head_dim")?;
-    let dec_eps = g.get_f64("qwen3_asr.decoder.rms_norm_eps").unwrap_or(1e-6) as f32;
-    let rope_theta = g.get_f64("qwen3_asr.decoder.rope_theta").unwrap_or(1_000_000.0);
+    let dec_eps = g
+        .get_f64(if handy { "stt.qwen3_asr.decoder.rms_norm_eps" } else { "qwen3_asr.decoder.rms_norm_eps" })
+        .unwrap_or(1e-6) as f32;
+    let rope_theta = g
+        .get_f64(if handy { "stt.qwen3_asr.decoder.rope_theta" } else { "qwen3_asr.decoder.rope_theta" })
+        .unwrap_or(1_000_000.0);
     let vocab_n = k("decoder.vocab_size")?;
-    let tied = g.get_bool("qwen3_asr.decoder.tied_embeddings").unwrap_or(true);
+    let tied = g
+        .get_bool(if handy { "stt.qwen3_asr.decoder.tie_word_embeddings" } else { "qwen3_asr.decoder.tied_embeddings" })
+        .unwrap_or(true);
 
     if enc_out_dim != d || heads == 0 || kv_heads == 0 || heads % kv_heads != 0 {
         return Err(String::from("bad qwen3_asr decoder hyperparameters"));
@@ -222,43 +408,84 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
         return Err(format!("vocab length {} != vocab_size {}", vocab.len(), vocab_n));
     }
 
-    let prefix_ids: Vec<usize> = g.get_ints("qwen3_asr.prompt.prefix_ids")?.into_iter().map(|v| v as usize).collect();
-    let suffix_ids: Vec<usize> = g.get_ints("qwen3_asr.prompt.suffix_ids")?.into_iter().map(|v| v as usize).collect();
-    let eos_ids: Vec<usize> = g.get_ints("qwen3_asr.prompt.eos_ids")?.into_iter().map(|v| v as usize).collect();
-    let asr_text_id = k("prompt.asr_text_id")?;
+    let (prefix_ids, suffix_ids, eos_ids, asr_text_id) = if handy {
+        derive_handy_prompt(g, &vocab)?
+    } else {
+        let prefix_ids: Vec<usize> = g.get_ints("qwen3_asr.prompt.prefix_ids")?.into_iter().map(|v| v as usize).collect();
+        let suffix_ids: Vec<usize> = g.get_ints("qwen3_asr.prompt.suffix_ids")?.into_iter().map(|v| v as usize).collect();
+        let eos_ids: Vec<usize> = g.get_ints("qwen3_asr.prompt.eos_ids")?.into_iter().map(|v| v as usize).collect();
+        let asr_text_id = k("prompt.asr_text_id")?;
+        (prefix_ids, suffix_ids, eos_ids, asr_text_id)
+    };
 
     // Encoder conv2d stem
     let f3 = s2_len(s2_len(s2_len(n_mels)));
     let ds64 = ds_hidden as u64;
     let conv_in_2 = (9 * ds_hidden).div_ceil(8) * 8;
-    let conv1_w = mat(g, src, ops, "enc.conv1.weight", &[16, ds64], ds_hidden, 16)?;
-    let conv1_b = vecw(g, src, ops, "enc.conv1.bias", ds_hidden)?;
-    let conv2_w = mat(g, src, ops, "enc.conv2.weight", &[conv_in_2 as u64, ds64], ds_hidden, conv_in_2)?;
-    let conv2_b = vecw(g, src, ops, "enc.conv2.bias", ds_hidden)?;
-    let conv3_w = mat(g, src, ops, "enc.conv3.weight", &[conv_in_2 as u64, ds64], ds_hidden, conv_in_2)?;
-    let conv3_b = vecw(g, src, ops, "enc.conv3.bias", ds_hidden)?;
     let conv_out_in = f3 * ds_hidden;
     let enc_d64 = enc_d as u64;
-    let conv_out_w = mat(g, src, ops, "enc.conv_out.weight", &[conv_out_in as u64, enc_d64], enc_d, conv_out_in)?;
+    let (conv1_w, conv1_b, conv2_w, conv2_b, conv3_w, conv3_b, conv_out_w) = if handy {
+        (
+            load_handy_conv2d(g, src, ops, "enc.conv.0.weight", ds_hidden, 1, false)?,
+            vecw(g, src, ops, "enc.conv.0.bias", ds_hidden)?,
+            load_handy_conv2d(g, src, ops, "enc.conv.1.weight", ds_hidden, ds_hidden, true)?,
+            vecw(g, src, ops, "enc.conv.1.bias", ds_hidden)?,
+            load_handy_conv2d(g, src, ops, "enc.conv.2.weight", ds_hidden, ds_hidden, true)?,
+            vecw(g, src, ops, "enc.conv.2.bias", ds_hidden)?,
+            load_handy_conv_out(g, src, ops, "enc.conv_out.weight", enc_d, ds_hidden, f3)?,
+        )
+    } else {
+        (
+            mat(g, src, ops, "enc.conv1.weight", &[16, ds64], ds_hidden, 16)?,
+            vecw(g, src, ops, "enc.conv1.bias", ds_hidden)?,
+            mat(g, src, ops, "enc.conv2.weight", &[conv_in_2 as u64, ds64], ds_hidden, conv_in_2)?,
+            vecw(g, src, ops, "enc.conv2.bias", ds_hidden)?,
+            mat(g, src, ops, "enc.conv3.weight", &[conv_in_2 as u64, ds64], ds_hidden, conv_in_2)?,
+            vecw(g, src, ops, "enc.conv3.bias", ds_hidden)?,
+            mat(g, src, ops, "enc.conv_out.weight", &[conv_out_in as u64, enc_d64], enc_d, conv_out_in)?,
+        )
+    };
 
     // Encoder Transformer layers
     let mut enc_layers = Vec::with_capacity(enc_n_layers);
     for i in 0..enc_n_layers {
-        let p = |s: &str| format!("enc.blk.{}.{}", i, s);
-        enc_layers.push(EncLayer {
-            attn_ln_w: vecw(g, src, ops, &p("attn_ln.weight"), enc_d)?,
-            attn_ln_b: vecw(g, src, ops, &p("attn_ln.bias"), enc_d)?,
-            attn_qkv: mat(g, src, ops, &p("attn_qkv.weight"), &[enc_d64, 3 * enc_d64], 3 * enc_d, enc_d)?,
-            attn_qkv_b: vecw(g, src, ops, &p("attn_qkv.bias"), 3 * enc_d)?,
-            attn_out: mat(g, src, ops, &p("attn_out.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?,
-            attn_out_b: vecw(g, src, ops, &p("attn_out.bias"), enc_d)?,
-            ffn_ln_w: vecw(g, src, ops, &p("ffn_ln.weight"), enc_d)?,
-            ffn_ln_b: vecw(g, src, ops, &p("ffn_ln.bias"), enc_d)?,
-            ffn_fc1: mat(g, src, ops, &p("ffn_fc1.weight"), &[enc_d64, enc_d_ff as u64], enc_d_ff, enc_d)?,
-            ffn_fc1_b: vecw(g, src, ops, &p("ffn_fc1.bias"), enc_d_ff)?,
-            ffn_fc2: mat(g, src, ops, &p("ffn_fc2.weight"), &[enc_d_ff as u64, enc_d64], enc_d, enc_d_ff)?,
-            ffn_fc2_b: vecw(g, src, ops, &p("ffn_fc2.bias"), enc_d)?,
-        });
+        let layer = if handy {
+            let p = |s: &str| format!("enc.blocks.{}.{}", i, s);
+            let qi = g.expect(&p("attn.q.weight"), &[enc_d64, enc_d64])?;
+            let ki = g.expect(&p("attn.k.weight"), &[enc_d64, enc_d64])?;
+            let vi = g.expect(&p("attn.v.weight"), &[enc_d64, enc_d64])?;
+            EncLayer {
+                attn_ln_w: vecw(g, src, ops, &p("norm_attn.weight"), enc_d)?,
+                attn_ln_b: vecw(g, src, ops, &p("norm_attn.bias"), enc_d)?,
+                attn_qkv: mat_from(g, src, ops, &p("attn.qkv.weight"), &[qi, ki, vi], 3 * enc_d, enc_d)?,
+                attn_qkv_b: cat_bias3(g, src, ops, &p("attn.q.bias"), &p("attn.k.bias"), &p("attn.v.bias"), enc_d, &p("attn.qkv.bias"))?,
+                attn_out: mat(g, src, ops, &p("attn.out.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?,
+                attn_out_b: vecw(g, src, ops, &p("attn.out.bias"), enc_d)?,
+                ffn_ln_w: vecw(g, src, ops, &p("norm_ffn.weight"), enc_d)?,
+                ffn_ln_b: vecw(g, src, ops, &p("norm_ffn.bias"), enc_d)?,
+                ffn_fc1: mat(g, src, ops, &p("ffn.fc1.weight"), &[enc_d64, enc_d_ff as u64], enc_d_ff, enc_d)?,
+                ffn_fc1_b: vecw(g, src, ops, &p("ffn.fc1.bias"), enc_d_ff)?,
+                ffn_fc2: mat(g, src, ops, &p("ffn.fc2.weight"), &[enc_d_ff as u64, enc_d64], enc_d, enc_d_ff)?,
+                ffn_fc2_b: vecw(g, src, ops, &p("ffn.fc2.bias"), enc_d)?,
+            }
+        } else {
+            let p = |s: &str| format!("enc.blk.{}.{}", i, s);
+            EncLayer {
+                attn_ln_w: vecw(g, src, ops, &p("attn_ln.weight"), enc_d)?,
+                attn_ln_b: vecw(g, src, ops, &p("attn_ln.bias"), enc_d)?,
+                attn_qkv: mat(g, src, ops, &p("attn_qkv.weight"), &[enc_d64, 3 * enc_d64], 3 * enc_d, enc_d)?,
+                attn_qkv_b: vecw(g, src, ops, &p("attn_qkv.bias"), 3 * enc_d)?,
+                attn_out: mat(g, src, ops, &p("attn_out.weight"), &[enc_d64, enc_d64], enc_d, enc_d)?,
+                attn_out_b: vecw(g, src, ops, &p("attn_out.bias"), enc_d)?,
+                ffn_ln_w: vecw(g, src, ops, &p("ffn_ln.weight"), enc_d)?,
+                ffn_ln_b: vecw(g, src, ops, &p("ffn_ln.bias"), enc_d)?,
+                ffn_fc1: mat(g, src, ops, &p("ffn_fc1.weight"), &[enc_d64, enc_d_ff as u64], enc_d_ff, enc_d)?,
+                ffn_fc1_b: vecw(g, src, ops, &p("ffn_fc1.bias"), enc_d_ff)?,
+                ffn_fc2: mat(g, src, ops, &p("ffn_fc2.weight"), &[enc_d_ff as u64, enc_d64], enc_d, enc_d_ff)?,
+                ffn_fc2_b: vecw(g, src, ops, &p("ffn_fc2.bias"), enc_d)?,
+            }
+        };
+        enc_layers.push(layer);
     }
 
     let d64 = d as u64;
@@ -273,29 +500,51 @@ pub fn load(g: &Gguf, src: &dyn TensorSource, ops: &mut dyn WeightSink) -> Resul
     let v64 = vocab_n as u64;
     let q_dim = heads * dk;
     let kv_dim = kv_heads * dk;
-    let embed_rows = HostRows::from_gguf(g, src, "dec.embed.weight", vocab_n, d)?;
+    let embed_name = if handy { "dec.token_embd.weight" } else { "dec.embed.weight" };
+    let embed_rows = HostRows::from_gguf(g, src, embed_name, vocab_n, d)?;
     let lm_head = if tied {
-        mat(g, src, ops, "dec.embed.weight", &[d64, v64], vocab_n, d)?
+        mat(g, src, ops, embed_name, &[d64, v64], vocab_n, d)?
+    } else if handy && g.find("dec.output.weight").is_ok() {
+        mat(g, src, ops, "dec.output.weight", &[d64, v64], vocab_n, d)?
     } else {
         mat(g, src, ops, "dec.lm_head.weight", &[d64, v64], vocab_n, d)?
     };
-    let dec_norm = vecw(g, src, ops, "dec.norm.weight", d)?;
+    let dec_norm = vecw(g, src, ops, if handy { "dec.output_norm.weight" } else { "dec.norm.weight" }, d)?;
 
     let mut dec_layers = Vec::with_capacity(dec_n_layers);
     for i in 0..dec_n_layers {
-        let p = |s: &str| format!("dec.blk.{}.{}", i, s);
-        dec_layers.push(DecLayer {
-            attn_norm: vecw(g, src, ops, &p("attn_norm.weight"), d)?,
-            q: mat(g, src, ops, &p("attn_q.weight"), &[d64, q_dim as u64], q_dim, d)?,
-            k: mat(g, src, ops, &p("attn_k.weight"), &[d64, kv_dim as u64], kv_dim, d)?,
-            v: mat(g, src, ops, &p("attn_v.weight"), &[d64, kv_dim as u64], kv_dim, d)?,
-            o: mat(g, src, ops, &p("attn_o.weight"), &[q_dim as u64, d64], d, q_dim)?,
-            q_norm: vecw(g, src, ops, &p("attn_q_norm.weight"), dk)?,
-            k_norm: vecw(g, src, ops, &p("attn_k_norm.weight"), dk)?,
-            ffn_norm: vecw(g, src, ops, &p("ffn_norm.weight"), d)?,
-            ffn_gate_up: mat(g, src, ops, &p("ffn_gate_up.weight"), &[d64, (2 * d_ff) as u64], 2 * d_ff, d)?,
-            ffn_down: mat(g, src, ops, &p("ffn_down.weight"), &[d_ff as u64, d64], d, d_ff)?,
-        });
+        let layer = if handy {
+            let p = |s: &str| format!("dec.blocks.{}.{}", i, s);
+            let gi = g.expect(&p("ffn.gate.weight"), &[d64, d_ff as u64])?;
+            let ui = g.expect(&p("ffn.up.weight"), &[d64, d_ff as u64])?;
+            DecLayer {
+                attn_norm: vecw(g, src, ops, &p("norm_attn.weight"), d)?,
+                q: mat(g, src, ops, &p("attn.q.weight"), &[d64, q_dim as u64], q_dim, d)?,
+                k: mat(g, src, ops, &p("attn.k.weight"), &[d64, kv_dim as u64], kv_dim, d)?,
+                v: mat(g, src, ops, &p("attn.v.weight"), &[d64, kv_dim as u64], kv_dim, d)?,
+                o: mat(g, src, ops, &p("attn.o.weight"), &[q_dim as u64, d64], d, q_dim)?,
+                q_norm: vecw(g, src, ops, &p("attn.q_norm.weight"), dk)?,
+                k_norm: vecw(g, src, ops, &p("attn.k_norm.weight"), dk)?,
+                ffn_norm: vecw(g, src, ops, &p("norm_ffn.weight"), d)?,
+                ffn_gate_up: mat_from(g, src, ops, &p("ffn.gate_up.weight"), &[gi, ui], 2 * d_ff, d)?,
+                ffn_down: mat(g, src, ops, &p("ffn.down.weight"), &[d_ff as u64, d64], d, d_ff)?,
+            }
+        } else {
+            let p = |s: &str| format!("dec.blk.{}.{}", i, s);
+            DecLayer {
+                attn_norm: vecw(g, src, ops, &p("attn_norm.weight"), d)?,
+                q: mat(g, src, ops, &p("attn_q.weight"), &[d64, q_dim as u64], q_dim, d)?,
+                k: mat(g, src, ops, &p("attn_k.weight"), &[d64, kv_dim as u64], kv_dim, d)?,
+                v: mat(g, src, ops, &p("attn_v.weight"), &[d64, kv_dim as u64], kv_dim, d)?,
+                o: mat(g, src, ops, &p("attn_o.weight"), &[q_dim as u64, d64], d, q_dim)?,
+                q_norm: vecw(g, src, ops, &p("attn_q_norm.weight"), dk)?,
+                k_norm: vecw(g, src, ops, &p("attn_k_norm.weight"), dk)?,
+                ffn_norm: vecw(g, src, ops, &p("ffn_norm.weight"), d)?,
+                ffn_gate_up: mat(g, src, ops, &p("ffn_gate_up.weight"), &[d64, (2 * d_ff) as u64], 2 * d_ff, d)?,
+                ffn_down: mat(g, src, ops, &p("ffn_down.weight"), &[d_ff as u64, d64], d, d_ff)?,
+            }
+        };
+        dec_layers.push(layer);
     }
 
     Ok(Qwen3Asr {
@@ -369,6 +618,40 @@ impl Qwen3Asr {
         max_elems * 4
     }
 
+    /// Prompt suffix tokens after audio embeddings for `language`:
+    /// `None`, `""` or `"auto"` uses automatic language detection; an ISO
+    /// code (e.g. `"en"`, `"zh"`, `"yue"`, `"ja"`) or language name forces
+    /// `language <Name><asr_text>` in the assistant prefix.
+    pub fn suffix_tokens(&self, language: Option<&str>) -> Result<Vec<usize>, String> {
+        let mut out = self.suffix_ids.clone();
+        let Some(raw) = language.map(str::trim).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto")) else {
+            return Ok(out);
+        };
+        let norm = raw.to_ascii_lowercase().replace('_', "-");
+        let canonical = match norm.as_str() {
+            "zh-hk" | "zh-yue" => "yue",
+            "cmn" => "zh",
+            "tl" => "fil",
+            other => other,
+        };
+        let entry = LANGUAGES
+            .iter()
+            .find(|&&(code, name, _)| code == canonical || name.eq_ignore_ascii_case(canonical))
+            .or_else(|| {
+                let base = canonical.split('-').next()?;
+                LANGUAGES.iter().find(|&&(code, _, _)| code == base)
+            });
+        let Some(&(_, _, pieces)) = entry else {
+            return Err(format!("unsupported language '{}' for Qwen3-ASR", raw));
+        };
+        out.push(find_token(&self.vocab, "language")?);
+        for &piece in pieces {
+            out.push(find_token(&self.vocab, piece)?);
+        }
+        out.push(self.asr_text_id);
+        Ok(out)
+    }
+
     pub fn plan(&self, ops: &mut dyn Ops, cap_mel: usize) -> Result<Plan, EngineError> {
         let chunk_w = 2 * self.n_window;
         let t1_max = s2_len(chunk_w);
@@ -382,7 +665,7 @@ impl Qwen3Asr {
         let win_max = t3_max * (self.n_window_infer / chunk_w).max(1);
 
         let cap_t = after_cnn_len(cap_mel, chunk_w).max(1);
-        let cap_seq = self.prefix_ids.len() + cap_t + self.suffix_ids.len() + self.max_new_tokens(cap_t);
+        let cap_seq = self.prefix_ids.len() + cap_t + self.suffix_ids.len() + LANG_SUFFIX_SLACK + self.max_new_tokens(cap_t);
         let q_dim = self.heads * self.dk;
         let kv_dim = self.kv_heads * self.dk;
 
@@ -565,11 +848,18 @@ impl Qwen3Asr {
         }
     }
 
-    /// Run KV-cached greedy decoding given `[t_enc][d]` audio embeddings.
+    /// Run KV-cached greedy decoding given `[t_enc][d]` audio embeddings with
+    /// the model's default (auto-detect) suffix prompt.
     pub fn decode(&self, ops: &mut dyn Ops, plan: &Plan, t_enc: usize, audio_emb: &[f32]) -> Result<Vec<usize>, EngineError> {
+        self.decode_with_suffix(ops, plan, t_enc, audio_emb, &self.suffix_ids)
+    }
+
+    /// Run KV-cached greedy decoding given `[t_enc][d]` audio embeddings and an
+    /// explicit prompt suffix (from [`Qwen3Asr::suffix_tokens`]).
+    pub fn decode_with_suffix(&self, ops: &mut dyn Ops, plan: &Plan, t_enc: usize, audio_emb: &[f32], suffix_ids: &[usize]) -> Result<Vec<usize>, EngineError> {
         let d = self.d;
         let p_pre = self.prefix_ids.len();
-        let p_suf = self.suffix_ids.len();
+        let p_suf = suffix_ids.len();
         let total_prefill = p_pre + t_enc + p_suf;
         let max_new = self.max_new_tokens(t_enc);
         if total_prefill + max_new > plan.cap_seq {
@@ -580,7 +870,7 @@ impl Qwen3Asr {
         let mut prefill = vec![0.0f32; total_prefill * d];
         self.embed(&self.prefix_ids, &mut prefill[..p_pre * d]);
         prefill[p_pre * d..(p_pre + t_enc) * d].copy_from_slice(&audio_emb[..t_enc * d]);
-        self.embed(&self.suffix_ids, &mut prefill[(p_pre + t_enc) * d..]);
+        self.embed(suffix_ids, &mut prefill[(p_pre + t_enc) * d..]);
 
         // Chunked prefill
         let mut pos = 0usize;
@@ -710,6 +1000,435 @@ mod tests {
         ];
         assert_eq!(detokenize(&vocab, &[0, 1, 2, 3, 4, 5, 6, 7], 2), "Hello, world!");
         assert_eq!(detokenize(&vocab, &[3, 4, 5, 6], 2), "Hello, world!");
+    }
+
+    struct GgufBuilder {
+        kvs: Vec<(String, u32, Vec<u8>)>,
+        tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+    }
+
+    impl GgufBuilder {
+        fn new() -> Self {
+            Self { kvs: Vec::new(), tensors: Vec::new() }
+        }
+        fn kv_str(&mut self, k: &str, v: &str) {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v.as_bytes());
+            self.kvs.push((k.to_string(), 8, b));
+        }
+        fn kv_u32(&mut self, k: &str, v: u32) {
+            self.kvs.push((k.to_string(), 4, v.to_le_bytes().to_vec()));
+        }
+        fn kv_f32(&mut self, k: &str, v: f32) {
+            self.kvs.push((k.to_string(), 6, v.to_le_bytes().to_vec()));
+        }
+        fn kv_bool(&mut self, k: &str, v: bool) {
+            self.kvs.push((k.to_string(), 7, vec![u8::from(v)]));
+        }
+        fn kv_u32_arr(&mut self, k: &str, vals: &[u32]) {
+            let mut b = Vec::new();
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            self.kvs.push((k.to_string(), 9, b));
+        }
+        fn kv_str_arr(&mut self, k: &str, vals: &[String]) {
+            let mut b = Vec::new();
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for s in vals {
+                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            }
+            self.kvs.push((k.to_string(), 9, b));
+        }
+        fn add_f32(&mut self, name: &str, dims: &[u64], data: &[f32]) {
+            let mut bytes = Vec::with_capacity(data.len() * 4);
+            for &x in data {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            self.tensors.push((name.to_string(), dims.to_vec(), crate::gguf::TYPE_F32, bytes));
+        }
+        fn add_q8_0(&mut self, name: &str, dims: &[u64], data: &[f32]) {
+            let bytes = crate::selftest::to_q8_0_bytes(data);
+            self.tensors.push((name.to_string(), dims.to_vec(), crate::gguf::TYPE_Q8_0, bytes));
+        }
+        fn finish(self) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"GGUF");
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(self.kvs.len() as u64).to_le_bytes());
+            for (k, ty, v) in &self.kvs {
+                out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(v);
+            }
+            let mut data = Vec::new();
+            for (name, dims, dtype, raw) in &self.tensors {
+                while data.len() % 32 != 0 {
+                    data.push(0);
+                }
+                let off = data.len() as u64;
+                data.extend_from_slice(raw);
+                out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for &d in dims {
+                    out.extend_from_slice(&d.to_le_bytes());
+                }
+                out.extend_from_slice(&dtype.to_le_bytes());
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+            while out.len() % 32 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(&data);
+            out
+        }
+    }
+
+    fn synthetic_vocab() -> Vec<String> {
+        let mut vocab = vec![
+            String::from("<|im_start|>"),
+            String::from("<|im_end|>"),
+            String::from("<|endoftext|>"),
+            String::from("<|audio_start|>"),
+            String::from("<|audio_end|>"),
+            String::from("<asr_text>"),
+            String::from("\u{010a}"),
+            String::from("system"),
+            String::from("user"),
+            String::from("assistant"),
+            String::from("language"),
+            String::from("\u{0120}English"),
+            String::from("\u{0120}Chinese"),
+            String::from("\u{0120}Japanese"),
+            String::from("\u{0120}Canton"),
+            String::from("ese"),
+            String::from("\u{0120}Maced"),
+            String::from("onian"),
+            String::from("\u{0120}Filipino"),
+            String::from("Hello"),
+        ];
+        while vocab.len() < 32 {
+            vocab.push(format!("tok{}", vocab.len()));
+        }
+        vocab
+    }
+
+    fn make_synthetic_pair() -> (Vec<u8>, Vec<u8>) {
+        // Tiny valid Qwen3-ASR dimensions (multiples of 32 for Q8_0 matrices)
+        let n_mels = 16usize;
+        let n_fft = 16usize;
+        let n_bins = n_fft / 2 + 1;
+        let ds = 8usize;
+        let enc_d = 32usize;
+        let enc_heads = 2usize;
+        let enc_d_ff = 64usize;
+        let d = 32usize;
+        let d_ff = 64usize;
+        let dec_heads = 2usize;
+        let dec_kv_heads = 1usize;
+        let dk = 16usize;
+        let vocab = synthetic_vocab();
+        let vocab_n = vocab.len();
+        let f3 = s2_len(s2_len(s2_len(n_mels)));
+        let conv_out_in = f3 * ds;
+        let conv_in_2 = (9 * ds).div_ceil(8) * 8;
+
+        let mut rng = crate::selftest::Rng::new(42);
+        let mel_fb = rng.fill(n_mels * n_bins, 0.2);
+        let c1_raw = rng.fill(ds * 9, 0.2);
+        let c1_b = rng.fill(ds, 0.1);
+        let c2_raw = rng.fill(ds * ds * 9, 0.1);
+        let c2_b = rng.fill(ds, 0.1);
+        let c3_raw = rng.fill(ds * ds * 9, 0.1);
+        let c3_b = rng.fill(ds, 0.1);
+        let conv_out_cf = rng.fill(enc_d * conv_out_in, 0.1);
+
+        let reorder_conv = |raw: &[f32], c_out: usize, c_in: usize| -> Vec<f32> {
+            let row_w = (9 * c_in).div_ceil(8) * 8;
+            let mut dst = vec![0.0f32; c_out * row_w];
+            for co in 0..c_out {
+                for ci in 0..c_in {
+                    for kf in 0..3 {
+                        for kt in 0..3 {
+                            dst[co * row_w + (kt * 3 + kf) * c_in + ci] = raw[(co * c_in + ci) * 9 + kf * 3 + kt];
+                        }
+                    }
+                }
+            }
+            dst
+        };
+        let mut conv_out_fc = vec![0.0f32; enc_d * conv_out_in];
+        for o in 0..enc_d {
+            for ch in 0..ds {
+                for f in 0..f3 {
+                    conv_out_fc[o * conv_out_in + f * ds + ch] = conv_out_cf[o * conv_out_in + ch * f3 + f];
+                }
+            }
+        }
+
+        let enc_attn_ln_w = vec![1.0f32; enc_d];
+        let enc_attn_ln_b = rng.fill(enc_d, 0.05);
+        let enc_q_w = rng.fill(enc_d * enc_d, 0.1);
+        let enc_k_w = rng.fill(enc_d * enc_d, 0.1);
+        let enc_v_w = rng.fill(enc_d * enc_d, 0.1);
+        let enc_q_b = rng.fill(enc_d, 0.05);
+        let enc_k_b = rng.fill(enc_d, 0.05);
+        let enc_v_b = rng.fill(enc_d, 0.05);
+        let mut enc_qkv_w = Vec::new();
+        enc_qkv_w.extend_from_slice(&enc_q_w);
+        enc_qkv_w.extend_from_slice(&enc_k_w);
+        enc_qkv_w.extend_from_slice(&enc_v_w);
+        let mut enc_qkv_b = Vec::new();
+        enc_qkv_b.extend_from_slice(&enc_q_b);
+        enc_qkv_b.extend_from_slice(&enc_k_b);
+        enc_qkv_b.extend_from_slice(&enc_v_b);
+        let enc_out_w = rng.fill(enc_d * enc_d, 0.1);
+        let enc_out_b = rng.fill(enc_d, 0.05);
+        let enc_ffn_ln_w = vec![1.0f32; enc_d];
+        let enc_ffn_ln_b = rng.fill(enc_d, 0.05);
+        let enc_fc1_w = rng.fill(enc_d_ff * enc_d, 0.1);
+        let enc_fc1_b = rng.fill(enc_d_ff, 0.05);
+        let enc_fc2_w = rng.fill(enc_d * enc_d_ff, 0.1);
+        let enc_fc2_b = rng.fill(enc_d, 0.05);
+        let ln_post_w = vec![1.0f32; enc_d];
+        let ln_post_b = rng.fill(enc_d, 0.05);
+        let proj1_w = rng.fill(enc_d * enc_d, 0.1);
+        let proj1_b = rng.fill(enc_d, 0.05);
+        let proj2_w = rng.fill(d * enc_d, 0.1);
+        let proj2_b = rng.fill(d, 0.05);
+
+        let embed_w = rng.fill(vocab_n * d, 0.1);
+        let dec_norm_w = vec![1.0f32; d];
+        let dec_attn_norm = vec![1.0f32; d];
+        let dec_q_w = rng.fill((dec_heads * dk) * d, 0.1);
+        let dec_k_w = rng.fill((dec_kv_heads * dk) * d, 0.1);
+        let dec_v_w = rng.fill((dec_kv_heads * dk) * d, 0.1);
+        let dec_o_w = rng.fill(d * (dec_heads * dk), 0.1);
+        let dec_q_norm = vec![1.0f32; dk];
+        let dec_k_norm = vec![1.0f32; dk];
+        let dec_ffn_norm = vec![1.0f32; d];
+        let dec_gate_w = rng.fill(d_ff * d, 0.1);
+        let dec_up_w = rng.fill(d_ff * d, 0.1);
+        let mut dec_gate_up_w = Vec::new();
+        dec_gate_up_w.extend_from_slice(&dec_gate_w);
+        dec_gate_up_w.extend_from_slice(&dec_up_w);
+        let dec_down_w = rng.fill(d * d_ff, 0.1);
+
+        // Native GGUF
+        let mut nat = GgufBuilder::new();
+        nat.kv_str("general.architecture", "qwen3_asr");
+        nat.kv_u32("qwen3_asr.audio.sample_rate", 16000);
+        nat.kv_u32("qwen3_asr.audio.n_fft", n_fft as u32);
+        nat.kv_u32("qwen3_asr.audio.hop_length", 160);
+        nat.kv_u32("qwen3_asr.audio.num_mel_bins", n_mels as u32);
+        nat.kv_u32("qwen3_asr.encoder.d_model", enc_d as u32);
+        nat.kv_u32("qwen3_asr.encoder.n_layers", 1);
+        nat.kv_u32("qwen3_asr.encoder.n_heads", enc_heads as u32);
+        nat.kv_u32("qwen3_asr.encoder.d_ff", enc_d_ff as u32);
+        nat.kv_u32("qwen3_asr.encoder.downsample_hidden_size", ds as u32);
+        nat.kv_u32("qwen3_asr.encoder.output_dim", d as u32);
+        nat.kv_u32("qwen3_asr.encoder.n_window", 50);
+        nat.kv_u32("qwen3_asr.encoder.n_window_infer", 800);
+        nat.kv_u32("qwen3_asr.encoder.max_source_positions", 1500);
+        nat.kv_f32("qwen3_asr.encoder.layer_norm_eps", 1e-5);
+        nat.kv_u32("qwen3_asr.decoder.hidden_size", d as u32);
+        nat.kv_u32("qwen3_asr.decoder.intermediate_size", d_ff as u32);
+        nat.kv_u32("qwen3_asr.decoder.n_layers", 1);
+        nat.kv_u32("qwen3_asr.decoder.n_heads", dec_heads as u32);
+        nat.kv_u32("qwen3_asr.decoder.n_kv_heads", dec_kv_heads as u32);
+        nat.kv_u32("qwen3_asr.decoder.head_dim", dk as u32);
+        nat.kv_f32("qwen3_asr.decoder.rms_norm_eps", 1e-6);
+        nat.kv_f32("qwen3_asr.decoder.rope_theta", 1_000_000.0);
+        nat.kv_u32("qwen3_asr.decoder.vocab_size", vocab_n as u32);
+        nat.kv_bool("qwen3_asr.decoder.tied_embeddings", true);
+        nat.kv_u32_arr("qwen3_asr.prompt.prefix_ids", &[0, 7, 6, 1, 6, 0, 8, 6, 3]);
+        nat.kv_u32_arr("qwen3_asr.prompt.suffix_ids", &[4, 1, 6, 0, 9, 6]);
+        nat.kv_u32_arr("qwen3_asr.prompt.eos_ids", &[1, 2]);
+        nat.kv_u32("qwen3_asr.prompt.asr_text_id", 5);
+        nat.kv_str_arr("tokenizer.ggml.tokens", &vocab);
+        nat.add_f32("frontend.mel_filterbank", &[n_bins as u64, n_mels as u64], &mel_fb);
+        nat.add_f32("enc.conv1.weight", &[16, ds as u64], &reorder_conv(&c1_raw, ds, 1));
+        nat.add_f32("enc.conv1.bias", &[ds as u64], &c1_b);
+        nat.add_f32("enc.conv2.weight", &[conv_in_2 as u64, ds as u64], &reorder_conv(&c2_raw, ds, ds));
+        nat.add_f32("enc.conv2.bias", &[ds as u64], &c2_b);
+        nat.add_f32("enc.conv3.weight", &[conv_in_2 as u64, ds as u64], &reorder_conv(&c3_raw, ds, ds));
+        nat.add_f32("enc.conv3.bias", &[ds as u64], &c3_b);
+        nat.add_f32("enc.conv_out.weight", &[conv_out_in as u64, enc_d as u64], &conv_out_fc);
+        nat.add_f32("enc.blk.0.attn_ln.weight", &[enc_d as u64], &enc_attn_ln_w);
+        nat.add_f32("enc.blk.0.attn_ln.bias", &[enc_d as u64], &enc_attn_ln_b);
+        nat.add_q8_0("enc.blk.0.attn_qkv.weight", &[enc_d as u64, (3 * enc_d) as u64], &enc_qkv_w);
+        nat.add_f32("enc.blk.0.attn_qkv.bias", &[(3 * enc_d) as u64], &enc_qkv_b);
+        nat.add_q8_0("enc.blk.0.attn_out.weight", &[enc_d as u64, enc_d as u64], &enc_out_w);
+        nat.add_f32("enc.blk.0.attn_out.bias", &[enc_d as u64], &enc_out_b);
+        nat.add_f32("enc.blk.0.ffn_ln.weight", &[enc_d as u64], &enc_ffn_ln_w);
+        nat.add_f32("enc.blk.0.ffn_ln.bias", &[enc_d as u64], &enc_ffn_ln_b);
+        nat.add_q8_0("enc.blk.0.ffn_fc1.weight", &[enc_d as u64, enc_d_ff as u64], &enc_fc1_w);
+        nat.add_f32("enc.blk.0.ffn_fc1.bias", &[enc_d_ff as u64], &enc_fc1_b);
+        nat.add_q8_0("enc.blk.0.ffn_fc2.weight", &[enc_d_ff as u64, enc_d as u64], &enc_fc2_w);
+        nat.add_f32("enc.blk.0.ffn_fc2.bias", &[enc_d as u64], &enc_fc2_b);
+        nat.add_f32("enc.ln_post.weight", &[enc_d as u64], &ln_post_w);
+        nat.add_f32("enc.ln_post.bias", &[enc_d as u64], &ln_post_b);
+        nat.add_q8_0("enc.proj1.weight", &[enc_d as u64, enc_d as u64], &proj1_w);
+        nat.add_f32("enc.proj1.bias", &[enc_d as u64], &proj1_b);
+        nat.add_q8_0("enc.proj2.weight", &[enc_d as u64, d as u64], &proj2_w);
+        nat.add_f32("enc.proj2.bias", &[d as u64], &proj2_b);
+        nat.add_q8_0("dec.embed.weight", &[d as u64, vocab_n as u64], &embed_w);
+        nat.add_f32("dec.norm.weight", &[d as u64], &dec_norm_w);
+        nat.add_f32("dec.blk.0.attn_norm.weight", &[d as u64], &dec_attn_norm);
+        nat.add_q8_0("dec.blk.0.attn_q.weight", &[d as u64, (dec_heads * dk) as u64], &dec_q_w);
+        nat.add_q8_0("dec.blk.0.attn_k.weight", &[d as u64, (dec_kv_heads * dk) as u64], &dec_k_w);
+        nat.add_q8_0("dec.blk.0.attn_v.weight", &[d as u64, (dec_kv_heads * dk) as u64], &dec_v_w);
+        nat.add_q8_0("dec.blk.0.attn_o.weight", &[(dec_heads * dk) as u64, d as u64], &dec_o_w);
+        nat.add_f32("dec.blk.0.attn_q_norm.weight", &[dk as u64], &dec_q_norm);
+        nat.add_f32("dec.blk.0.attn_k_norm.weight", &[dk as u64], &dec_k_norm);
+        nat.add_f32("dec.blk.0.ffn_norm.weight", &[d as u64], &dec_ffn_norm);
+        nat.add_q8_0("dec.blk.0.ffn_gate_up.weight", &[d as u64, (2 * d_ff) as u64], &dec_gate_up_w);
+        nat.add_q8_0("dec.blk.0.ffn_down.weight", &[d_ff as u64, d as u64], &dec_down_w);
+
+        // Handy GGUF
+        let mut h = GgufBuilder::new();
+        h.kv_str("general.architecture", "qwen3_asr");
+        h.kv_u32("stt.frontend.sample_rate", 16000);
+        h.kv_u32("stt.frontend.n_fft", n_fft as u32);
+        h.kv_u32("stt.frontend.hop_length", 160);
+        h.kv_u32("stt.frontend.num_mels", n_mels as u32);
+        h.kv_u32("stt.qwen3_asr.encoder.d_model", enc_d as u32);
+        h.kv_u32("stt.qwen3_asr.encoder.n_layers", 1);
+        h.kv_u32("stt.qwen3_asr.encoder.n_heads", enc_heads as u32);
+        h.kv_u32("stt.qwen3_asr.encoder.ffn_dim", enc_d_ff as u32);
+        h.kv_u32("stt.qwen3_asr.encoder.num_mel_bins", n_mels as u32);
+        h.kv_u32("stt.qwen3_asr.encoder.downsample_hidden", ds as u32);
+        h.kv_u32("stt.qwen3_asr.encoder.output_dim", d as u32);
+        h.kv_u32("stt.qwen3_asr.encoder.n_window", 50);
+        h.kv_u32("stt.qwen3_asr.encoder.n_window_infer", 800);
+        h.kv_u32("stt.qwen3_asr.encoder.max_source_positions", 1500);
+        h.kv_u32("stt.qwen3_asr.decoder.hidden_size", d as u32);
+        h.kv_u32("stt.qwen3_asr.decoder.intermediate_size", d_ff as u32);
+        h.kv_u32("stt.qwen3_asr.decoder.n_layers", 1);
+        h.kv_u32("stt.qwen3_asr.decoder.n_heads", dec_heads as u32);
+        h.kv_u32("stt.qwen3_asr.decoder.n_kv_heads", dec_kv_heads as u32);
+        h.kv_u32("stt.qwen3_asr.decoder.head_dim", dk as u32);
+        h.kv_f32("stt.qwen3_asr.decoder.rms_norm_eps", 1e-6);
+        h.kv_f32("stt.qwen3_asr.decoder.rope_theta", 1_000_000.0);
+        h.kv_u32("stt.qwen3_asr.decoder.vocab_size", vocab_n as u32);
+        h.kv_bool("stt.qwen3_asr.decoder.tie_word_embeddings", true);
+        h.kv_u32("stt.qwen3_asr.audio_start_token_id", 3);
+        h.kv_u32("stt.qwen3_asr.audio_end_token_id", 4);
+        h.kv_u32("tokenizer.ggml.eos_token_id", 1);
+        h.kv_str_arr("tokenizer.ggml.tokens", &vocab);
+        h.add_f32("frontend.mel_filterbank", &[n_bins as u64, n_mels as u64], &mel_fb);
+        h.add_f32("enc.conv.0.weight", &[3, 3, 1, ds as u64], &c1_raw);
+        h.add_f32("enc.conv.0.bias", &[ds as u64], &c1_b);
+        h.add_f32("enc.conv.1.weight", &[3, 3, ds as u64, ds as u64], &c2_raw);
+        h.add_f32("enc.conv.1.bias", &[ds as u64], &c2_b);
+        h.add_f32("enc.conv.2.weight", &[3, 3, ds as u64, ds as u64], &c3_raw);
+        h.add_f32("enc.conv.2.bias", &[ds as u64], &c3_b);
+        h.add_f32("enc.conv_out.weight", &[conv_out_in as u64, enc_d as u64], &conv_out_cf);
+        h.add_f32("enc.blocks.0.norm_attn.weight", &[enc_d as u64], &enc_attn_ln_w);
+        h.add_f32("enc.blocks.0.norm_attn.bias", &[enc_d as u64], &enc_attn_ln_b);
+        h.add_q8_0("enc.blocks.0.attn.q.weight", &[enc_d as u64, enc_d as u64], &enc_q_w);
+        h.add_f32("enc.blocks.0.attn.q.bias", &[enc_d as u64], &enc_q_b);
+        h.add_q8_0("enc.blocks.0.attn.k.weight", &[enc_d as u64, enc_d as u64], &enc_k_w);
+        h.add_f32("enc.blocks.0.attn.k.bias", &[enc_d as u64], &enc_k_b);
+        h.add_q8_0("enc.blocks.0.attn.v.weight", &[enc_d as u64, enc_d as u64], &enc_v_w);
+        h.add_f32("enc.blocks.0.attn.v.bias", &[enc_d as u64], &enc_v_b);
+        h.add_q8_0("enc.blocks.0.attn.out.weight", &[enc_d as u64, enc_d as u64], &enc_out_w);
+        h.add_f32("enc.blocks.0.attn.out.bias", &[enc_d as u64], &enc_out_b);
+        h.add_f32("enc.blocks.0.norm_ffn.weight", &[enc_d as u64], &enc_ffn_ln_w);
+        h.add_f32("enc.blocks.0.norm_ffn.bias", &[enc_d as u64], &enc_ffn_ln_b);
+        h.add_q8_0("enc.blocks.0.ffn.fc1.weight", &[enc_d as u64, enc_d_ff as u64], &enc_fc1_w);
+        h.add_f32("enc.blocks.0.ffn.fc1.bias", &[enc_d_ff as u64], &enc_fc1_b);
+        h.add_q8_0("enc.blocks.0.ffn.fc2.weight", &[enc_d_ff as u64, enc_d as u64], &enc_fc2_w);
+        h.add_f32("enc.blocks.0.ffn.fc2.bias", &[enc_d as u64], &enc_fc2_b);
+        h.add_f32("enc.ln_post.weight", &[enc_d as u64], &ln_post_w);
+        h.add_f32("enc.ln_post.bias", &[enc_d as u64], &ln_post_b);
+        h.add_q8_0("enc.proj1.weight", &[enc_d as u64, enc_d as u64], &proj1_w);
+        h.add_f32("enc.proj1.bias", &[enc_d as u64], &proj1_b);
+        h.add_q8_0("enc.proj2.weight", &[enc_d as u64, d as u64], &proj2_w);
+        h.add_f32("enc.proj2.bias", &[d as u64], &proj2_b);
+        h.add_q8_0("dec.token_embd.weight", &[d as u64, vocab_n as u64], &embed_w);
+        h.add_f32("dec.output_norm.weight", &[d as u64], &dec_norm_w);
+        h.add_f32("dec.blocks.0.norm_attn.weight", &[d as u64], &dec_attn_norm);
+        h.add_q8_0("dec.blocks.0.attn.q.weight", &[d as u64, (dec_heads * dk) as u64], &dec_q_w);
+        h.add_q8_0("dec.blocks.0.attn.k.weight", &[d as u64, (dec_kv_heads * dk) as u64], &dec_k_w);
+        h.add_q8_0("dec.blocks.0.attn.v.weight", &[d as u64, (dec_kv_heads * dk) as u64], &dec_v_w);
+        h.add_q8_0("dec.blocks.0.attn.o.weight", &[(dec_heads * dk) as u64, d as u64], &dec_o_w);
+        h.add_f32("dec.blocks.0.attn.q_norm.weight", &[dk as u64], &dec_q_norm);
+        h.add_f32("dec.blocks.0.attn.k_norm.weight", &[dk as u64], &dec_k_norm);
+        h.add_f32("dec.blocks.0.norm_ffn.weight", &[d as u64], &dec_ffn_norm);
+        h.add_q8_0("dec.blocks.0.ffn.gate.weight", &[d as u64, d_ff as u64], &dec_gate_w);
+        h.add_q8_0("dec.blocks.0.ffn.up.weight", &[d as u64, d_ff as u64], &dec_up_w);
+        h.add_q8_0("dec.blocks.0.ffn.down.weight", &[d_ff as u64, d as u64], &dec_down_w);
+
+        (nat.finish(), h.finish())
+    }
+
+    #[test]
+    fn handy_gguf_matches_native_and_replays_cache() {
+        let (nat_bytes, handy_bytes) = make_synthetic_pair();
+        let par: std::sync::Arc<dyn Parallel> = std::sync::Arc::new(crate::par::Serial);
+
+        let nat_src = crate::gguf::MemSource(nat_bytes);
+        let nat_g = crate::gguf::read_header(&nat_src).expect("read native header");
+        let mut nat_loader = crate::cpu::CpuLoader::new(par.clone());
+        let nat_model = load(&nat_g, &nat_src, &mut nat_loader).expect("load native qwen3_asr");
+        let mut nat_ops = crate::cpu::CpuOps::new(nat_loader.finish(), &crate::kernels::PORTABLE, par.clone());
+
+        let handy_src = crate::gguf::MemSource(handy_bytes);
+        let handy_g = crate::gguf::read_header(&handy_src).expect("read handy header");
+        let mut handy_loader = crate::cpu::CpuLoader::new(par.clone());
+        let handy_model = load(&handy_g, &handy_src, &mut handy_loader).expect("load handy qwen3_asr");
+        let handy_weights = handy_loader.finish();
+
+        // Derived prompt tokens match native GGUF exactly.
+        assert_eq!(handy_model.prefix_ids, nat_model.prefix_ids);
+        assert_eq!(handy_model.suffix_ids, nat_model.suffix_ids);
+        assert_eq!(handy_model.eos_ids, nat_model.eos_ids);
+        assert_eq!(handy_model.asr_text_id, nat_model.asr_text_id);
+
+        // Encode produces equivalent audio embeddings on both formats.
+        let mut rng = crate::selftest::Rng::new(99);
+        let mel = Mel { n_mel: 16, n_len: 20, n_len_org: 20, data: rng.fill(16 * 20, 1.0) };
+        let nat_plan = nat_model.plan(&mut nat_ops, mel.n_len).expect("native plan");
+        let (t_nat, emb_nat) = nat_model.encode(&mut nat_ops, &nat_plan, &mel).expect("native encode");
+
+        let mut handy_ops = crate::cpu::CpuOps::new(handy_weights.clone(), &crate::kernels::PORTABLE, par.clone());
+        let handy_plan = handy_model.plan(&mut handy_ops, mel.n_len).expect("handy plan");
+        let (t_handy, emb_handy) = handy_model.encode(&mut handy_ops, &handy_plan, &mel).expect("handy encode");
+        assert_eq!(t_nat, t_handy);
+        assert_eq!(emb_nat.len(), emb_handy.len());
+        let max_diff = emb_nat.iter().zip(emb_handy.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 2e-3, "handy vs native audio embedding max diff {max_diff}");
+
+        // Panel cache replay consumes every weight and reproduces encode bit-for-bit.
+        let mut replay = crate::cpu::CpuCacheReplay::new(handy_weights);
+        let replay_model = load(&handy_g, &handy_src, &mut replay).expect("replay handy qwen3_asr");
+        let replay_weights = replay.finish().expect("replay finish");
+        let mut replay_ops = crate::cpu::CpuOps::new(replay_weights, &crate::kernels::PORTABLE, par);
+        let replay_plan = replay_model.plan(&mut replay_ops, mel.n_len).expect("replay plan");
+        let (_, emb_replay) = replay_model.encode(&mut replay_ops, &replay_plan, &mel).expect("replay encode");
+        assert_eq!(emb_handy, emb_replay);
+
+        // Language prompt suffix tokens.
+        assert_eq!(handy_model.suffix_tokens(None).unwrap(), vec![4, 1, 6, 0, 9, 6]);
+        assert_eq!(handy_model.suffix_tokens(Some("")).unwrap(), vec![4, 1, 6, 0, 9, 6]);
+        assert_eq!(handy_model.suffix_tokens(Some("auto")).unwrap(), vec![4, 1, 6, 0, 9, 6]);
+        assert_eq!(handy_model.suffix_tokens(Some("en")).unwrap(), vec![4, 1, 6, 0, 9, 6, 10, 11, 5]);
+        assert_eq!(handy_model.suffix_tokens(Some("en-US")).unwrap(), vec![4, 1, 6, 0, 9, 6, 10, 11, 5]);
+        assert_eq!(handy_model.suffix_tokens(Some("Japanese")).unwrap(), vec![4, 1, 6, 0, 9, 6, 10, 13, 5]);
+        assert_eq!(handy_model.suffix_tokens(Some("yue")).unwrap(), vec![4, 1, 6, 0, 9, 6, 10, 14, 15, 5]);
+        assert_eq!(handy_model.suffix_tokens(Some("zh-HK")).unwrap(), vec![4, 1, 6, 0, 9, 6, 10, 14, 15, 5]);
+        assert_eq!(handy_model.suffix_tokens(Some("mk")).unwrap(), vec![4, 1, 6, 0, 9, 6, 10, 16, 17, 5]);
+        assert_eq!(handy_model.suffix_tokens(Some("tl")).unwrap(), vec![4, 1, 6, 0, 9, 6, 10, 18, 5]);
+        assert!(handy_model.suffix_tokens(Some("xx")).is_err());
     }
 
     #[test]

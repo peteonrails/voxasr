@@ -90,6 +90,7 @@ const K_MUL: u32 = 72;
 /// Q5_K kernels (gemm, small16, small32, small64, big4), then one-row gemv1.
 const K_GEMM_Q5K: u32 = 73;
 const K_GEMV1_Q5K: u32 = 78;
+const K_ATTENTION_WINDOW: u32 = 79;
 /// Longest K the one-row F16 product takes (its shared activation row).
 const GEMV1_F16_MAX_K: usize = 5120;
 /// Most keys `mha` takes (its score array).
@@ -1329,6 +1330,32 @@ impl Ops for VkOps {
         } else {
             self.dispatch(K_ATTENTION_PLAIN, &p, t as u32, heads as u32, 1, (2 * t * t * d) as f64);
         }
+    }
+
+    fn attention_window(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, left: usize, right: usize) {
+        use voxasr_core::extents::fits;
+        let d = heads * dk;
+        if t == 0 || d == 0 {
+            return;
+        }
+        if left == 0 || dk > 256 {
+            self.keep(Err(EngineError::Unsupported(format!("attention_window: left={}, dk={}", left, dk))));
+            return;
+        }
+        if !(fits(qkv.len, t, 3 * d) && fits(out.len, t, d)) {
+            self.keep(Err(EngineError::Failed(String::from("attention_window: bad shape"))));
+            return;
+        }
+        let mut p: Vec<u32> = Vec::with_capacity(9);
+        push_addr(&mut p, self.baddr(qkv));
+        push_addr(&mut p, self.baddr(out));
+        p.push(t as u32);
+        p.push(heads as u32);
+        p.push(dk as u32);
+        p.push(left as u32);
+        p.push(right as u32);
+        let span = (left + right.max(1)).min(t);
+        self.dispatch(K_ATTENTION_WINDOW, &p, t as u32, heads as u32, 1, (2 * t * span * d) as f64);
     }
 
     fn argmax(&mut self, x: Buf, n: usize) -> Result<usize, EngineError> {

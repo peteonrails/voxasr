@@ -20,6 +20,7 @@
 use crate::device::{self, Choice, DeviceDesc, Selected};
 use crate::pool::Pool;
 use crate::source::MmapSource;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use voxasr_core::canary::{self, Canary};
@@ -38,6 +39,7 @@ use voxasr_core::kernels::KernelSet;
 use voxasr_core::kyutai_stt::{self, KyutaiStt};
 use voxasr_core::mel::{Frontend, MelConfig};
 use voxasr_core::moonshine::{self, Moonshine};
+use voxasr_core::moonshine_streaming::{self, MoonshineStreaming};
 use voxasr_core::nemotron3_diar::{self, Nemotron3Diar};
 use voxasr_core::ops::{Act, Buf, EngineError, Ops};
 use voxasr_core::par::Parallel;
@@ -220,6 +222,7 @@ impl ModelInfo {
                 | ("paraformer", "cif")
                 | ("omnilingual", "ctc")
                 | ("moonshine", _)
+                | ("moonshine_streaming", _)
                 | ("dolphin", "ctc")
                 | ("canary", "transformer")
                 | ("qwen3_asr", "llm")
@@ -228,6 +231,15 @@ impl ModelInfo {
                 | ("cohere_asr_v2", "transformer")
                 | ("voxtral", "transformer")
                 | ("kyutai_stt", "delayed_streams")
+        )
+    }
+
+    /// Whether this model supports stateful incremental streaming
+    /// (`Model::parakeet_stream` or `Model::moonshine_stream`).
+    pub fn supports_streaming(&self) -> bool {
+        matches!(
+            (self.architecture.as_str(), self.head.as_str()),
+            ("parakeet", "tdt") | ("parakeet", "rnnt") | ("moonshine_streaming", _)
         )
     }
 }
@@ -383,6 +395,7 @@ impl Runtime {
                         Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(g, src, sink).map_err(Error::Model)?),
                         Arch::CohereV2 => Def::CohereV2(cohere_v2::load(g, src, sink).map_err(Error::Model)?),
                         Arch::Moonshine => Def::Moonshine(moonshine::load(g, src, sink).map_err(Error::Model)?),
+                        Arch::MoonshineStreaming => Def::MoonshineStreaming(moonshine_streaming::load(g, src, sink).map_err(Error::Model)?),
                         Arch::Qwen3Asr => Def::Qwen3Asr(qwen3_asr::load(g, src, sink).map_err(Error::Model)?),
                         Arch::Voxtral => Def::Voxtral(voxtral::load(g, src, sink).map_err(Error::Model)?),
                         Arch::KyutaiStt => Def::KyutaiStt(kyutai_stt::load(g, src, sink).map_err(Error::Model)?),
@@ -442,6 +455,13 @@ impl Runtime {
                     Arch::XlmrPunct => name == "emb.word.weight",
                     Arch::Voxtral => name == "dec.embed_tokens.weight",
                     Arch::KyutaiStt => name == "lm.text_emb.weight" || name.starts_with("lm.emb."),
+                    Arch::MoonshineStreaming => {
+                        name == "dec.token_embd.weight"
+                            || name == "adapter.pos_emb.weight"
+                            || name == "enc.embedder.conv1.weight"
+                            || name == "enc.embedder.conv2.weight"
+                            || (name.starts_with("dec.blocks.") && name.ends_with(".ffn.fc1.weight"))
+                    }
                     _ => false,
                 };
                 // F16, Q4_K and Q5_K tensors are used in place (Q8_0 is repacked).
@@ -487,6 +507,7 @@ impl Runtime {
                     Arch::XlmrPunct => (Def::XlmrPunct(XlmrPunctModel::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::CohereV2 => (Def::CohereV2(cohere_v2::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Moonshine => (Def::Moonshine(moonshine::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
+                    Arch::MoonshineStreaming => (Def::MoonshineStreaming(moonshine_streaming::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Qwen3Asr => (Def::Qwen3Asr(qwen3_asr::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::Voxtral => (Def::Voxtral(voxtral::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
                     Arch::KyutaiStt => (Def::KyutaiStt(kyutai_stt::load(&g, &src, &mut loader).map_err(Error::Model)?), None),
@@ -508,7 +529,7 @@ impl Runtime {
                 Def::Sortformer(s) => s.encoder.att_window = w,
                 Def::Cohere(c) => c.encoder.att_window = w,
                 Def::Canary(c) => c.encoder.att_window = w,
-                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) | Def::Nemotron3Diar(_) => {}
+                Def::Ecapa(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Whisper(_) | Def::XlmrPunct(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::MoonshineStreaming(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) | Def::Nemotron3Diar(_) => {}
             }
         }
         let mel = match &def {
@@ -520,7 +541,7 @@ impl Runtime {
             Def::CohereV2(c) => Some(&c.mel),
             Def::Dolphin(d) => Some(&d.mel),
             // GigaAM's frontend is part of its definition.
-            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::XlmrPunct(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => None,
+            Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::XlmrPunct(_) | Def::Moonshine(_) | Def::MoonshineStreaming(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => None,
             Def::Ecapa(_) => unreachable!("ECAPA loads on the host"),
             Def::Whisper(_) => unreachable!("Whisper has its own loader"),
         };
@@ -628,7 +649,7 @@ fn info(g: &Gguf, file_bytes: u64) -> ModelInfo {
         architecture: g.get_str("general.architecture").unwrap_or("?").to_string(),
         head: match g.get_str("general.architecture") {
             Ok("sortformer") | Ok("nemotron3_diar") => String::from("diarizer"),
-            Ok("canary") | Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") | Ok("voxtral") => String::from("transformer"),
+            Ok("canary") | Ok("cohere_asr") | Ok("cohere_v2") | Ok("cohere_asr_v2") | Ok("voxtral") | Ok("moonshine_streaming") => String::from("transformer"),
             Ok("qwen3_asr") => String::from("llm"),
             Ok("gigaam") => g.get_str("stt.gigaam.head_kind").unwrap_or("?").to_string(),
             Ok("sensevoice") => String::from("ctc"),
@@ -664,6 +685,7 @@ enum Arch {
     Cohere,
     CohereV2,
     Moonshine,
+    MoonshineStreaming,
     Qwen3Asr,
     Voxtral,
     KyutaiStt,
@@ -685,6 +707,7 @@ fn arch(g: &Gguf) -> Result<Arch, Error> {
         "cohere_asr" => Ok(Arch::Cohere),
         "cohere_v2" | "cohere_asr_v2" => Ok(Arch::CohereV2),
         "moonshine" => Ok(Arch::Moonshine),
+        "moonshine_streaming" => Ok(Arch::MoonshineStreaming),
         "qwen3_asr" => Ok(Arch::Qwen3Asr),
         "voxtral" => Ok(Arch::Voxtral),
         "kyutai_stt" => Ok(Arch::KyutaiStt),
@@ -710,6 +733,7 @@ pub(crate) enum Def {
     Cohere(Cohere),
     CohereV2(CohereV2),
     Moonshine(Moonshine),
+    MoonshineStreaming(MoonshineStreaming),
     Qwen3Asr(Qwen3Asr),
     Voxtral(Voxtral),
     KyutaiStt(KyutaiStt),
@@ -816,6 +840,7 @@ impl Model {
             (Def::Paraformer(m), _) => m.frontend.sample_rate,
             (Def::Omnilingual(m), _) => m.sample_rate,
             (Def::Moonshine(m), _) => m.sample_rate,
+            (Def::MoonshineStreaming(m), _) => m.sample_rate,
             (Def::Qwen3Asr(q), _) => q.sample_rate,
             (Def::Voxtral(v), _) => v.sample_rate,
             (_, Some(f)) => f.cfg.sample_rate,
@@ -910,10 +935,24 @@ impl Model {
         Ok(ParakeetStream::new(session, config))
     }
 
+    /// A true stateful incremental streaming transcription session for
+    /// Moonshine Streaming (`general.architecture = moonshine_streaming`) on
+    /// CPU or Vulkan. Incrementally encodes incoming audio chunks using the
+    /// bounded sliding-window encoder and updates the decoder's cross-attention
+    /// KV cache on-device without re-encoding prior audio.
+    pub fn moonshine_stream(self: &Arc<Self>, config: MoonshineStreamConfig) -> Result<MoonshineStream, Error> {
+        if !matches!(self.def, Def::MoonshineStreaming(_)) {
+            return Err(Error::Model(String::from("moonshine_stream requires a moonshine_streaming model")));
+        }
+        let config = config.validate().map_err(Error::Model)?;
+        let session = self.session()?;
+        Ok(MoonshineStream::new(session, config))
+    }
+
     /// A new transcription session on this model.
     pub fn session(self: &Arc<Self>) -> Result<Session, Error> {
         match self.def {
-            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => {}
+            Def::Parakeet(_) | Def::GigaAm(_) | Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::MoonshineStreaming(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => {}
             Def::Sortformer(_) | Def::Nemotron3Diar(_) => return Err(Error::Model(String::from("this model diarizes; use Model::diarizer"))),
             Def::Ecapa(_) => return Err(Error::Model(String::from("a speaker-embedding model has no transcription session (use embedder)"))),
             Def::Whisper(_) => return Err(Error::Model(String::from("a Whisper model runs in a Whisper session (use whisper_session)"))),
@@ -926,7 +965,7 @@ impl Model {
                 // A CTC model decodes on the host from the argmax of each
                 // frame; Cohere's decoder keeps its own buffers.
                 let st = match (dec, &self.def) {
-                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_)) => None,
+                    (_, Def::SenseVoice(_) | Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::MoonshineStreaming(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_)) => None,
                     (Some(dec), _) => Some(VkTdtState::new(dec, &mut v)?),
                     (None, _) => return Err(Error::Model(String::from("no decoder weights"))),
                 };
@@ -937,7 +976,7 @@ impl Model {
             Def::Parakeet(Parakeet { prompt: Some(p), .. }) => (Some(self.asr().head().state()), Some(p.auto)),
             // SenseVoice's language query (automatic by default).
             Def::SenseVoice(sv) => (None, Some(sv.language(None).map_err(Error::Model)?)),
-            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => (None, None),
+            Def::Paraformer(_) | Def::Omnilingual(_) | Def::Dolphin(_) | Def::Canary(_) | Def::Cohere(_) | Def::CohereV2(_) | Def::Moonshine(_) | Def::MoonshineStreaming(_) | Def::Qwen3Asr(_) | Def::Voxtral(_) | Def::KyutaiStt(_) => (None, None),
             _ => (Some(self.asr().head().state()), None),
         };
         Ok(Session {
@@ -1039,6 +1078,8 @@ enum EncPlan {
     Dolphin(dolphin::Plan),
     CohereV2(Box<cohere_v2::Plan>),
     Moonshine(Box<moonshine::Plan>),
+    MoonshineStreaming(Box<moonshine_streaming::Plan>),
+    MoonshineStreamingStream(Box<moonshine_streaming::StreamPlan>),
     Qwen3Asr(Box<qwen3_asr::Plan>),
     Voxtral(Box<voxtral::Plan>),
 }
@@ -1054,6 +1095,8 @@ impl EncPlan {
             EncPlan::Dolphin(p) => p.arena,
             EncPlan::CohereV2(p) => p.arena,
             EncPlan::Moonshine(p) => p.arena,
+            EncPlan::MoonshineStreaming(p) => p.arena,
+            EncPlan::MoonshineStreamingStream(p) => p.arena,
             EncPlan::Qwen3Asr(p) => p.arena,
             EncPlan::Voxtral(p) => p.arena,
         }
@@ -1069,6 +1112,8 @@ impl EncPlan {
             EncPlan::Dolphin(p) => p.cap_mel,
             EncPlan::CohereV2(p) => p.cap_mel,
             EncPlan::Moonshine(p) => p.cap_t1,
+            EncPlan::MoonshineStreaming(p) => p.cap_cross,
+            EncPlan::MoonshineStreamingStream(p) => p.cap_cross,
             EncPlan::Qwen3Asr(p) => p.cap_mel,
             EncPlan::Voxtral(p) => p.cap_chunks,
         }
@@ -1142,6 +1187,13 @@ impl Session {
         if let Def::Moonshine(_) = &self.model.def {
             let (t1, _, _) = moonshine::frontend_lens(samples);
             return self.ensure_moonshine(t1.max(13));
+        }
+        if let Def::MoonshineStreaming(m) = &self.model.clone().def {
+            let t_enc = moonshine_streaming::encoder_t_enc(samples, m.frame_len).clamp(1, m.max_pos);
+            let l_pad = m.cumulative_left_context() + moonshine_streaming::FRONTEND_PAD_ENC_FRAMES;
+            let r_ctx = m.cumulative_right_context();
+            let max_win = moonshine_streaming::OFFLINE_ENCODE_WINDOW_EMIT + l_pad + r_ctx;
+            return self.ensure_moonshine_streaming(t_enc.min(max_win), t_enc, m.max_tokens_for(t_enc));
         }
         if let Def::Voxtral(v) = &self.model.clone().def {
             let chunks = samples.div_ceil(v.chunk_samples()).max(1).min(v.max_chunks_per_pass());
@@ -1915,6 +1967,154 @@ impl Session {
         Ok(Transcript { text: texts.join(" "), tokens, words: Vec::new(), timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) } })
     }
 
+    fn ensure_moonshine_streaming(&mut self, need_enc_win: usize, need_cross: usize, need_dec: usize) -> Result<(), Error> {
+        let model = self.model.clone();
+        let Def::MoonshineStreaming(m) = &model.def else { unreachable!() };
+        let need_enc_win = need_enc_win.max(1);
+        let need_cross = need_cross.clamp(1, m.max_pos);
+        let need_dec = need_dec.clamp(1, m.max_pos);
+        if let Some(EncPlan::MoonshineStreaming(p)) = &self.plan {
+            if p.cap_enc_win >= need_enc_win && p.cap_cross >= need_cross && p.cap_dec >= need_dec {
+                return Ok(());
+            }
+        }
+        if let Some(p) = self.plan.take() {
+            self.ops.ops().arena_free(p.arena());
+        }
+        let l_pad = m.cumulative_left_context() + moonshine_streaming::FRONTEND_PAD_ENC_FRAMES;
+        let r_ctx = m.cumulative_right_context();
+        let max_win = moonshine_streaming::OFFLINE_ENCODE_WINDOW_EMIT + l_pad + r_ctx;
+        let cap_enc_win = (need_enc_win + need_enc_win / 4 + 32).min(max_win).max(need_enc_win);
+        let cap_cross = (need_cross + need_cross / 4 + 32).min(m.max_pos).max(need_cross);
+        let cap_dec = (need_dec + 64).min(m.max_pos).max(need_dec).max(256.min(m.max_pos));
+        if let SessionOps::Vk(v, _) = &mut self.ops {
+            v.ensure_staging(m.staging_bytes(cap_enc_win))?;
+        }
+        model.release_reserve();
+        let plan = m.plan(self.ops.ops(), cap_enc_win, cap_cross, cap_dec)?;
+        self.plan = Some(EncPlan::MoonshineStreaming(Box::new(plan)));
+        Ok(())
+    }
+
+    fn transcribe_moonshine_streaming_piece(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let model = self.model.clone();
+        let Def::MoonshineStreaming(m) = &model.def else { unreachable!() };
+        let t_total = moonshine_streaming::encoder_t_enc(pcm.len(), m.frame_len);
+        if t_total == 0 {
+            return Err(Error::Audio(String::from("audio too short")));
+        }
+        let l_pad = m.cumulative_left_context() + moonshine_streaming::FRONTEND_PAD_ENC_FRAMES;
+        let r_ctx = m.cumulative_right_context();
+        let emit = moonshine_streaming::OFFLINE_ENCODE_WINDOW_EMIT;
+        let max_single = emit + l_pad + r_ctx;
+        let need_win = t_total.min(max_single);
+        let max_toks = m.max_tokens_for(t_total);
+        self.ensure_moonshine_streaming(need_win, t_total, max_toks)?;
+
+        let mut mel_ms = 0.0;
+        let mut encode_ms = 0.0;
+        let spf = m.samples_per_enc_frame();
+        if t_total <= max_single {
+            let tm = Instant::now();
+            let t_frames = m.frontend_frames(pcm, &mut self.mel_host, model.par.as_ref());
+            m.fill_pos_emb(0, t_total, &mut self.pos_table);
+            mel_ms += ms(tm);
+
+            let te = Instant::now();
+            let Some(EncPlan::MoonshineStreaming(plan)) = &self.plan else {
+                return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+            };
+            let ops = self.ops.ops();
+            ops.write(plan.pos_buf, &self.pos_table[..t_total * m.enc_d])?;
+            ops.upload(plan.frames, &self.mel_host[..t_frames * m.frame_len_pad])?;
+            let t_enc = m.queue_encode_window(ops, plan, t_frames);
+            debug_assert_eq!(t_enc, t_total);
+            m.queue_adapt_and_cross(ops, plan, 0, 0, t_enc);
+            ops.flush()?;
+            encode_ms += ms(te);
+        } else {
+            let mut emit_start = 0;
+            while emit_start < t_total {
+                let emit_end = (emit_start + emit).min(t_total);
+                let win_start = emit_start.saturating_sub(l_pad);
+                let win_end = (emit_end + r_ctx).min(t_total);
+                let pcm_start = win_start * spf;
+                let pcm_end = if win_end == t_total { pcm.len() } else { win_end * spf };
+
+                let tm = Instant::now();
+                let t_frames = m.frontend_frames(&pcm[pcm_start..pcm_end], &mut self.mel_host, model.par.as_ref());
+                let n_emit = emit_end - emit_start;
+                let rel_emit = emit_start - win_start;
+                m.fill_pos_emb(emit_start, n_emit, &mut self.pos_table);
+                mel_ms += ms(tm);
+
+                let te = Instant::now();
+                let Some(EncPlan::MoonshineStreaming(plan)) = &self.plan else {
+                    return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+                };
+                let ops = self.ops.ops();
+                ops.write(plan.pos_buf, &self.pos_table[..n_emit * m.enc_d])?;
+                ops.upload(plan.frames, &self.mel_host[..t_frames * m.frame_len_pad])?;
+                let t_enc = m.queue_encode_window(ops, plan, t_frames);
+                debug_assert_eq!(t_enc, win_end - win_start);
+                m.queue_adapt_and_cross(ops, plan, rel_emit, emit_start, n_emit);
+                ops.flush()?;
+                encode_ms += ms(te);
+
+                emit_start = emit_end;
+            }
+        }
+
+        let td = Instant::now();
+        let Some(EncPlan::MoonshineStreaming(plan)) = &self.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let ops = self.ops.ops();
+        let mut host = Vec::new();
+        let tokens = m.greedy(ops, plan, t_total, max_toks, &mut host)?;
+        let text = moonshine_streaming::detokenize(&m.vocab, &tokens);
+        let decode_ms = ms(td);
+        Ok(Transcript {
+            text,
+            tokens,
+            words: Vec::new(),
+            timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) },
+        })
+    }
+
+    fn transcribe_moonshine_streaming(&mut self, pcm: &[f32]) -> Result<Transcript, Error> {
+        let model = self.model.clone();
+        let Def::MoonshineStreaming(m) = &model.def else { unreachable!() };
+        let max_chunk = m.max_pos * m.samples_per_enc_frame();
+        if pcm.len() <= max_chunk {
+            return self.transcribe_moonshine_streaming_piece(pcm);
+        }
+        let t0 = Instant::now();
+        let mut texts = Vec::new();
+        let mut tokens = Vec::new();
+        let (mut mel_ms, mut encode_ms, mut decode_ms) = (0.0, 0.0, 0.0);
+        for chunk in pcm.chunks(max_chunk) {
+            if moonshine_streaming::encoder_t_enc(chunk.len(), m.frame_len) == 0 {
+                continue;
+            }
+            let r = self.transcribe_moonshine_streaming_piece(chunk)?;
+            mel_ms += r.timings.mel_ms;
+            encode_ms += r.timings.encode_ms;
+            decode_ms += r.timings.decode_ms;
+            if !r.text.is_empty() {
+                texts.push(r.text);
+            }
+            tokens.extend(r.tokens);
+        }
+        Ok(Transcript {
+            text: texts.join(" "),
+            tokens,
+            words: Vec::new(),
+            timings: Timings { mel_ms, encode_ms, decode_ms, total_ms: ms(t0) },
+        })
+    }
+
     fn ensure_qwen3_asr(&mut self, n_mel: usize) -> Result<(), Error> {
         if let Some(p) = &self.plan {
             if p.cap_mel() >= n_mel {
@@ -2222,6 +2422,9 @@ impl Session {
         }
         if let Def::Moonshine(_) = self.model.def {
             return self.transcribe_moonshine(pcm);
+        }
+        if let Def::MoonshineStreaming(_) = self.model.def {
+            return self.transcribe_moonshine_streaming(pcm);
         }
         if let Def::Qwen3Asr(_) = self.model.def {
             return self.transcribe_qwen3_asr(pcm);
@@ -2768,6 +2971,488 @@ impl ParakeetStream {
         let timings = self.timings;
         self.reset();
         Ok(Transcript { text, tokens, words, timings })
+    }
+}
+
+/// Configuration for [`MoonshineStream`].
+#[derive(Clone, Copy, Debug)]
+pub struct MoonshineStreamConfig {
+    /// Minimum audio-time interval (in ms) between incremental autoregressive
+    /// partial decodes while streaming (default 240 ms, matching the encoder's
+    /// lookahead cadence). Set to 0 to decode on every newly emitted frame.
+    pub min_decode_interval_ms: u32,
+    /// Number of consecutive partial decodes a leading token prefix must agree
+    /// across before being marked committed (default 3; 1 commits immediately).
+    pub stable_prefix_agreement: usize,
+}
+
+impl Default for MoonshineStreamConfig {
+    fn default() -> Self {
+        Self {
+            min_decode_interval_ms: 240,
+            stable_prefix_agreement: 3,
+        }
+    }
+}
+
+impl MoonshineStreamConfig {
+    pub fn validate(self) -> Result<Self, String> {
+        if self.stable_prefix_agreement == 0 {
+            return Err(String::from("stable_prefix_agreement must be >= 1"));
+        }
+        Ok(self)
+    }
+}
+
+/// Live streaming update produced by [`MoonshineStream::feed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoonshineStreamUpdate {
+    /// Full current transcript hypothesis (`committed_text` + tentative tail).
+    pub text: String,
+    /// Stable leading prefix whose token IDs agreed across the stability window.
+    pub committed_text: String,
+    /// Tentative trailing suffix after `committed_text` that may still revise.
+    pub partial_text: String,
+    /// Number of committed leading tokens.
+    pub committed_tokens: usize,
+    /// Total encoder frames emitted into the cross-attention KV cache so far.
+    pub emitted_frames: usize,
+}
+
+/// True stateful incremental streaming transcriber for Moonshine Streaming
+/// (`general.architecture = moonshine_streaming`) on CPU or Vulkan.
+///
+/// Retains the causal conv left-context tails (`conv1`, `conv2`), per-layer
+/// sliding-window KV caches and bounded lookahead buffers, and the decoder's
+/// persistent cross-attention KV cache on-device across `feed()` calls. Each
+/// incoming PCM chunk is encoded exactly once without re-encoding prior audio.
+pub struct MoonshineStream {
+    session: Session,
+    cfg: MoonshineStreamConfig,
+    spf: usize,
+    cap_chunk: usize,
+    min_decode_frames: usize,
+    /// Unaligned PCM remainder (< `spf` = 320 samples = 20 ms).
+    pcm_tail: Vec<f32>,
+    /// Total conv2 encoder frames fed into layer 0 so far (capped at `max_pos`).
+    frames_fed: usize,
+    /// Total encoder frames committed into `plan.cross[li][0..t_emitted]`.
+    t_emitted: usize,
+    /// `t_emitted` at the last autoregressive decode.
+    last_decoded_t: usize,
+    /// True once `frames_fed` reached `max_pos` (adapter position table limit).
+    input_capped: bool,
+    /// Whether the device encoder state needs zeroing before the next feed.
+    dirty_state: bool,
+    /// Most recent decoded token sequence.
+    last_tokens: Vec<usize>,
+    /// Sliding window of recent decoded token sequences for stable-prefix detection.
+    token_history: VecDeque<Vec<usize>>,
+    /// Leading token prefix length that agreed across the stability window.
+    committed_tokens: usize,
+    timings: Timings,
+    dec_host: Vec<f32>,
+}
+
+impl MoonshineStream {
+    fn new(session: Session, cfg: MoonshineStreamConfig) -> Self {
+        let Def::MoonshineStreaming(m) = &session.model.def else {
+            unreachable!("MoonshineStream requires a moonshine_streaming model");
+        };
+        let spf = m.samples_per_enc_frame();
+        let cap_chunk = moonshine_streaming::STREAM_ENCODE_CHUNK;
+        let sr = m.sample_rate.max(1) as u64;
+        let min_decode_frames = if cfg.min_decode_interval_ms == 0 {
+            1
+        } else {
+            let num = (cfg.min_decode_interval_ms as u64) * sr;
+            let den = 1000u64 * (spf.max(1) as u64);
+            num.div_ceil(den).max(1) as usize
+        };
+        Self {
+            session,
+            cfg,
+            spf,
+            cap_chunk,
+            min_decode_frames,
+            pcm_tail: Vec::new(),
+            frames_fed: 0,
+            t_emitted: 0,
+            last_decoded_t: 0,
+            input_capped: false,
+            dirty_state: false,
+            last_tokens: Vec::new(),
+            token_history: VecDeque::new(),
+            committed_tokens: 0,
+            timings: Timings::default(),
+            dec_host: Vec::new(),
+        }
+    }
+
+    /// Reset stream state for a new utterance without reallocating the session plan.
+    pub fn reset(&mut self) {
+        self.pcm_tail.clear();
+        self.frames_fed = 0;
+        self.t_emitted = 0;
+        self.last_decoded_t = 0;
+        self.input_capped = false;
+        self.dirty_state = true;
+        self.last_tokens.clear();
+        self.token_history.clear();
+        self.committed_tokens = 0;
+        self.timings = Timings::default();
+    }
+
+    /// Number of encoder frames committed to the cross-attention KV cache so far.
+    pub fn emitted_frames(&self) -> usize {
+        self.t_emitted
+    }
+
+    /// Whether the stream reached the model's absolute encoder frame limit (`max_pos`).
+    pub fn is_truncated(&self) -> bool {
+        self.input_capped
+    }
+
+    /// Current full hypothesis text (committed prefix + tentative tail).
+    pub fn current_text(&self) -> String {
+        let Def::MoonshineStreaming(m) = &self.session.model.def else { unreachable!() };
+        moonshine_streaming::detokenize(&m.vocab, &self.last_tokens)
+    }
+
+    /// Current stable committed prefix text.
+    pub fn committed_text(&self) -> String {
+        let Def::MoonshineStreaming(m) = &self.session.model.def else { unreachable!() };
+        let n = self.committed_tokens.min(self.last_tokens.len());
+        moonshine_streaming::detokenize(&m.vocab, &self.last_tokens[..n])
+    }
+
+    /// Ensure the stateful [`moonshine_streaming::StreamPlan`] holds at least
+    /// `need_cross` cross-KV frames and `need_dec` decoder steps, preserving all
+    /// live conv tails, per-layer KV/lookahead buffers, and projected cross-KV
+    /// frames if the arena must grow.
+    fn ensure_plan(&mut self, need_cross: usize, need_dec: usize) -> Result<(), Error> {
+        let model = self.session.model.clone();
+        let Def::MoonshineStreaming(m) = &model.def else { unreachable!() };
+        let need_cross = need_cross.clamp(1, m.max_pos);
+        let need_dec = need_dec.clamp(1, m.max_pos);
+
+        if let Some(EncPlan::MoonshineStreamingStream(p)) = &mut self.session.plan {
+            if p.cap_chunk >= self.cap_chunk && p.cap_cross >= need_cross && p.cap_dec >= need_dec {
+                if self.dirty_state {
+                    m.reset_stream_state(self.session.ops.ops(), p)?;
+                    self.dirty_state = false;
+                }
+                return Ok(());
+            }
+        }
+
+        // Preserve live streaming encoder + cross-KV state before reallocating.
+        struct SavedLayer {
+            kv_len: usize,
+            kv: Vec<f32>,
+            pend_len: usize,
+            pend: Option<Vec<f32>>,
+        }
+        let mut saved_conv1: Option<Vec<f32>> = None;
+        let mut saved_conv2: Option<Vec<f32>> = None;
+        let mut saved_layers: Vec<SavedLayer> = Vec::new();
+        let mut saved_cross: Vec<Vec<f32>> = Vec::new();
+        let (old_cross_cap, old_dec_cap) = if let Some(EncPlan::MoonshineStreamingStream(p)) = &self.session.plan {
+            if !self.dirty_state && (self.frames_fed > 0 || self.t_emitted > 0) {
+                let ops = self.session.ops.ops();
+                let mut c1 = vec![0.0f32; 4 * m.enc_d_pad];
+                ops.read(p.conv1_hist, &mut c1)?;
+                saved_conv1 = Some(c1);
+                let mut c2 = vec![0.0f32; 4 * m.conv2_c_in_pad];
+                ops.read(p.conv2_hist, &mut c2)?;
+                saved_conv2 = Some(c2);
+
+                saved_layers.reserve(p.layers.len());
+                for st in &p.layers {
+                    let mut kv = vec![0.0f32; st.kv_len * 3 * m.enc_attn_d];
+                    if !kv.is_empty() {
+                        ops.read(st.kv_buf, &mut kv)?;
+                    }
+                    let pend = if st.pending_len > 0 {
+                        if let Some(pb) = st.pend_x {
+                            let mut v = vec![0.0f32; st.pending_len * m.enc_d];
+                            ops.read(pb, &mut v)?;
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    saved_layers.push(SavedLayer { kv_len: st.kv_len, kv, pend_len: st.pending_len, pend });
+                }
+
+                let cross_floats = self.t_emitted * 2 * m.dec_d;
+                if cross_floats > 0 {
+                    saved_cross.reserve(p.cross.len());
+                    for &buf in &p.cross {
+                        let mut v = vec![0.0f32; cross_floats];
+                        ops.read(buf, &mut v)?;
+                        saved_cross.push(v);
+                    }
+                }
+            }
+            (p.cap_cross, p.cap_dec)
+        } else {
+            (0, 0)
+        };
+
+        if let Some(p) = self.session.plan.take() {
+            self.session.ops.ops().arena_free(p.arena());
+        }
+
+        let init_cross = 1024usize.min(m.max_pos);
+        let init_dec = 512usize.min(m.max_pos);
+        let cap_cross = (old_cross_cap * 2).max(need_cross).max(init_cross).min(m.max_pos);
+        let cap_dec = (old_dec_cap * 2).max(need_dec).max(init_dec).min(m.max_pos);
+
+        if let SessionOps::Vk(v, _) = &mut self.session.ops {
+            v.ensure_staging(m.stream_staging_bytes(self.cap_chunk))?;
+        }
+        model.release_reserve();
+        let mut plan = m.stream_plan(self.session.ops.ops(), self.cap_chunk, cap_cross, cap_dec)?;
+        if let (Some(c1), Some(c2)) = (saved_conv1, saved_conv2) {
+            let ops = self.session.ops.ops();
+            ops.write(plan.conv1_hist, &c1)?;
+            ops.write(plan.conv2_hist, &c2)?;
+            for (st, saved) in plan.layers.iter_mut().zip(saved_layers) {
+                if !saved.kv.is_empty() {
+                    ops.write(st.kv_buf, &saved.kv)?;
+                }
+                st.kv_len = saved.kv_len;
+                if let (Some(pb), Some(pv)) = (st.pend_x, saved.pend) {
+                    ops.write(pb, &pv)?;
+                }
+                st.pending_len = saved.pend_len;
+            }
+            for (buf, data) in plan.cross.iter().zip(saved_cross.iter()) {
+                ops.write(*buf, data)?;
+            }
+        }
+        self.dirty_state = false;
+        self.session.plan = Some(EncPlan::MoonshineStreamingStream(Box::new(plan)));
+        Ok(())
+    }
+
+    /// Run one incremental encoder step on `pcm_slice` (empty when flushing
+    /// lookahead only) with optional `flush = true` to drain all lookahead tails.
+    fn run_encoder_step(&mut self, pcm_slice: &[f32], flush: bool) -> Result<usize, Error> {
+        let model = self.session.model.clone();
+        let Def::MoonshineStreaming(m) = &model.def else { unreachable!() };
+        let n_conv2_in = if pcm_slice.is_empty() {
+            0
+        } else {
+            moonshine_streaming::encoder_t_enc(pcm_slice.len(), m.frame_len)
+        };
+        if n_conv2_in == 0 && !flush {
+            return Ok(0);
+        }
+
+        // First ensure the plan exists (and is sized for the worst-case output frames).
+        let need_cross = (self.t_emitted + n_conv2_in + m.cumulative_right_context()).min(m.max_pos).max(1);
+        let need_dec = m.max_tokens_for(need_cross);
+        self.ensure_plan(need_cross, need_dec)?;
+
+        let expected_emit = {
+            let Some(EncPlan::MoonshineStreamingStream(plan)) = &self.session.plan else {
+                return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+            };
+            m.predict_stream_emit(plan, n_conv2_in, flush)
+                .min(m.max_pos.saturating_sub(self.t_emitted))
+        };
+
+        let tm = Instant::now();
+        let t_frames = if pcm_slice.is_empty() {
+            0
+        } else {
+            m.frontend_frames(pcm_slice, &mut self.session.mel_host, model.par.as_ref())
+        };
+        if expected_emit > 0 {
+            m.fill_pos_emb(self.t_emitted, expected_emit, &mut self.session.pos_table);
+        }
+        self.timings.mel_ms += ms(tm);
+
+        let te = Instant::now();
+        let Some(EncPlan::MoonshineStreamingStream(plan)) = &mut self.session.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let ops = self.session.ops.ops();
+        if expected_emit > 0 {
+            ops.write(plan.pos_buf, &self.session.pos_table[..expected_emit * m.enc_d])?;
+        }
+        if t_frames > 0 {
+            ops.upload(plan.frames, &self.session.mel_host[..t_frames * m.frame_len_pad])?;
+        }
+        let n_emit = m.queue_stream_step(ops, plan, t_frames, self.t_emitted, flush)?;
+        debug_assert_eq!(n_emit, expected_emit);
+        ops.flush()?;
+        self.timings.encode_ms += ms(te);
+
+        self.frames_fed += n_conv2_in;
+        self.t_emitted += n_emit;
+        Ok(n_emit)
+    }
+
+    fn run_decode(&mut self) -> Result<(), Error> {
+        let model = self.session.model.clone();
+        let Def::MoonshineStreaming(m) = &model.def else { unreachable!() };
+        let t_enc = self.t_emitted;
+        if t_enc == 0 {
+            return Ok(());
+        }
+        let max_toks = m.max_tokens_for(t_enc);
+        self.ensure_plan(t_enc, max_toks)?;
+
+        let td = Instant::now();
+        let Some(EncPlan::MoonshineStreamingStream(plan)) = &self.session.plan else {
+            return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
+        };
+        let ops = self.session.ops.ops();
+        let tokens = m.greedy_stream(ops, plan, t_enc, max_toks, &mut self.dec_host)?;
+        self.timings.decode_ms += ms(td);
+        self.last_tokens = tokens;
+        self.last_decoded_t = t_enc;
+        Ok(())
+    }
+
+    fn update_stable_prefix(&mut self) {
+        let agree = self.cfg.stable_prefix_agreement;
+        let prefix = if agree <= 1 {
+            self.last_tokens.len()
+        } else {
+            self.token_history.push_back(self.last_tokens.clone());
+            while self.token_history.len() > agree {
+                self.token_history.pop_front();
+            }
+            if self.token_history.len() < agree {
+                0
+            } else {
+                let first = &self.token_history[0];
+                let mut p = first.len();
+                for seq in self.token_history.iter().skip(1) {
+                    p = p.min(moonshine_streaming::longest_common_prefix(first, seq));
+                }
+                p
+            }
+        };
+        self.committed_tokens = prefix;
+    }
+
+    fn build_update(&self) -> MoonshineStreamUpdate {
+        let Def::MoonshineStreaming(m) = &self.session.model.def else { unreachable!() };
+        let committed_n = self.committed_tokens.min(self.last_tokens.len());
+        let text = moonshine_streaming::detokenize(&m.vocab, &self.last_tokens);
+        let committed_text = moonshine_streaming::detokenize(&m.vocab, &self.last_tokens[..committed_n]);
+        let partial_text = if committed_text.is_empty() {
+            text.clone()
+        } else if let Some(rest) = text.strip_prefix(&committed_text) {
+            rest.trim_start().to_string()
+        } else {
+            moonshine_streaming::detokenize(&m.vocab, &self.last_tokens[committed_n..])
+        };
+        MoonshineStreamUpdate {
+            text,
+            committed_text,
+            partial_text,
+            committed_tokens: committed_n,
+            emitted_frames: self.t_emitted,
+        }
+    }
+
+    /// Feed new 16 kHz mono audio samples. Incrementally encodes newly arrived
+    /// frames through the stateful conv + sliding-window encoder and updates
+    /// cross-attention KV on-device. Returns `Ok(Some(update))` whenever an
+    /// incremental partial decode ran, or `Ok(None)` while buffering/throttled.
+    pub fn feed(&mut self, pcm: &[f32]) -> Result<Option<MoonshineStreamUpdate>, Error> {
+        if pcm.is_empty() || self.input_capped {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let max_pos = match &self.session.model.def {
+            Def::MoonshineStreaming(m) => m.max_pos,
+            _ => unreachable!(),
+        };
+
+        self.pcm_tail.extend_from_slice(pcm);
+        let spf = self.spf;
+        let max_step_samples = self.cap_chunk * spf;
+        let mut consumed = 0usize;
+        while self.pcm_tail.len() - consumed >= spf && !self.input_capped {
+            let rem_frames = max_pos.saturating_sub(self.frames_fed);
+            if rem_frames == 0 {
+                self.input_capped = true;
+                break;
+            }
+            let avail_frames = (self.pcm_tail.len() - consumed) / spf;
+            let step_frames = avail_frames.min(self.cap_chunk).min(rem_frames);
+            let step_samples = (step_frames * spf).min(max_step_samples);
+            let chunk = self.pcm_tail[consumed..consumed + step_samples].to_vec();
+            self.run_encoder_step(&chunk, false)?;
+            consumed += step_samples;
+            if self.frames_fed >= max_pos {
+                self.input_capped = true;
+                break;
+            }
+        }
+        if self.input_capped {
+            self.pcm_tail.clear();
+        } else if consumed > 0 {
+            self.pcm_tail.drain(..consumed);
+        }
+
+        let mut decoded = false;
+        if self.t_emitted > self.last_decoded_t && self.t_emitted - self.last_decoded_t >= self.min_decode_frames {
+            self.run_decode()?;
+            self.update_stable_prefix();
+            decoded = true;
+        }
+        self.timings.total_ms += ms(t0);
+        if decoded {
+            Ok(Some(self.build_update()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Flush any remaining partial PCM frame and the encoder's bounded lookahead
+    /// pipeline, run the final autoregressive decode if frames advanced, reset
+    /// the stream for reuse, and return the final [`Transcript`].
+    pub fn finish(&mut self) -> Result<Transcript, Error> {
+        let t0 = Instant::now();
+        let max_pos = match &self.session.model.def {
+            Def::MoonshineStreaming(m) => m.max_pos,
+            _ => unreachable!(),
+        };
+
+        let tail = if self.input_capped || self.frames_fed >= max_pos {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.pcm_tail)
+        };
+        if !tail.is_empty() || self.frames_fed > self.t_emitted {
+            self.run_encoder_step(&tail, true)?;
+        }
+
+        if self.t_emitted > 0 && (self.t_emitted > self.last_decoded_t || self.last_tokens.is_empty()) {
+            self.run_decode()?;
+        }
+        self.timings.total_ms += ms(t0);
+
+        let tokens = self.last_tokens.clone();
+        let text = self.current_text();
+        let timings = self.timings;
+        self.reset();
+        Ok(Transcript { text, tokens, words: Vec::new(), timings })
+    }
+
+    /// Alias for [`Self::finish`], mirroring [`ParakeetStream::flush`].
+    pub fn flush(&mut self) -> Result<Transcript, Error> {
+        self.finish()
     }
 }
 

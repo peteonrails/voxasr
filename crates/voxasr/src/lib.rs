@@ -7,7 +7,7 @@
 //! The portable core is `voxasr_core` (re-exported as `core`); the kernels
 //! are in `voxasr_x86`, `voxasr_arm` and `voxasr_vk`.
 pub use voxasr_core as core;
-pub use voxasr_core::{canary, conformer, cpu, dolphin, ecapa, gguf, gtcrn, kernels, kyutai_stt, mel, moonshine, nemotron3_diar, omnilingual, ops, par, paraformer, parakeet, qwen3_asr, selftest, silero_vad, sortformer, tdt, voxtral, wav, xlmr_punct};
+pub use voxasr_core::{canary, conformer, cpu, dolphin, ecapa, gguf, gtcrn, kernels, kyutai_stt, mel, moonshine, moonshine_streaming, nemotron3_diar, omnilingual, ops, par, paraformer, parakeet, qwen3_asr, selftest, silero_vad, sortformer, tdt, voxtral, wav, xlmr_punct};
 pub use voxasr_hexagon as hexagon;
 pub use voxasr_metal as metal;
 pub use voxasr_vk as vk;
@@ -21,7 +21,7 @@ pub mod source;
 pub mod whisper;
 
 pub use diarize::{DiarUpdate, DiarizeMode, DiarizeParams, DiarizeStream, Preset, Turn};
-pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Embedder, Error, InstanceHold, KernelChoice, Model, ModelInfo, ParakeetStream, ParakeetStreamConfig, Punctuator, Runtime, RuntimeOptions, Session, Timings, Transcript};
+pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Embedder, Error, InstanceHold, KernelChoice, Model, ModelInfo, MoonshineStream, MoonshineStreamConfig, MoonshineStreamUpdate, ParakeetStream, ParakeetStreamConfig, Punctuator, Runtime, RuntimeOptions, Session, Timings, Transcript};
 pub use voxasr_core::ops::EngineError;
 pub use voxasr_core::parakeet::Word;
 pub use voxasr_arm::{detect as arm_cpu_features, Features as ArmCpuFeatures};

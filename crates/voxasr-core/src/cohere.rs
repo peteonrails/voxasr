@@ -109,6 +109,15 @@ impl HostRows {
         let slice = &bytes[r * row_bytes..(r + 1) * row_bytes];
         gguf::dequant_slice(self.dtype, slice, &mut out[..c]).expect("HostRows validated row shape");
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_f32(vals: &[f32], cols: usize) -> Self {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        HostRows { bytes: HostBytes::Owned(bytes), dtype: gguf::TYPE_F32, cols }
+    }
 }
 
 pub struct Cohere {

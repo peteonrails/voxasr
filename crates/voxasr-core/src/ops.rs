@@ -194,6 +194,13 @@ pub trait Ops {
     /// [t][d]. Query i attends to every key j, or with `future = Some(f)`
     /// only to keys j <= i + f (NeMo's `diag` mask; 0 is causal).
     fn attention(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, future: Option<usize>);
+    /// Multi-head scaled dot-product self-attention with a per-query sliding
+    /// window (no positions): query `i` attends keys `j` in
+    /// `[i.saturating_sub(left - 1), (i + right.max(1)).min(t))` (i.e.
+    /// `0 <= i - j < left` or `0 < j - i < right`; requires `left >= 1`).
+    /// `qkv` is `[t][3 * heads * dk]` (q, k, v); `out` is `[t][heads * dk]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_window(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, left: usize, right: usize);
     /// Multi-head scaled dot-product attention of `rows` queries over `n_kv`
     /// keys (the Transformer decoder's self- and cross-attention), without
     /// the output projection. Query `r`, head `h` is `q[r * q_stride + h *

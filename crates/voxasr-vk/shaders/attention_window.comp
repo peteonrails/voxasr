@@ -1,0 +1,102 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+// Sliding-window multi-head self-attention (no positions), one workgroup per
+// (query row i, head h): query i attends keys j in [lo, hi) where
+// lo = max(0, i + 1 - left) and hi = min(t, i + max(right, 1)), i.e.
+// 0 <= i - j < left or 0 < j - i < right (requires left >= 1).
+// Keys are walked in chunks of CHUNK with online softmax so arbitrary window
+// spans work with bounded shared memory (2.5 KB); for narrow windows like
+// Moonshine Streaming (left=16, right<=4) the loop runs a single iteration.
+const uint CHUNK = 256u;
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uvec2 qkv; uvec2 o; uint t; uint heads; uint dk; uint left; uint right; } p;
+
+shared float sc[CHUNK];
+shared float qs[256];
+shared float red[128];
+
+void main() {
+    uint i = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint d = p.heads * p.dk;
+    uint stride = 3u * d;
+    FBuf QKV = FBuf(p.qkv);
+    for (uint e = tid; e < p.dk; e += 128u) qs[e] = QKV.v[i * stride + h * p.dk + e];
+    barrier();
+
+    uint lo = (i + 1u > p.left) ? (i + 1u - p.left) : 0u;
+    uint r_span = max(p.right, 1u);
+    uint hi = min(p.t, i + r_span);
+    float scale = inversesqrt(float(p.dk));
+    uint lane = tid & 7u;
+    uint group = tid >> 3u;
+
+    float m = -1e30;
+    float l = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint j0 = lo; j0 < hi; j0 += CHUNK) {
+        uint n = min(CHUNK, hi - j0);
+        uint rounds = (n + 15u) / 16u;
+        for (uint r = 0u; r < rounds; r++) {
+            uint idx = r * 16u + group;
+            float s = 0.0;
+            if (idx < n) {
+                uint kb = (j0 + idx) * stride + d + h * p.dk;
+                for (uint e = lane; e < p.dk; e += 8u) s = fma(qs[e], QKV.v[kb + e], s);
+            }
+            s = subgroupClusteredAdd(s, 8u);
+            if (lane == 0u && idx < n) sc[idx] = s * scale;
+        }
+        barrier();
+
+        float bm = -1e30;
+        for (uint idx = tid; idx < n; idx += 128u) bm = max(bm, sc[idx]);
+        bm = subgroupMax(bm);
+        if (subgroupElect()) red[gl_SubgroupID] = bm;
+        barrier();
+        bm = red[0];
+        for (uint g = 1u; g < gl_NumSubgroups; g++) bm = max(bm, red[g]);
+
+        float mn = max(m, bm);
+        float corr = exp(m - mn);
+        l *= corr;
+        acc0 *= corr;
+        acc1 *= corr;
+
+        float bsum = 0.0;
+        for (uint idx = tid; idx < n; idx += 128u) {
+            float e = exp(sc[idx] - mn);
+            sc[idx] = e;
+            bsum += e;
+        }
+        bsum = subgroupAdd(bsum);
+        barrier();
+        if (subgroupElect()) red[gl_SubgroupID] = bsum;
+        barrier();
+        bsum = red[0];
+        for (uint g = 1u; g < gl_NumSubgroups; g++) bsum += red[g];
+        l += bsum;
+        m = mn;
+
+        if (tid < p.dk) {
+            uint vb = 2u * d + h * p.dk + tid;
+            for (uint idx = 0u; idx < n; idx++) acc0 = fma(sc[idx], QKV.v[(j0 + idx) * stride + vb], acc0);
+        }
+        if (tid + 128u < p.dk) {
+            uint vb = 2u * d + h * p.dk + tid + 128u;
+            for (uint idx = 0u; idx < n; idx++) acc1 = fma(sc[idx], QKV.v[(j0 + idx) * stride + vb], acc1);
+        }
+        barrier();
+    }
+
+    float inv = 1.0 / l;
+    FBuf O = FBuf(p.o);
+    if (tid < p.dk) O.v[i * d + h * p.dk + tid] = acc0 * inv;
+    if (tid + 128u < p.dk) O.v[i * d + h * p.dk + tid + 128u] = acc1 * inv;
+}

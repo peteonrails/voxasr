@@ -46,6 +46,7 @@ pub mod kyutai_stt;
 pub mod load;
 pub mod mel;
 pub mod moonshine;
+pub mod moonshine_streaming;
 pub mod nemotron3_diar;
 pub mod omnilingual;
 pub mod ops;

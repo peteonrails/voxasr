@@ -1750,6 +1750,43 @@ impl Ops for CpuOps {
         self.note("attention", t0);
     }
 
+    fn attention_window(&mut self, qkv: Buf, out: Buf, t: usize, heads: usize, dk: usize, left: usize, right: usize) {
+        let t0 = self.clock();
+        let d = heads * dk;
+        assert!(left >= 1, "attention_window: left must be >= 1");
+        assert!(qkv.id != out.id && crate::extents::fits(qkv.len, t, 3 * d) && crate::extents::fits(out.len, t, d), "attention_window: shapes");
+        if t == 0 || d == 0 {
+            self.note("attention_window", t0);
+            return;
+        }
+        let stride = 3 * d;
+        let r_span = right.max(1);
+        let ks = self.ks;
+        let par = self.par.clone();
+        let span = (left + r_span).min(t);
+        let parts = self.parts(t, t * heads * span * dk);
+        let mut o = self.take(out);
+        {
+            let qv = &self.bufs[qkv.id as usize][qkv.off..];
+            rows_mut(par.as_ref(), &mut o[out.off..out.off + t * d], d, t, parts, &|first, chunk| {
+                for (r, row) in chunk.chunks_mut(d).enumerate() {
+                    let i = first + r;
+                    let lo = i.saturating_sub(left - 1);
+                    let hi = (i + r_span).min(t);
+                    let len = hi - lo;
+                    let k_base = &qv[lo * stride + d..];
+                    let v_base = &qv[lo * stride + 2 * d..];
+                    for h in 0..heads {
+                        let q_h = &qv[i * stride + h * dk..i * stride + (h + 1) * dk];
+                        mha_row(ks, q_h, k_base, v_base, stride, h * dk, len, &mut row[h * dk..(h + 1) * dk]);
+                    }
+                }
+            });
+        }
+        self.give(out, o);
+        self.note("attention_window", t0);
+    }
+
     fn mha(&mut self, q: Buf, q_stride: usize, k: Buf, v: Buf, kv_stride: usize, out: Buf, rows: usize, n_kv: usize, heads: usize, dk: usize, causal: Option<usize>) {
         self.gqa(q, q_stride, k, v, kv_stride, out, rows, n_kv, heads, heads, dk, causal);
     }

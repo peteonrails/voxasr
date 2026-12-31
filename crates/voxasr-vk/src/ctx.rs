@@ -35,7 +35,7 @@ pub const COOPMAT_KERNELS: [u32; 3] = [60, 61, 62];
 const PROF_KERNELS: usize = 128;
 const _: () = assert!(KERNEL_NAMES.len() <= PROF_KERNELS);
 
-pub const KERNEL_NAMES: [&str; 79] = [
+pub const KERNEL_NAMES: [&str; 80] = [
     "gemm_f16",
     "gemm_f32",
     "layernorm",
@@ -115,9 +115,10 @@ pub const KERNEL_NAMES: [&str; 79] = [
     "gemm_small64_q5k",
     "gemm_big4_q5k",
     "gemv1_q5k",
+    "attention_window",
 ];
 
-const SPIRV: [&[u8]; 79] = [
+const SPIRV: [&[u8]; 80] = [
     include_bytes!("../spv/gemm_f16.spv"),
     include_bytes!("../spv/gemm_f32.spv"),
     include_bytes!("../spv/layernorm.spv"),
@@ -197,6 +198,7 @@ const SPIRV: [&[u8]; 79] = [
     include_bytes!("../spv/gemm_small64_q5k.spv"),
     include_bytes!("../spv/gemm_big4_q5k.spv"),
     include_bytes!("../spv/gemv1_q5k.spv"),
+    include_bytes!("../spv/attention_window.spv"),
 ];
 
 /// The committed SPIR-V of every kernel, in `KERNEL_NAMES` order.

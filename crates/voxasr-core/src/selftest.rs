@@ -629,6 +629,20 @@ fn run_variants(ops: &mut dyn Ops, w: &[Weight], rng: &mut Rng, out: &mut Vec<(S
         ops.arena_free(a);
         out.push((format!("gqa rows={} keys={} h={}/{} dk={} causal={:?}", rows, n_kv, heads, kv_heads, dk, causal), r?, 1e-3));
     }
+    for &(t, heads, dk, left, right) in [
+        (1usize, 8usize, 64usize, 16usize, 4usize),
+        (52, 8, 64, 16, 4),
+        (52, 8, 64, 16, 0),
+        (300, 8, 64, 280, 4),
+        (45, 4, 40, 16, 4),
+    ]
+    .iter()
+    {
+        let d = heads * dk;
+        let qkv = rng.fill(t * 3 * d, 1.5);
+        let r = case(ops, &qkv, t * d, &mut |o, i, r| o.attention_window(i, r, t, heads, dk, left, right))?;
+        out.push((format!("attention_window t={} h={} dk={} l={} r={}", t, heads, dk, left, right), r, 1e-3));
+    }
     Ok(())
 }
 

@@ -18,10 +18,12 @@ pub mod diarize;
 pub mod pool;
 pub mod runtime;
 pub mod source;
+pub mod tinyasr;
 pub mod whisper;
 
 pub use diarize::{DiarUpdate, DiarizeMode, DiarizeParams, DiarizeStream, Preset, Turn};
 pub use runtime::{available_kernels, ms, parse_kernels, pick_kernels, Embedder, Error, InstanceHold, KernelChoice, Model, ModelInfo, MoonshineStream, MoonshineStreamConfig, MoonshineStreamUpdate, ParakeetStream, ParakeetStreamConfig, Punctuator, Runtime, RuntimeOptions, Session, Timings, Transcript};
+pub use tinyasr::{TinyAsrModel, TinyAsrOptions, TinyAsrStream, TinyAsrStreamUpdate, TinyAsrTranscript, TinyLidModel};
 pub use voxasr_core::ops::EngineError;
 pub use voxasr_core::parakeet::Word;
 pub use voxasr_arm::{detect as arm_cpu_features, Features as ArmCpuFeatures};

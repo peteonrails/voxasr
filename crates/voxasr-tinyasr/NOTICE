@@ -1,0 +1,17 @@
+voxasr-tinyasr
+Adapted from Telegram TinyASR (https://github.com/dkaraush/tinyasr)
+Upstream commit: c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+Copyright (c) Telegram Messenger / TinyASR contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE in this directory).
+
+Modifications for integration into voxasr-engine:
+- Omitted C FFI bindings (ffi.rs, lid/ffi.rs), no_std C runtime shims, unused
+  lid/gemm.rs, ONNX protobuf parser (onnx.rs), and bundled ONNX Silero VAD
+  implementation (vad.rs).
+- Replaced bundled ONNX Silero VAD with a pluggable VadFactory/VadInstance
+  trait so callers can reuse voxasr-core's native Silero VAD or run without an
+  external VAD via a conservative RMS silence gate.
+- Changed Stream, Session, and Transcription to hold Arc<Model> / Arc<Models>
+  and support per-call thread-pool executors so streaming sessions are 'static
+  and Send.
+- Extended TinyLID candidate matching to treat '-' and '_' equivalently.

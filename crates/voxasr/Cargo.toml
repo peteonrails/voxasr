@@ -13,3 +13,4 @@ voxasr-arm = { path = "../voxasr-arm" }
 voxasr-hexagon = { path = "../voxasr-hexagon" }
 voxasr-metal = { path = "../voxasr-metal" }
 voxasr-vk = { path = "../voxasr-vk" }
+voxasr-tinyasr = { path = "../voxasr-tinyasr" }

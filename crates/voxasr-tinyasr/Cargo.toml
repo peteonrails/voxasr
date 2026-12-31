@@ -1,0 +1,13 @@
+[package]
+name = "voxasr-tinyasr"
+description = "Native INT4 Zipformer/Zapformer speech recognition and TinyLID spoken language identification, adapted from Telegram TinyASR (Apache-2.0)."
+version.workspace = true
+edition = "2024"
+license = "Apache-2.0"
+publish.workspace = true
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

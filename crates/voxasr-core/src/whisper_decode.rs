@@ -256,6 +256,12 @@ pub struct State {
     logits_row0: Vec<f32>,
 }
 
+impl State {
+    fn audio_ctx(&self, dims: &Dims) -> usize {
+        if self.exp_n_audio_ctx > 0 { self.exp_n_audio_ctx } else { dims.n_audio_ctx }
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         State { rng0: Mt19937::new(0), exp_n_audio_ctx: 0, lang_id: 0, prompt_past0: Vec::new(), prompt_past1: Vec::new(), logits_row0: Vec::new() }
@@ -776,8 +782,7 @@ pub fn lang_detect(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut Stat
     if mel.n_len_org == 0 {
         return Err(FullError::Failed(-2, String::from("offset past the end of the audio")));
     }
-    let n_ctx = if st.exp_n_audio_ctx > 0 { st.exp_n_audio_ctx } else { dims.n_audio_ctx };
-    r.encode(mel, 0, n_ctx)?;
+    r.encode(mel, 0, st.audio_ctx(dims))?;
     let mut logits = vec![0.0f32; dims.n_vocab];
     r.decode(0, &[vocab.sot], 0, &mut logits)?;
     st.logits_row0.clone_from(&logits);
@@ -817,6 +822,7 @@ pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, para
         None => true,
         Some(l) => l.is_empty() || l == "auto",
     };
+    let mut encoded_window = None;
     if auto || p.detect_language {
         let (id, _probs) = lang_detect(r, vocab, dims, st, mel)?;
         st.lang_id = id as i32;
@@ -825,6 +831,8 @@ pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, para
         if p.detect_language {
             return Ok(out);
         }
+        // Detection used the previous call's audio context, before run applies p.audio_ctx.
+        encoded_window = Some((0, st.audio_ctx(dims)));
     }
     let seek_start = p.offset_ms / 10;
     let seek_end = if p.duration_ms == 0 { mel.n_len_org as i32 } else { seek_start + p.duration_ms / 10 };
@@ -869,7 +877,7 @@ pub fn full(r: &mut dyn Runner, vocab: &Vocab, dims: &Dims, st: &mut State, para
             probs_full: true,
         });
     }
-    let r_out = run(r, vocab, dims, st, &mut p, mel, seek_start, seek_end, &temperatures, &mut decoders, &mut out, par);
+    let r_out = run(r, vocab, dims, st, &mut p, mel, encoded_window, seek_start, seek_end, &temperatures, &mut decoders, &mut out, par);
     st.rng0 = decoders[0].rng.clone();
     r_out?;
     Ok(out)
@@ -883,6 +891,7 @@ fn run(
     st: &mut State,
     p: &mut Params,
     mel: &Mel,
+    mut encoded_window: Option<(i32, usize)>,
     seek_start: i32,
     seek_end: i32,
     temperatures: &[f32],
@@ -917,7 +926,7 @@ fn run(
         return Err(FullError::Failed(-5, format!("audio_ctx is larger than the maximum allowed ({} > {})", p.audio_ctx, dims.n_audio_ctx)));
     }
     st.exp_n_audio_ctx = p.audio_ctx.max(0) as usize;
-    let n_ctx = if st.exp_n_audio_ctx > 0 { st.exp_n_audio_ctx } else { dims.n_audio_ctx };
+    let n_ctx = st.audio_ctx(dims);
 
     let mut prompt_init = vec![vocab.sot];
     if vocab.is_multilingual() {
@@ -944,7 +953,10 @@ fn run(
         if seek + DELTA_MIN >= seek_end {
             break;
         }
-        r.encode(mel, seek as usize, n_ctx)?;
+        // The first window can still use the cross-attention keys and values from detection.
+        if encoded_window.take() != Some((seek, n_ctx)) {
+            r.encode(mel, seek as usize, n_ctx)?;
+        }
         if seek > seek_start && seek + 500 >= seek_end {
             st.prompt_past0.clear();
             st.prompt_past1.clear();
@@ -1316,6 +1328,59 @@ fn reassign_sets(r: &mut dyn Runner, decoders: &mut [Decoder], src_of: &[Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CountWindows {
+        encoded: Vec<(usize, usize)>,
+        eot: usize,
+    }
+
+    impl Runner for CountWindows {
+        fn encode(&mut self, _: &Mel, seek: usize, ctx: usize) -> Result<(), EngineError> {
+            self.encoded.push((seek, ctx));
+            Ok(())
+        }
+
+        fn decode(&mut self, _: usize, _: &[usize], _: usize, logits: &mut [f32]) -> Result<(), EngineError> {
+            logits.fill(0.0);
+            logits[self.eot] = 100.0;
+            Ok(())
+        }
+
+        fn decode_also(&mut self, set: usize, tokens: &[usize], past: usize, logits: &mut [f32], _: usize, row: &mut [f32]) -> Result<(), EngineError> {
+            row.fill(0.0);
+            self.decode(set, tokens, past, logits)
+        }
+
+        fn ensure_sets(&mut self, _: usize) -> Result<(), EngineError> { Ok(()) }
+        fn copy_set(&mut self, _: usize, _: usize, _: usize) -> Result<(), EngineError> { unreachable!() }
+    }
+
+    #[test]
+    fn reuse_language_window_only_for_matching_seek_and_context() {
+        let dims = Dims { n_audio_ctx: 1500, n_text_ctx: 448, n_text_layer: 4, n_vocab: 51866 };
+        let vocab = Vocab::new(&[], dims.n_vocab);
+        let mel = Mel { n_mel: 1, n_len: 7000, n_len_org: 4000, data: vec![0.0; 7000] };
+        let run = |lang: &str, offset_ms, prev_ctx, audio_ctx, detect_language| {
+            let mut r = CountWindows { encoded: Vec::new(), eot: vocab.eot };
+            let mut st = State { exp_n_audio_ctx: prev_ctx, ..State::default() };
+            let p = Params {
+                language: Some(lang.into()), offset_ms, audio_ctx, detect_language,
+                no_timestamps: true, suppress_blank: false, temperature_inc: 0.0,
+                ..Params::greedy(1)
+            };
+            full(&mut r, &vocab, &dims, &mut st, &p, &mel, &crate::par::Serial).unwrap();
+            r.encoded
+        };
+        assert_eq!(run("en", 0, 0, 0, false), [(0, 1500), (3000, 1500)]);
+        assert_eq!(run("auto", 0, 0, 0, true), [(0, 1500)]);
+        assert_eq!(run("auto", 100, 0, 0, false), [(0, 1500), (10, 1500), (3010, 1500)]);
+        assert_eq!(run("auto", 0, 750, 0, false), [(0, 750), (0, 1500), (3000, 1500)]);
+        assert_eq!(run("auto", 0, 0, 750, false), [(0, 1500), (0, 750), (3000, 750)]);
+        assert_eq!(run("auto", 0, 750, 750, false), [(0, 750), (3000, 750)]);
+        assert_eq!(run("auto", 0, 0, 1500, false), [(0, 1500), (3000, 1500)]);
+        assert_eq!(run("auto", 0, 1500, 0, false), [(0, 1500), (3000, 1500)]);
+        assert_eq!(run("auto", 0, 0, 0, false), [(0, 1500), (3000, 1500)]);
+    }
 
     #[test]
     fn mt19937_matches_the_standard() {

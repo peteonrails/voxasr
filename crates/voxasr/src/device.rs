@@ -19,6 +19,7 @@ pub enum Choice {
     Metal,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Selected {
     Cpu,
@@ -151,7 +152,7 @@ pub fn select_with_accelerators(
             match best {
                 Some(b) => Ok(Selected::Vulkan(b.clone())),
                 None if *choice == Choice::Auto => {
-                    if let Some(h) = hexagon.filter(|h| h.missing.is_none()) {
+                    if let Some(h) = hexagon.filter(|h| h.auto_eligible()) {
                         return Ok(Selected::Hexagon(h.clone()));
                     }
                     Ok(Selected::Cpu)
@@ -337,9 +338,16 @@ mod tests {
         let err = select_with_hexagon(&Choice::Hexagon, &[], Some(&unready)).unwrap_err();
         assert!(err.contains("neon-i8mm"), "{}", err);
 
-        // Once usable (missing == None), both explicit and auto (when no usable GPU) pick it.
+        // Once usable (missing == None) but not yet auto_eligible, explicit picks it
+        // while auto stays on CPU (until Snapdragon X hardware evaluation gates pass).
         let mut ready = unready;
         ready.missing = None;
+        ready.caps.auto_eligible = false;
+        assert!(matches!(select_with_hexagon(&Choice::Hexagon, &[], Some(&ready)), Ok(Selected::Hexagon(_))));
+        assert!(matches!(select_with_hexagon(&Choice::Auto, &[], Some(&ready)), Ok(Selected::Cpu)));
+
+        // Once auto_eligible is enabled, both explicit and auto (when no usable GPU) pick it.
+        ready.caps.auto_eligible = true;
         assert!(matches!(select_with_hexagon(&Choice::Hexagon, &[], Some(&ready)), Ok(Selected::Hexagon(_))));
         assert!(matches!(select_with_hexagon(&Choice::Auto, &[], Some(&ready)), Ok(Selected::Hexagon(_))));
     }

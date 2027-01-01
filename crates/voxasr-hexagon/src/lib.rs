@@ -1,25 +1,32 @@
-//! Qualcomm Hexagon NPU (cDSP / FastRPC) discovery and backend scaffold.
+//! Qualcomm Hexagon NPU (cDSP / FastRPC) discovery and HVX execution backend.
 //!
 //! On `aarch64-linux` Snapdragon X laptops (X Elite, X Plus, X), the Linux
 //! kernel exposes the Hexagon compute DSP through:
 //! - `/dev/fastrpc-cdsp` (or `/dev/fastrpc-cdsp-secure`)
+//! - `/dev/dma_heap/system` (standard Linux DMA-BUF heap)
 //! - `/sys/class/remoteproc/remoteproc*/name` (and `firmware`/`state`)
 //! - `/sys/devices/soc0/{family,machine,soc_id}`
 //!
-//! Userspace submits RPCs via Qualcomm's `libcdsprpc.so` / `libcdsprpc.so.1`,
-//! which this crate probes dynamically via `dlopen` (zero link-time
-//! dependency). Non-Snapdragon ARM64 hosts (Raspberry Pi, AWS Graviton,
-//! NVIDIA DGX Spark) and non-ARM64 hosts cleanly report `None`.
+//! Userspace submits batched HVX workloads via Qualcomm's `libcdsprpc.so` /
+//! `libcdsprpc.so.1`, loaded dynamically via `dlopen` (zero link-time
+//! dependency, zero `libcdsprpc` in `DT_NEEDED`). Non-Snapdragon ARM64 hosts
+//! (Raspberry Pi, AWS Graviton, NVIDIA DGX Spark) and non-ARM64 hosts cleanly
+//! report `None`.
 //!
-//! Until HVX/HTP execution kernels are populated on Snapdragon hardware,
-//! discovered devices report a `missing` reason so `voxasr` falls back
-//! cleanly to `voxasr-arm` (`neon-i8mm`) in `auto` mode while still surfacing
-//! NPU availability, FastRPC permissions, and driver readiness in device
-//! listings.
+//! Auto-selection (`Choice::Auto`) stays on CPU (`neon-i8mm`) by default until
+//! Snapdragon X hardware evaluation gates pass (`auto_eligible()`), while
+//! explicit selection (`Choice::Hexagon` / `--device hexagon` / `device = "hexagon"`)
+//! runs directly on the Hexagon cDSP whenever the driver stack is usable.
 
+pub mod abi;
+pub mod ctx;
 pub mod fastrpc;
+pub mod mock;
+pub mod ops;
 
-pub use fastrpc::LibProbeResult;
+pub use ctx::{DspHandshake, HexagonBuffer, HexagonContext};
+pub use fastrpc::{FastRpcTransport, LibProbeResult};
+pub use ops::{HexagonLoader, HexagonOps, HexagonSessionStats, HexagonWeights};
 
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
@@ -47,8 +54,8 @@ impl ProbePaths {
     }
 }
 
-/// Probed kernel, device-node, and userspace-runtime capabilities for a
-/// Qualcomm Hexagon cDSP.
+/// Probed kernel, device-node, DSP skeleton, and userspace-runtime capabilities
+/// for a Qualcomm Hexagon cDSP.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HexagonCaps {
     /// `/sys/devices/soc0/family` (e.g. `"Snapdragon"`).
@@ -67,14 +74,30 @@ pub struct HexagonCaps {
     pub fastrpc_accessible: bool,
     /// Error encountered when opening the FastRPC node (e.g. permission denied).
     pub fastrpc_error: Option<String>,
+    /// DMA-BUF heap device node (`/dev/dma_heap/system`), if present.
+    pub dma_heap_node: Option<PathBuf>,
+    /// True when the DMA-BUF heap node can be opened read/write.
+    pub dma_heap_accessible: bool,
+    /// Error encountered when opening the DMA-BUF heap node, if any.
+    pub dma_heap_error: Option<String>,
     /// True when `libcdsprpc.so` or `libcdsprpc.so.1` could be `dlopen`'d.
     pub libcdsprpc_loaded: bool,
     /// Which `libcdsprpc` soname loaded, if any.
     pub libcdsprpc_soname: Option<String>,
     /// Error from `dlopen` when `libcdsprpc` could not be loaded.
     pub libcdsprpc_error: Option<String>,
-    /// True once HVX/HTP execution kernels are implemented.
+    /// Target Hexagon cDSP ISA version (`73`, `75`, or `79`).
+    pub dsp_arch: Option<u32>,
+    /// True when a valid Hexagon HVX DSP skeleton `.so` is available (on-disk or embedded).
+    pub skel_available: bool,
+    /// Installed on-disk path of the DSP skeleton, if found outside the embedded copy.
+    pub skel_path: Option<PathBuf>,
+    /// True when HVX execution kernels are built into this crate.
     pub kernels_implemented: bool,
+    /// Whether `Choice::Auto` may select Hexagon automatically without explicit opt-in.
+    /// Kept `false` until Snapdragon X hardware evaluation gates confirm a speedup
+    /// over `voxasr-arm` (`neon-i8mm`); override with `VOXASR_HEXAGON_AUTO=1`.
+    pub auto_eligible: bool,
 }
 
 /// A discovered Qualcomm Hexagon NPU / cDSP device.
@@ -94,12 +117,23 @@ impl HexagonDevice {
     /// True when both the FastRPC kernel node (accessible R/W) and
     /// `libcdsprpc` userspace library are ready.
     pub fn driver_ready(&self) -> bool {
-        self.caps.fastrpc_node.is_some() && self.caps.fastrpc_accessible && self.caps.libcdsprpc_loaded
+        self.caps.fastrpc_node.is_some()
+            && self.caps.fastrpc_accessible
+            && self.caps.libcdsprpc_loaded
     }
 
-    /// True when voxasr can execute models on this device.
+    /// True when voxasr can execute models on this device (when explicitly
+    /// requested via `Choice::Hexagon`, or automatically if `auto_eligible()`).
     pub fn is_usable(&self) -> bool {
         self.missing.is_none()
+    }
+
+    /// True when `Choice::Auto` is permitted to select this device without
+    /// explicit `device = "hexagon"` opt-in.
+    pub fn auto_eligible(&self) -> bool {
+        self.is_usable()
+            && (self.caps.auto_eligible
+                || std::env::var("VOXASR_HEXAGON_AUTO").is_ok_and(|v| v == "1"))
     }
 
     /// Concise diagnostic summary for `voxasr --list-devices` and
@@ -117,10 +151,25 @@ impl HexagonDevice {
                 parts.push(String::from("fastrpc: missing"));
             }
         }
+        if let Some(heap) = &self.caps.dma_heap_node {
+            if self.caps.dma_heap_accessible {
+                parts.push(format!("dma_heap: {} (ok)", heap.display()));
+            } else {
+                parts.push(format!("dma_heap: {} (inaccessible)", heap.display()));
+            }
+        }
         if let Some(soname) = &self.caps.libcdsprpc_soname {
             parts.push(format!("libcdsprpc: {}", soname));
         } else {
             parts.push(String::from("libcdsprpc: missing"));
+        }
+        if let Some(arch) = self.caps.dsp_arch {
+            let skel_desc = match &self.caps.skel_path {
+                Some(p) => format!("v{} skel: {}", arch, p.display()),
+                None if self.caps.skel_available => format!("v{} skel: embedded", arch),
+                None => format!("v{} skel: missing", arch),
+            };
+            parts.push(skel_desc);
         }
         if let Some(rproc) = &self.caps.remoteproc_name {
             match &self.caps.remoteproc_state {
@@ -172,7 +221,13 @@ where
         return None;
     }
 
+    let (dma_heap_node, dma_heap_accessible, dma_heap_error) =
+        fastrpc::probe_dma_heap(&paths.dev_dir);
     let lib = lib_probe();
+    let dsp_arch = abi::infer_dsp_arch(soc_machine.as_deref());
+    let skel_path = abi::find_skel_on_disk(dsp_arch);
+    let skel_available = skel_path.is_some()
+        || abi::validate_skel_elf(abi::embedded_skel(dsp_arch), dsp_arch).is_ok();
 
     let caps = HexagonCaps {
         soc_family,
@@ -183,10 +238,17 @@ where
         fastrpc_node,
         fastrpc_accessible,
         fastrpc_error,
+        dma_heap_node,
+        dma_heap_accessible,
+        dma_heap_error,
         libcdsprpc_loaded: lib.loaded,
         libcdsprpc_soname: lib.soname,
         libcdsprpc_error: lib.error,
-        kernels_implemented: false,
+        dsp_arch: Some(dsp_arch),
+        skel_available,
+        skel_path,
+        kernels_implemented: true,
+        auto_eligible: false,
     };
 
     let missing = missing_reason(&caps);
@@ -195,12 +257,19 @@ where
         None => String::from("Qualcomm Hexagon cDSP"),
     };
 
-    Some(HexagonDevice { name, soc, caps, missing })
+    Some(HexagonDevice {
+        name,
+        soc,
+        caps,
+        missing,
+    })
 }
 
 fn missing_reason(caps: &HexagonCaps) -> Option<String> {
     if caps.fastrpc_node.is_none() {
-        return Some(String::from("no /dev/fastrpc-cdsp device node (missing qcom_fastrpc kernel driver)"));
+        return Some(String::from(
+            "no /dev/fastrpc-cdsp device node (missing qcom_fastrpc kernel driver)",
+        ));
     }
     if !caps.fastrpc_accessible {
         return Some(
@@ -213,10 +282,17 @@ fn missing_reason(caps: &HexagonCaps) -> Option<String> {
         return Some(String::from("Hexagon cDSP remoteproc is offline"));
     }
     if !caps.libcdsprpc_loaded {
-        return Some(String::from("libcdsprpc.so not found (install Qualcomm FastRPC userspace runtime)"));
+        return Some(String::from(
+            "libcdsprpc.so not found (install Qualcomm FastRPC userspace runtime)",
+        ));
+    }
+    if !caps.skel_available {
+        return Some(String::from("Hexagon HVX DSP skeleton library unavailable"));
     }
     if !caps.kernels_implemented {
-        return Some(String::from("Hexagon HVX/HTP kernels not yet implemented; falling back to CPU (neon-i8mm)"));
+        return Some(String::from(
+            "Hexagon HVX/HTP kernels not yet implemented; falling back to CPU (neon-i8mm)",
+        ));
     }
     None
 }
@@ -294,7 +370,8 @@ fn find_cdsp_remoteproc(remoteproc_dir: &Path) -> (Option<String>, Option<String
     for dir in dirs {
         let name = read_trimmed(&dir.join("name"));
         let firmware = read_trimmed(&dir.join("firmware"));
-        let matched = name.as_deref().is_some_and(is_cdsp_token) || firmware.as_deref().is_some_and(is_cdsp_token);
+        let matched = name.as_deref().is_some_and(is_cdsp_token)
+            || firmware.as_deref().is_some_and(is_cdsp_token);
         if matched {
             let label = name.or(firmware);
             let state = read_trimmed(&dir.join("state"));
@@ -358,7 +435,11 @@ mod tests {
             fs::create_dir_all(&soc0_dir).unwrap();
             Self {
                 root,
-                paths: ProbePaths { dev_dir, remoteproc_dir, soc0_dir },
+                paths: ProbePaths {
+                    dev_dir,
+                    remoteproc_dir,
+                    soc0_dir,
+                },
             }
         }
 
@@ -374,7 +455,13 @@ mod tests {
             }
         }
 
-        fn add_remoteproc(&self, idx: usize, name: &str, state: Option<&str>, firmware: Option<&str>) {
+        fn add_remoteproc(
+            &self,
+            idx: usize,
+            name: &str,
+            state: Option<&str>,
+            firmware: Option<&str>,
+        ) {
             let dir = self.paths.remoteproc_dir.join(format!("remoteproc{}", idx));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("name"), format!("{}\n", name)).unwrap();
@@ -388,6 +475,14 @@ mod tests {
 
         fn add_fastrpc_node(&self, name: &str) -> PathBuf {
             let p = self.paths.dev_dir.join(name);
+            fs::write(&p, b"").unwrap();
+            p
+        }
+
+        fn add_dma_heap(&self, name: &str) -> PathBuf {
+            let dir = self.paths.dev_dir.join("dma_heap");
+            fs::create_dir_all(&dir).unwrap();
+            let p = dir.join(name);
             fs::write(&p, b"").unwrap();
             p
         }
@@ -411,13 +506,14 @@ mod tests {
         LibProbeResult {
             loaded: false,
             soname: None,
-            error: Some(String::from("libcdsprpc.so: cannot open shared object file")),
+            error: Some(String::from(
+                "libcdsprpc.so: cannot open shared object file",
+            )),
         }
     }
 
     #[test]
     fn non_snapdragon_hosts_return_none_without_probing_lib() {
-        // Raspberry Pi / Graviton / DGX Spark / generic x86: no fastrpc, no cdsp, non-Snapdragon soc0.
         let tree = TempTree::new("pi");
         tree.write_soc(Some("Broadcom"), Some("BCM2712"), Some("0"));
         tree.add_remoteproc(0, "v3d-dsp", Some("running"), None);
@@ -432,29 +528,53 @@ mod tests {
     }
 
     #[test]
-    fn snapdragon_x_elite_full_stack_reports_driver_ready_and_kernel_scaffold_fallback() {
+    fn snapdragon_x_elite_full_stack_is_usable_and_opt_in_until_benchmarked() {
         let tree = TempTree::new("x1e-ready");
         tree.write_soc(Some("Snapdragon"), Some("X1E80100"), Some("605"));
-        tree.add_remoteproc(0, "30000000.remoteproc", Some("running"), Some("qcom/x1e80100/adsp.mbn"));
-        tree.add_remoteproc(1, "qcom,x1e80100-cdsp-pas", Some("running"), Some("qcom/x1e80100/qccdsp8380.mbn"));
+        tree.add_remoteproc(
+            0,
+            "30000000.remoteproc",
+            Some("running"),
+            Some("qcom/x1e80100/adsp.mbn"),
+        );
+        tree.add_remoteproc(
+            1,
+            "qcom,x1e80100-cdsp-pas",
+            Some("running"),
+            Some("qcom/x1e80100/qccdsp8380.mbn"),
+        );
         let node = tree.add_fastrpc_node("fastrpc-cdsp");
+        let heap = tree.add_dma_heap("system");
 
-        let dev = probe_with(&tree.paths, lib_ok).expect("should detect Snapdragon X Elite Hexagon");
+        let dev =
+            probe_with(&tree.paths, lib_ok).expect("should detect Snapdragon X Elite Hexagon");
         assert_eq!(dev.soc.as_deref(), Some("Snapdragon X Elite (X1E80100)"));
         assert!(dev.name.contains("Snapdragon X Elite (X1E80100)"));
         assert_eq!(dev.caps.soc_id.as_deref(), Some("605"));
-        assert_eq!(dev.caps.remoteproc_name.as_deref(), Some("qcom,x1e80100-cdsp-pas"));
+        assert_eq!(dev.caps.dsp_arch, Some(73));
+        assert!(dev.caps.skel_available);
+        assert!(dev.caps.kernels_implemented);
+        assert_eq!(
+            dev.caps.remoteproc_name.as_deref(),
+            Some("qcom,x1e80100-cdsp-pas")
+        );
         assert_eq!(dev.caps.remoteproc_state.as_deref(), Some("running"));
         assert_eq!(dev.caps.fastrpc_node.as_deref(), Some(node.as_path()));
+        assert_eq!(dev.caps.dma_heap_node.as_deref(), Some(heap.as_path()));
         assert!(dev.caps.fastrpc_accessible);
+        assert!(dev.caps.dma_heap_accessible);
         assert!(dev.caps.libcdsprpc_loaded);
         assert!(dev.driver_ready());
-        // Execution kernels are not populated yet, so auto falls back to neon-i8mm.
-        assert!(!dev.is_usable());
-        assert!(dev.missing.as_deref().unwrap().contains("neon-i8mm"));
+        assert!(dev.is_usable(), "missing: {:?}", dev.missing);
+        assert!(
+            !dev.caps.auto_eligible,
+            "auto stays gated until hardware benchmark verification"
+        );
         let summary = dev.status_summary();
         assert!(summary.contains("fastrpc-cdsp (ok)"), "{}", summary);
+        assert!(summary.contains("dma_heap:"), "{}", summary);
         assert!(summary.contains("libcdsprpc: libcdsprpc.so"), "{}", summary);
+        assert!(summary.contains("v73 skel:"), "{}", summary);
     }
 
     #[test]
@@ -466,9 +586,15 @@ mod tests {
 
         let dev = probe_with(&tree.paths, lib_missing).expect("should detect Snapdragon X Plus");
         assert_eq!(dev.soc.as_deref(), Some("Snapdragon X Plus (X1P42100)"));
-        assert!(dev.caps.fastrpc_node.as_ref().unwrap().ends_with("fastrpc-cdsp-secure"));
+        assert!(dev
+            .caps
+            .fastrpc_node
+            .as_ref()
+            .unwrap()
+            .ends_with("fastrpc-cdsp-secure"));
         assert!(dev.caps.fastrpc_accessible);
         assert!(!dev.driver_ready());
+        assert!(!dev.is_usable());
         let missing = dev.missing.as_deref().unwrap();
         assert!(missing.contains("libcdsprpc.so"), "{}", missing);
     }
@@ -491,17 +617,18 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
 
-            // Skip permission assertion if running as root (CAP_DAC_OVERRIDE).
             let tree = TempTree::new("perm-denied");
             tree.write_soc(Some("Snapdragon"), Some("X1E80100"), None);
             let node = tree.add_fastrpc_node("fastrpc-cdsp");
             fs::set_permissions(&node, fs::Permissions::from_mode(0o000)).unwrap();
 
-            // Check whether the current user is actually denied (non-root).
-            let denied = OpenOptions::new().read(true).write(true).open(&node).is_err();
+            let denied = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&node)
+                .is_err();
             let dev = probe_with(&tree.paths, lib_ok).expect("should detect Hexagon");
 
-            // Restore permissions before TempTree Drop cleans up.
             fs::set_permissions(&node, fs::Permissions::from_mode(0o600)).unwrap();
 
             if denied {
@@ -529,12 +656,20 @@ mod tests {
     #[test]
     fn remoteproc_firmware_fallback_matches_cdsp() {
         let tree = TempTree::new("fw-match");
-        tree.add_remoteproc(0, "30000000.remoteproc", Some("running"), Some("qcom/x1e80100/qccdsp8380.mbn"));
+        tree.add_remoteproc(
+            0,
+            "30000000.remoteproc",
+            Some("running"),
+            Some("qcom/x1e80100/qccdsp8380.mbn"),
+        );
         tree.add_fastrpc_node("fastrpc-cdsp");
 
         let dev = probe_with(&tree.paths, lib_ok).expect("should detect via remoteproc firmware");
         assert_eq!(dev.name, "Qualcomm Hexagon cDSP");
-        assert_eq!(dev.caps.remoteproc_name.as_deref(), Some("30000000.remoteproc"));
+        assert_eq!(
+            dev.caps.remoteproc_name.as_deref(),
+            Some("30000000.remoteproc")
+        );
     }
 
     #[test]
@@ -555,7 +690,10 @@ mod tests {
             classify_snapdragon_soc(Some("Qualcomm"), Some("QCS8550")).as_deref(),
             Some("Qualcomm (QCS8550)")
         );
-        assert_eq!(classify_snapdragon_soc(Some("NVIDIA"), Some("Tegra234")), None);
+        assert_eq!(
+            classify_snapdragon_soc(Some("NVIDIA"), Some("Tegra234")),
+            None
+        );
         assert_eq!(classify_snapdragon_soc(None, None), None);
     }
 

@@ -2,7 +2,7 @@
 #   crates/voxasr-core  the Rattle-ready core: no unsafe, no dependencies
 #   crates/voxasr-x86   x86-64 intrinsics kernel sets (AVX2+FMA+F16C, AVX-512)
 #   crates/voxasr-arm   AArch64 intrinsics kernel sets (NEON, dotprod, i8mm)
-#   crates/voxasr-hexagon Qualcomm Hexagon NPU (cDSP / FastRPC) discovery & scaffold
+#   crates/voxasr-hexagon Qualcomm Hexagon NPU (cDSP / FastRPC) HVX execution backend
 #   crates/voxasr-metal   Apple Metal GPU discovery & scaffold on macOS
 #   crates/voxasr-vk    the Vulkan backend on ash (libvulkan is dlopen'd)
 #   crates/voxasr-tinyasr  native INT4 Zipformer/Zapformer ASR + TinyLID (Apache-2.0)

@@ -18,6 +18,7 @@ use voxasr_core::ops::{EngineError, Ops};
 use voxasr_core::whisper::{self, DecPlan, EncPlan, Whisper};
 use voxasr_core::whisper_decode::{self, Dims, Output, Params, State};
 use voxasr_core::whisper_mel::{self, Tables};
+use voxasr_hexagon::{HexagonContext, HexagonLoader, HexagonOps};
 use voxasr_vk::ctx::DeviceCtx;
 use voxasr_vk::vk::{VkLoader, VkOps};
 
@@ -52,7 +53,18 @@ impl Runtime {
         let _instance = if !matches!(*choice, crate::device::Choice::Cpu | crate::device::Choice::Hexagon | crate::device::Choice::Metal) { self.instance().ok() } else { None };
         let selected = self.select(choice)?;
         let (backend, def, device) = match selected {
-            crate::device::Selected::Cpu | crate::device::Selected::Hexagon(_) | crate::device::Selected::Metal(_) => {
+            crate::device::Selected::Hexagon(desc) => {
+                let ctx = HexagonContext::open(&desc)?;
+                src.advise_willneed();
+                let mut loader = HexagonLoader::new(Arc::clone(&ctx));
+                let def = whisper::load(&h, &src, &mut loader).map_err(Error::Model)?;
+                let weights = loader.finish()?;
+                if trace {
+                    eprintln!("load: hexagon weights resident {:.1} ms", ms(tl));
+                }
+                (Backend::Hexagon { ctx, weights }, def, format!("hexagon ({})", desc.name))
+            }
+            crate::device::Selected::Cpu | crate::device::Selected::Metal(_) => {
                 let hit = crate::cache::load_cached(path).and_then(|(cached_w, _)| {
                     let mut replay = CpuCacheReplay::new(cached_w);
                     let def = whisper::load(&h, &src, &mut replay).ok()?;
@@ -120,6 +132,7 @@ fn info_of(h: &whisper::Header, file_bytes: u64) -> ModelInfo {
 #[allow(clippy::large_enum_variant)]
 enum WOps {
     Cpu(CpuOps),
+    Hexagon(HexagonOps),
     Vk(VkOps),
 }
 
@@ -127,6 +140,7 @@ impl WOps {
     fn ops(&mut self) -> &mut dyn Ops {
         match self {
             WOps::Cpu(c) => c,
+            WOps::Hexagon(h) => h,
             WOps::Vk(v) => v,
         }
     }
@@ -184,6 +198,7 @@ impl Model {
         self.whisper_def()?;
         let ops = match &self.backend {
             Backend::Cpu(w) => WOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
+            Backend::Hexagon { weights, .. } => WOps::Hexagon(HexagonOps::new(weights.clone(), self.ks, self.par.clone())?),
             Backend::Vk { ctx, weights, .. } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
                 v.prefer_gemv1_f16(true);

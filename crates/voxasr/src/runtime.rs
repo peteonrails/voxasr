@@ -51,6 +51,7 @@ use voxasr_core::tdt::{DecodeState, TdtHead};
 use voxasr_core::voxtral::{self, Voxtral};
 use voxasr_core::whisper_mel;
 use voxasr_core::xlmr_punct::XlmrPunctModel;
+use voxasr_hexagon::{HexagonContext, HexagonLoader, HexagonOps, HexagonWeights};
 use voxasr_vk::ctx::{DeviceCtx, Instance};
 use voxasr_vk::vk::{VkLoader, VkOps, VkWeights};
 use voxasr_vk::vkdec::{VkTdtState, VkTdtWeights};
@@ -374,34 +375,53 @@ impl Runtime {
         // would create another (~70 ms each).
         let _instance = if !matches!(*choice, Choice::Cpu | Choice::Hexagon | Choice::Metal) { self.instance().ok() } else { None };
         let selected = self.select(choice)?;
+        let load_arch = |g: &Gguf, src: &dyn TensorSource, sink: &mut dyn WeightSink| -> Result<Def, Error> {
+            Ok(match a {
+                Arch::Parakeet => Def::Parakeet(parakeet::load_on(g, src, sink, true, self.load_par.as_ref()).map_err(Error::Model)?),
+                Arch::GigaAm => Def::GigaAm(gigaam::load(g, src, sink, true, self.load_par.as_ref()).map_err(Error::Model)?),
+                Arch::SenseVoice => Def::SenseVoice(sensevoice::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Paraformer => Def::Paraformer(paraformer::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Omnilingual => Def::Omnilingual(omnilingual::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Dolphin => Def::Dolphin(dolphin::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Sortformer => Def::Sortformer(sortformer::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Nemotron3Diar => Def::Nemotron3Diar(nemotron3_diar::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Canary => Def::Canary(canary::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Cohere => Def::Cohere(cohere::load(g, src, sink).map_err(Error::Model)?),
+                Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(g, src, sink).map_err(Error::Model)?),
+                Arch::CohereV2 => Def::CohereV2(cohere_v2::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Moonshine => Def::Moonshine(moonshine::load(g, src, sink).map_err(Error::Model)?),
+                Arch::MoonshineStreaming => Def::MoonshineStreaming(moonshine_streaming::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Qwen3Asr => Def::Qwen3Asr(qwen3_asr::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Voxtral => Def::Voxtral(voxtral::load(g, src, sink).map_err(Error::Model)?),
+                Arch::KyutaiStt => Def::KyutaiStt(kyutai_stt::load(g, src, sink).map_err(Error::Model)?),
+                Arch::Ecapa => unreachable!("ECAPA loads on the host"),
+            })
+        };
         let (backend, def, device, info, model_id) = match selected {
-            Selected::Cpu | Selected::Hexagon(_) | Selected::Metal(_) => {
+            Selected::Hexagon(desc) => {
                 drop(src_file);
                 if trace {
                     eprintln!("load: parse header {:.1} ms", ms(tl));
                 }
-                let load_arch = |g: &Gguf, src: &dyn TensorSource, sink: &mut dyn WeightSink| -> Result<Def, Error> {
-                    Ok(match a {
-                        Arch::Parakeet => Def::Parakeet(parakeet::load_on(g, src, sink, true, self.load_par.as_ref()).map_err(Error::Model)?),
-                        Arch::GigaAm => Def::GigaAm(gigaam::load(g, src, sink, true, self.load_par.as_ref()).map_err(Error::Model)?),
-                        Arch::SenseVoice => Def::SenseVoice(sensevoice::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Paraformer => Def::Paraformer(paraformer::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Omnilingual => Def::Omnilingual(omnilingual::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Dolphin => Def::Dolphin(dolphin::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Sortformer => Def::Sortformer(sortformer::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Nemotron3Diar => Def::Nemotron3Diar(nemotron3_diar::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Canary => Def::Canary(canary::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Cohere => Def::Cohere(cohere::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::XlmrPunct => Def::XlmrPunct(XlmrPunctModel::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::CohereV2 => Def::CohereV2(cohere_v2::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Moonshine => Def::Moonshine(moonshine::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::MoonshineStreaming => Def::MoonshineStreaming(moonshine_streaming::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Qwen3Asr => Def::Qwen3Asr(qwen3_asr::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Voxtral => Def::Voxtral(voxtral::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::KyutaiStt => Def::KyutaiStt(kyutai_stt::load(g, src, sink).map_err(Error::Model)?),
-                        Arch::Ecapa => unreachable!("ECAPA loads on the host"),
-                    })
-                };
+                let ctx = HexagonContext::open(&desc)?;
+                let src = MmapSource::open(path).map_err(Error::Model)?;
+                src.advise_willneed();
+                let mut loader = HexagonLoader::new(Arc::clone(&ctx));
+                let def = load_arch(&g, &src, &mut loader)?;
+                let id = gguf::model_id(&g, &src).map_err(Error::Model)?;
+                let weights = loader.finish()?;
+                if trace {
+                    eprintln!("load: hexagon weights packed {:.1} ms", ms(tl));
+                }
+                let _ = std::thread::Builder::new().name(String::from("voxasr-unmap")).spawn(move || drop(src));
+                let dev_label = format!("hexagon ({})", desc.name);
+                (Backend::Hexagon { ctx, weights }, def, dev_label, info(&g, g.file_len as u64), id)
+            }
+            Selected::Cpu | Selected::Metal(_) => {
+                drop(src_file);
+                if trace {
+                    eprintln!("load: parse header {:.1} ms", ms(tl));
+                }
                 // Try the read-only mmap panel cache first; fall back seamlessly
                 // to full in-memory packing on miss or mismatch.
                 let hit = crate::cache::load_cached(path).and_then(|(cached_w, cached_id)| {
@@ -583,8 +603,8 @@ impl Runtime {
         if let (Def::Nemotron3Diar(n), Some(frontend)) = (&def, frontend.as_mut()) {
             frontend.set_tables(Some(&n.mel_filters), Some(&n.mel_window)).map_err(Error::Model)?;
         }
-        // The CPU path always keeps the host head: it decodes there.
-        let host_decoder = host_decoder || matches!(backend, Backend::Cpu(_));
+        // The CPU and Hexagon paths always keep the host head: they decode there.
+        let host_decoder = host_decoder || matches!(backend, Backend::Cpu(_) | Backend::Hexagon { .. });
         if trace {
             eprintln!("load: frontend {:.1} ms", ms(tl));
         }
@@ -746,6 +766,10 @@ pub(crate) enum Def {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Backend {
     Cpu(Arc<CpuWeights>),
+    Hexagon {
+        ctx: Arc<HexagonContext>,
+        weights: Arc<HexagonWeights>,
+    },
     Vk {
         ctx: Arc<DeviceCtx>,
         weights: Arc<VkWeights>,
@@ -816,6 +840,7 @@ impl Model {
     pub fn is_lost(&self) -> bool {
         match &self.backend {
             Backend::Cpu(_) => false,
+            Backend::Hexagon { ctx, .. } => ctx.is_lost(),
             Backend::Vk { ctx, .. } => ctx.is_lost(),
         }
     }
@@ -824,11 +849,16 @@ impl Model {
         matches!(self.backend, Backend::Vk { .. })
     }
 
-    /// Host bytes the weights take (CPU) or 0 (GPU: they live on the device).
+    /// Whether the model is resident on a Qualcomm Hexagon cDSP NPU.
+    pub fn on_hexagon(&self) -> bool {
+        matches!(self.backend, Backend::Hexagon { .. })
+    }
+
+    /// Host bytes the weights take (CPU) or 0 (GPU/NPU: they live in device/DMA-BUF memory).
     pub fn host_weight_bytes(&self) -> usize {
         match &self.backend {
             Backend::Cpu(w) => w.bytes(),
-            Backend::Vk { .. } => 0,
+            Backend::Hexagon { .. } | Backend::Vk { .. } => 0,
         }
     }
 
@@ -918,6 +948,7 @@ impl Model {
         }
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
+            Backend::Hexagon { weights, .. } => SessionOps::Hexagon(HexagonOps::new(weights.clone(), self.ks, self.par.clone())?),
             Backend::Vk { ctx, weights, .. } => SessionOps::Vk(VkOps::new(ctx, weights.clone())?, None),
         };
         Ok(Punctuator { ops, model: self.clone() })
@@ -960,6 +991,7 @@ impl Model {
         }
         let ops = match &self.backend {
             Backend::Cpu(w) => SessionOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
+            Backend::Hexagon { weights, .. } => SessionOps::Hexagon(HexagonOps::new(weights.clone(), self.ks, self.par.clone())?),
             Backend::Vk { ctx, weights, dec, .. } => {
                 let mut v = VkOps::new(ctx, weights.clone())?;
                 // A CTC model decodes on the host from the argmax of each
@@ -1004,6 +1036,7 @@ impl Model {
 #[allow(clippy::large_enum_variant)]
 enum SessionOps {
     Cpu(CpuOps),
+    Hexagon(HexagonOps),
     Vk(VkOps, Option<VkTdtState>),
 }
 
@@ -1011,6 +1044,7 @@ impl SessionOps {
     fn ops(&mut self) -> &mut dyn Ops {
         match self {
             SessionOps::Cpu(c) => c,
+            SessionOps::Hexagon(h) => h,
             SessionOps::Vk(v, _) => v,
         }
     }
@@ -1843,7 +1877,7 @@ impl Session {
             return Err(Error::Engine(EngineError::Failed(String::from("no plan"))));
         };
         let prompt = self.lang_prompt.as_deref().unwrap_or(&c.prompt);
-        let save_proj = self.cpu_decode || matches!(self.ops, SessionOps::Cpu(_));
+        let save_proj = self.cpu_decode || matches!(self.ops, SessionOps::Cpu(_) | SessionOps::Hexagon(_));
         let ops = self.ops.ops();
         ops.upload(plan.mel, &self.mel_host[..n_mel * n_mels])?;
         let (t_out, out) = c.run_encoder(ops, plan, n_mel);
@@ -2662,7 +2696,7 @@ impl Session {
     pub fn last_fence_timeout_ns(&self) -> u64 {
         match &self.ops {
             SessionOps::Vk(v, _) => v.last_timeout_ns(),
-            SessionOps::Cpu(_) => 0,
+            SessionOps::Cpu(_) | SessionOps::Hexagon(_) => 0,
         }
     }
 
@@ -3557,6 +3591,7 @@ impl Punctuator {
         };
         let ops: &mut dyn Ops = match &mut self.ops {
             SessionOps::Cpu(c) => c,
+            SessionOps::Hexagon(h) => h,
             SessionOps::Vk(v, _) => v,
         };
         def.restore(ops, text).map_err(Error::Engine)

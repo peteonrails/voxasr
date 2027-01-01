@@ -21,6 +21,7 @@ use voxasr_core::diarize::{self, Config, Mode};
 use voxasr_core::nemotron3_diar::{self, N3dPlan, Nemotron3Diar};
 use voxasr_core::ops::{EngineError, Ops};
 use voxasr_core::sortformer::{SfPlan, Sortformer};
+use voxasr_hexagon::HexagonOps;
 use voxasr_vk::vk::VkOps;
 
 pub use voxasr_core::diarize::{Turn, Update as DiarUpdate, SNAPSHOT_VERSION};
@@ -56,6 +57,7 @@ impl Default for DiarizeParams {
 #[allow(clippy::large_enum_variant)]
 enum DOps {
     Cpu(CpuOps),
+    Hexagon(HexagonOps),
     Vk(VkOps),
 }
 
@@ -63,6 +65,7 @@ impl DOps {
     fn ops(&mut self) -> &mut dyn Ops {
         match self {
             DOps::Cpu(c) => c,
+            DOps::Hexagon(h) => h,
             DOps::Vk(v) => v,
         }
     }
@@ -107,6 +110,7 @@ impl Model {
                 };
                 let mut ops = match &self.backend {
                     Backend::Cpu(w) => DOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
+                    Backend::Hexagon { weights, .. } => DOps::Hexagon(HexagonOps::new(weights.clone(), self.ks, self.par.clone())?),
                     Backend::Vk { ctx, weights, .. } => {
                         let mut v = VkOps::new(ctx, weights.clone())?;
                         let cap_mel = (params.left_context + params.chunk_len + params.right_context) * sf.subsampling;
@@ -129,6 +133,7 @@ impl Model {
                 };
                 let mut ops = match &self.backend {
                     Backend::Cpu(w) => DOps::Cpu(CpuOps::new(w.clone(), self.ks, self.par.clone())),
+                    Backend::Hexagon { weights, .. } => DOps::Hexagon(HexagonOps::new(weights.clone(), self.ks, self.par.clone())?),
                     Backend::Vk { ctx, weights, .. } => {
                         let mut v = VkOps::new(ctx, weights.clone())?;
                         let cap_diar = (params.left_context + params.chunk_len + params.right_context).max(1);

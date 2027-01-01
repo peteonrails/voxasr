@@ -103,6 +103,8 @@ fn list_devices(rt: &Runtime) {
         println!("hexagon    {}  [{}]", h.name, h.status_summary());
         if let Some(m) = &h.missing {
             println!("          not used: {}", m);
+        } else if !h.auto_eligible() {
+            println!("          opt-in: pass --device hexagon (or set VOXASR_HEXAGON_AUTO=1 for auto)");
         }
     }
     println!("cpu  (always available)");
@@ -262,9 +264,18 @@ fn selftest_all(rt: &Runtime, choice: &Choice, threads: usize) {
                 ok &= report(&format!("vulkan:{} ({})", d.index, d.name), &reference, &out);
                 ok &= report_q8_dequantized(&reference, &out, cm_m);
             }
+            Ok(Selected::Hexagon(h)) => {
+                let ctx = voxasr::hexagon::HexagonContext::open(&h).unwrap_or_else(|e| die(e));
+                let mut loader = voxasr::hexagon::HexagonLoader::new(Arc::clone(&ctx));
+                let tw = selftest::build_weights(&mut loader, true).unwrap_or_else(|e| die(e));
+                let weights = loader.finish().unwrap_or_else(|e| die(e));
+                let mut ops = voxasr::hexagon::HexagonOps::new(weights, rt.kernels(), rt.parallel()).unwrap_or_else(|e| die(e));
+                let out = selftest::run(&mut ops, &tw).unwrap_or_else(|e| die(e));
+                ok &= report(&format!("hexagon ({})", h.name), &reference, &out);
+            }
             _ => {
                 if *choice != Choice::Auto {
-                    die("--selftest: no Vulkan device");
+                    die("--selftest: no matching accelerator device");
                 }
                 println!("(no Vulkan device: GPU kernels not checked)");
             }
@@ -283,9 +294,14 @@ fn read_wav(path: &str) -> Vec<f32> {
 
 /// CPU against GPU after every encoder stage of a Cohere model (each
 /// stage's max relative error), then both transcripts.
-fn compare_layers(rt: &Runtime, files: &[String]) {
+fn compare_layers(rt: &Runtime, choice: &Choice, files: &[String]) {
+    let accel_choice = match choice {
+        Choice::Hexagon => Choice::Hexagon,
+        Choice::Vulkan(i) => Choice::Vulkan(*i),
+        _ => Choice::Vulkan(None),
+    };
     let cpu = rt.load(&files[0], &Choice::Cpu).unwrap_or_else(|e| die(e));
-    let gpu = rt.load(&files[0], &Choice::Vulkan(None)).unwrap_or_else(|e| die(e));
+    let gpu = rt.load(&files[0], &accel_choice).unwrap_or_else(|e| die(e));
     let mut cs = cpu.session().unwrap_or_else(|e| die(e));
     let mut gs = gpu.session().unwrap_or_else(|e| die(e));
     println!("compare-layers: {} vs {}", cpu.device, gpu.device);
@@ -317,9 +333,14 @@ fn compare_layers(rt: &Runtime, files: &[String]) {
     }
 }
 
-fn compare(rt: &Runtime, files: &[String]) {
+fn compare(rt: &Runtime, choice: &Choice, files: &[String]) {
+    let accel_choice = match choice {
+        Choice::Hexagon => Choice::Hexagon,
+        Choice::Vulkan(i) => Choice::Vulkan(*i),
+        _ => Choice::Vulkan(None),
+    };
     let cpu = rt.load(&files[0], &Choice::Cpu).unwrap_or_else(|e| die(e));
-    let gpu = rt.load_with(&files[0], &Choice::Vulkan(None), true).unwrap_or_else(|e| die(e));
+    let gpu = rt.load_with(&files[0], &accel_choice, true).unwrap_or_else(|e| die(e));
     let mut cs = cpu.session().unwrap_or_else(|e| die(e));
     let mut gs = gpu.session().unwrap_or_else(|e| die(e));
     gs.cpu_decode = true;
@@ -435,15 +456,23 @@ fn vram_ballast(mib: u64, secs: u64) {
     std::thread::sleep(std::time::Duration::from_secs(secs));
 }
 
-/// GPU device nodes this process holds open (`/dev/dri/*`, `/dev/nvidia*`,
-/// `/dev/kfd`), as a list for the log, or "none".
+/// Accelerator device nodes this process holds open (`/dev/dri/*`,
+/// `/dev/nvidia*`, `/dev/kfd`, `/dev/fastrpc-*`, `dmabuf`), as a list for
+/// the log, or "none".
 fn device_nodes() -> String {
     let mut v: Vec<String> = std::fs::read_dir("/proc/self/fd")
         .map(|d| {
             d.flatten()
                 .filter_map(|e| std::fs::read_link(e.path()).ok())
                 .map(|p| p.to_string_lossy().into_owned())
-                .filter(|p| p.starts_with("/dev/dri/") || p.starts_with("/dev/nvidia") || p == "/dev/kfd")
+                .filter(|p| {
+                    p.starts_with("/dev/dri/")
+                        || p.starts_with("/dev/nvidia")
+                        || p == "/dev/kfd"
+                        || p.starts_with("/dev/fastrpc")
+                        || p.starts_with("/dev/dma_heap")
+                        || p.contains("dmabuf")
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -779,7 +808,15 @@ fn main() {
                     let mut o = voxasr::vk::vk::VkOps::new(&ctx, l.finish().unwrap_or_else(|e| die(e))).unwrap_or_else(|e| die(e));
                     selftest::bench(&mut o, &tw, t, reps)
                 }
-                Selected::Cpu | Selected::Hexagon(_) | Selected::Metal(_) => {
+                Selected::Hexagon(h) => {
+                    std::env::set_var("VOXASR_PROFILE", "1");
+                    let ctx = voxasr::hexagon::HexagonContext::open(&h).unwrap_or_else(|e| die(e));
+                    let mut l = voxasr::hexagon::HexagonLoader::new(Arc::clone(&ctx));
+                    let tw = selftest::build_weights(&mut l, false).unwrap_or_else(|e| die(e));
+                    let mut o = voxasr::hexagon::HexagonOps::new(l.finish().unwrap_or_else(|e| die(e)), rt.kernels(), rt.parallel()).unwrap_or_else(|e| die(e));
+                    selftest::bench(&mut o, &tw, t, reps)
+                }
+                Selected::Cpu | Selected::Metal(_) => {
                     std::env::set_var("VOXASR_PROFILE", "1");
                     let mut l = voxasr::cpu::CpuLoader::new(rt.parallel());
                     let tw = selftest::build_weights(&mut l, false).unwrap_or_else(|e| die(e));
@@ -801,8 +838,8 @@ fn main() {
     }
     let _ = MODEL_PATH.set(files[0].clone());
     match mode {
-        "compare" => return compare(&rt, &files),
-        "compare-layers" => return compare_layers(&rt, &files),
+        "compare" => return compare(&rt, &choice, &files),
+        "compare-layers" => return compare_layers(&rt, &choice, &files),
         "reload" => return reload_loop(&rt, &choice, reload, &files[0], &files[1]),
         _ => {}
     }

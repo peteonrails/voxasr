@@ -501,7 +501,7 @@ impl Runtime {
                     .filter(|t| t.dtype == gguf::TYPE_Q8_0)
                     .map(|t| (t.start, t.nbytes))
                     .collect();
-                loader.load_raw_q8(path, &q8).map_err(Error::Device)?;
+                loader.load_raw_q8(path, &q8);
                 if trace {
                     eprintln!("load: bulk weights {:.1} ms", ms(tl));
                 }

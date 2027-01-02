@@ -1180,13 +1180,10 @@ impl Stream {
         }
     }
 
-    /// Submit the recorded batch and wait up to `timeout_ns`, outside the
-    /// session accounting: no fault injection, timing or profile (load-time
-    /// work such as `repack_q8`).
-    pub fn submit_load(&mut self, timeout_ns: u64) -> Result<(), EngineError> {
-        if !self.recording {
-            return Ok(());
-        }
+    /// Submit the recorded batch without waiting, outside the session
+    /// accounting: no fault injection, timing or profile (load-time work such
+    /// as `repack_q8_file`).
+    fn submit_load(&mut self) -> Result<(), EngineError> {
         self.recording = false;
         self.ctx.check()?;
         unsafe { self.ctx.device.end_command_buffer(self.cmd) }.map_err(|e| engine_err(&self.ctx, "vkEndCommandBuffer", e))?;
@@ -1194,7 +1191,7 @@ impl Stream {
         self.batch_macs = 0.0;
         self.batch_dispatches = 0;
         self.prof_kernels.clear();
-        self.wait(timeout_ns)
+        Ok(())
     }
 
     /// Submit the recorded batch and wait for it. Returns the GPU time in
@@ -1283,7 +1280,6 @@ impl Stream {
     /// `offset`: the staging buffer in two halves, four parallel `pread`s
     /// per half, the device copying one half while the next is read.
     pub fn file_to_buffer(&mut self, path: &str, file_offset: u64, bytes: u64, dst: &Buffer, offset: u64) -> Result<(), String> {
-        use std::os::unix::fs::FileExt;
         if !voxasr_core::extents::range_fits(dst.size, offset, bytes) {
             return Err(String::from("file_to_buffer: out of range"));
         }
@@ -1297,19 +1293,7 @@ impl Stream {
             let base = (slot * half) as usize;
             {
                 let stage = self.staging.host_slice(base, n as usize)?;
-                let quarter = ((n as usize) + 3) / 4;
-                let file = &file;
-                let results: Vec<std::io::Result<()>> = std::thread::scope(|s| {
-                    let mut handles = Vec::new();
-                    for (i, part) in stage.chunks_mut(quarter.max(1)).enumerate() {
-                        let at = file_offset + done + (i * quarter) as u64;
-                        handles.push(s.spawn(move || file.read_exact_at(part, at)));
-                    }
-                    handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(std::io::Error::other("reader panicked")))).collect()
-                });
-                for r in results {
-                    r.map_err(|e| format!("{}: {}", path, e))?;
-                }
+                read_parallel(&file, stage, file_offset + done).map_err(|e| format!("{}: {}", path, e))?;
             }
             if self.pending {
                 self.wait(MIN_TIMEOUT_NS * 5).map_err(|e| e.to_string())?;
@@ -1333,6 +1317,67 @@ impl Stream {
         Ok(())
     }
 
+    /// Repack Q8_0 weights, `(offset in the file at path, destination,
+    /// blocks)`, on the device. The raw blocks pass through a device buffer
+    /// half the size of staging, since shaders read host memory slowly on
+    /// some cards. As in `file_to_buffer`, one half is read while the device
+    /// works on the other.
+    pub fn repack_q8_file(&mut self, path: &str, mut weights: Vec<(u64, u64, usize)>) -> Result<(), EngineError> {
+        weights.retain(|w| w.2 > 0);
+        if weights.is_empty() {
+            return Ok(());
+        }
+        weights.sort_unstable();
+        // 16 bytes of slack: repack_q8 may read one word past an odd block.
+        let raw = self.ctx.buffer(self.staging.size / 2 + 16, false)?;
+        let done = self.repack_q8_pieces(path, &weights, &raw);
+        // `raw` must outlive the last submission, also after an error.
+        let idle = if self.pending { self.wait(MIN_TIMEOUT_NS * 5) } else { Ok(()) };
+        done.and(idle)
+    }
+
+    fn repack_q8_pieces(&mut self, path: &str, weights: &[(u64, u64, usize)], raw: &Buffer) -> Result<(), EngineError> {
+        let fail = |e: std::io::Error| EngineError::Failed(format!("{}: {}", path, e));
+        let file = std::fs::File::open(path).map_err(fail)?;
+        let half = self.staging.size / 2;
+        let (mut next, mut block, mut slot) = (0, 0, 0);
+        while next < weights.len() {
+            // The blocks in the next `half` bytes of the file, as push constants.
+            let start = weights[next].0 + block as u64 * 34;
+            let mut end = start;
+            let mut pieces: Vec<[u32; 7]> = Vec::new();
+            while let Some(&(offset, dst, blocks)) = weights.get(next) {
+                // Before `start` when two weights share a tensor.
+                let Some(at) = (offset + block as u64 * 34).checked_sub(start) else { break };
+                // Whole pairs: the shader writes two scales at a time.
+                let n = (blocks - block).min((half.saturating_sub(at) / 68 * 2) as usize);
+                if n == 0 {
+                    break;
+                }
+                let (src, vals, scales) = (raw.addr + at, dst + block as u64 * 32, dst + blocks as u64 * 32 + block as u64 * 2);
+                pieces.push([src as u32, (src >> 32) as u32, vals as u32, (vals >> 32) as u32, scales as u32, (scales >> 32) as u32, n as u32]);
+                end = end.max(start + at + n as u64 * 34);
+                block += n;
+                if block == blocks {
+                    next += 1;
+                    block = 0;
+                }
+            }
+            let stage = self.staging.host_slice((slot * half) as usize, (end - start) as usize).map_err(EngineError::Failed)?;
+            read_parallel(&file, stage, start).map_err(fail)?;
+            if self.pending {
+                self.wait(MIN_TIMEOUT_NS * 5)?;
+            }
+            self.copy(false, raw, 0, slot * half, end - start)?;
+            for p in &pieces {
+                self.dispatch(crate::vk::K_REPACK_Q8, p, [p[6].div_ceil(2).div_ceil(256), 1, 1], 0.0)?;
+            }
+            self.submit_load()?;
+            slot ^= 1;
+        }
+        Ok(())
+    }
+
     /// Per-kernel GPU ns and calls since the last call (VOXVK_PROFILE=1).
     pub fn take_kernel_times(&mut self) -> Option<([u64; PROF_KERNELS], [u64; PROF_KERNELS])> {
         if !self.profiling() {
@@ -1343,6 +1388,16 @@ impl Stream {
         self.prof_calls = [0; PROF_KERNELS];
         Some(r)
     }
+}
+
+/// Fill `out` from `file` at `offset`, with four parallel `pread`s.
+fn read_parallel(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let quarter = out.len().div_ceil(4).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = out.chunks_mut(quarter).enumerate().map(|(i, part)| s.spawn(move || file.read_exact_at(part, offset + (i * quarter) as u64))).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(std::io::Error::other("reader panicked")))).collect()
+    })
 }
 
 impl Drop for Stream {
